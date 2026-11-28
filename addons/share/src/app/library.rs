@@ -16,6 +16,8 @@ use std::time::SystemTime;
 const CARD_MIN: f32 = 220.0;
 const GAP: f32 = 14.0;
 const ROW: f32 = 48.0;
+/// Room under a card for its title, details, bookmarks and description.
+const CAPTION: f32 = 80.0;
 
 /// One thing in a library: a clip or, in a file listing, a folder.
 #[derive(Clone)]
@@ -539,7 +541,7 @@ impl<'a, C: Clone> Frame<'a, '_, C> {
     fn card(&mut self, ui: &mut Ui, item: &'a Item, width: f32) {
         let height = (width * 9.0 / 16.0).round();
         let (whole, resp) =
-            ui.allocate_exact_size(vec2(width, height + 62.0), Sense::click_and_drag());
+            ui.allocate_exact_size(vec2(width, height + CAPTION), Sense::click_and_drag());
         let image = Rect::from_min_size(whole.min, vec2(width, height));
         let tick_at = Rect::from_center_size(image.left_top() + vec2(19.0, 19.0), vec2(30.0, 30.0));
         if ui.is_rect_visible(whole) {
@@ -630,14 +632,20 @@ impl<'a, C: Clone> Frame<'a, '_, C> {
                     break;
                 }
             }
-            if item.tags.is_empty() && !item.note.is_empty() {
+            if !item.note.is_empty() {
                 let one = item.note.replace('\n', " ");
+                // Under the bookmarks, or in their place.
+                let top = if item.tags.is_empty() {
+                    y - 8.0
+                } else {
+                    y + 9.0
+                };
                 line(
                     ui,
                     &one,
                     FontId::new(11.5, FontFamily::Proportional),
                     p.text_3,
-                    pos2(x, y - 8.0),
+                    pos2(image.left(), top),
                     width,
                 );
             }
@@ -997,8 +1005,10 @@ mod tests {
     #[test]
     fn searching_looks_in_folders_below_and_grouping_shows_every_clip() {
         let all = library();
-        let mut view = View::default();
-        view.search = "ace".into();
+        let mut view = View {
+            search: "ace".into(),
+            ..View::default()
+        };
         assert_eq!(ids(&visible(&all, &view, "")), ["best/ace.mp4"]);
         view.search.clear();
         view.group = Group::Game;

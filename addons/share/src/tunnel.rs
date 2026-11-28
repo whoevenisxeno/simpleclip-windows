@@ -518,12 +518,15 @@ mod tests {
         let sent: Vec<u8> = (0..3_000_000u32).map(|i| (i % 249) as u8).collect();
         let mut got = Vec::new();
         let start = Instant::now();
-        for chunk in sent.chunks(60_000) {
+        for (i, chunk) in sent.chunks(60_000).enumerate() {
             web.send(Message::Binary(chunk.to_vec())).unwrap();
-            // Reading as we go. A real connection reads on its own thread; if
-            // nothing read at all, both directions would fill up and wait.
-            if let Message::Binary(b) = web.read().unwrap() {
-                got.extend_from_slice(&b);
+            // Reading as we go. A real connection reads on its own thread; here
+            // one thread does both, so it never leaves much unread. How much
+            // the sockets can hold varies, and a full one would wait for ever.
+            while got.len() + 64_000 < (i + 1) * 60_000 {
+                if let Message::Binary(b) = web.read().unwrap() {
+                    got.extend_from_slice(&b);
+                }
             }
         }
         while got.len() < sent.len() {

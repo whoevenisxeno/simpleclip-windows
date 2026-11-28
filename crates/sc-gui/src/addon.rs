@@ -1033,7 +1033,15 @@ fn install(
 }
 
 fn uninstall(exe: &Path, dir: &Path) {
-    let Ok(mut child) = Command::new(exe)
+    let mut cmd = Command::new(exe);
+    // An add-on may use SimpleClip's own libraries, even to remove itself.
+    if let Some(own) = std::env::current_exe()
+        .ok()
+        .and_then(|e| e.parent().map(Path::to_path_buf))
+    {
+        cmd.env("PATH", path_with(&own, std::env::var_os("PATH")));
+    }
+    let Ok(mut child) = cmd
         .arg("--uninstall")
         .current_dir(dir)
         .stdin(Stdio::null())

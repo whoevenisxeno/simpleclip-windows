@@ -71,7 +71,7 @@ Nothing is shared in either direction until you confirm.";
 
 pub const SHARE_LIST: &str =
     "Every friend connected to you can see and download everything on this \
-list. It is empty again the next time you start.";
+list, with each clip's preview, bookmarks and description. It is empty again the next time you start.";
 
 pub const OFFER: &str =
     "The file will be saved on your PC. Accept only if you trust the sender and \
@@ -91,8 +91,8 @@ trust: other devices on it could read your key and your clips as they travel.";
 
 pub const UPLOAD_SHARED: &str =
     "Everyone with a key to this vault will be able to see and download \
-these. The server owner can see them too. Copies people download stay with them even if you delete \
-the clip here.";
+these. The server owner can see them too. Their bookmarks and descriptions go with them. Copies people download stay \
+with them even if you delete the clip here.";
 
 pub const UPLOAD_MINE: &str =
     "Other members can't see \"My folder\", but whoever runs the server can. \

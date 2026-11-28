@@ -689,7 +689,12 @@ impl ScApp {
                             self.share = Some(screens::share::ShareState::choosing(path));
                         }
                     }
-                    Ask::Annotate { path, note, tags } => self.annotate(&path, &note, &tags),
+                    Ask::Annotate {
+                        path,
+                        note,
+                        tags,
+                        game,
+                    } => self.annotate(&path, &note, &tags, &game),
                     Ask::Back => {
                         if let Some(screen) = self.back_to.take() {
                             self.goto(screen);
@@ -709,9 +714,18 @@ impl ScApp {
     /// A note and bookmarks for a clip an add-on brought in. What you have
     /// already written on a clip is never replaced.
     #[cfg(windows)]
-    fn annotate(&mut self, path: &std::path::Path, note: &str, tags: &[crate::hostapi::Tag]) {
+    fn annotate(
+        &mut self,
+        path: &std::path::Path,
+        note: &str,
+        tags: &[crate::hostapi::Tag],
+        game: &str,
+    ) {
         if self.library.meta(path).is_some() {
             return;
+        }
+        if !game.trim().is_empty() {
+            self.library.set_game_if_unset(path, game);
         }
         if !note.trim().is_empty() {
             self.library.set_note(path, note);

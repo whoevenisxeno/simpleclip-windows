@@ -1,5 +1,21 @@
 # Clip sharing changelog
 
+## 2.1.0
+
+### Added
+- Watch a vault clip without downloading it, in SimpleClip's own player: click it, or choose Watch. Play, pause, seek and volume, with its bookmarks and description under the video. Download, Trim and edit, Compress for Discord and Copy file are one click away. Only the parts you watch are fetched. Friends' clips are downloaded, not streamed.
+- Previews, bookmarks, descriptions and game now travel both ways. A friend's list and the accept question show them, and a clip you receive keeps them in your clips.
+
+### Fixed
+- Vault clips show their bookmarks and their description together.
+- A clip you already had on this PC gets its bookmarks and description too.
+- A preview too big to send is made smaller instead of being left out, and a failed one is tried again. The vault server makes any that are still missing.
+- The Join box empties after you connect to a typed address.
+
+### Compatibility
+- Both friends need Clip sharing 2.1.0. Older versions can't connect to it.
+- Watching needs the vault server updated to 1.2.0 (run deploy.sh again; clips and keys are kept). The server makes previews only if it has FFmpeg.
+
 ## 2.0.0
 
 ### Changed

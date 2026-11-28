@@ -41,6 +41,9 @@ pub enum Ask {
         note: String,
         #[serde(default)]
         tags: Vec<Tag>,
+        /// The game it belongs to, when the file's name doesn't say.
+        #[serde(default)]
+        game: String,
     },
     /// Opens the add-on's own page.
     OpenPage,
@@ -75,7 +78,9 @@ pub fn parse(text: &str) -> Option<Ask> {
             path,
             note,
             mut tags,
+            game,
         } => {
+            let game: String = game.chars().filter(|c| !c.is_control()).take(60).collect();
             tags.truncate(MAX_TAGS);
             for tag in &mut tags {
                 tag.name = tag
@@ -87,7 +92,12 @@ pub fn parse(text: &str) -> Option<Ask> {
             }
             tags.retain(|t| !t.name.trim().is_empty());
             let note = note.chars().take(MAX_NOTE).collect();
-            (media(&path) && path.is_file()).then_some(Ask::Annotate { path, note, tags })
+            (media(&path) && path.is_file()).then_some(Ask::Annotate {
+                path,
+                note,
+                tags,
+                game,
+            })
         }
         ask => {
             let usable = match &ask {

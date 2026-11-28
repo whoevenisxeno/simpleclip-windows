@@ -326,6 +326,7 @@ fn a_hostile_friend_cannot_push_a_file_without_a_yes() {
             xfer: 3,
             name: r"..\..\run.exe".into(),
             size: 5,
+            meta: Default::default(),
         })
         .unwrap();
     std::thread::sleep(Duration::from_millis(500));
@@ -366,6 +367,7 @@ fn an_offer_cannot_be_swapped_under_the_question() {
         xfer: 7,
         name: name.into(),
         size,
+        meta: Default::default(),
     };
     link.writer.send(&offer("photo.png", 200_000)).unwrap();
     link.writer.send(&offer("other.mkv", 8_000_000)).unwrap();
@@ -386,5 +388,103 @@ fn an_offer_cannot_be_swapped_under_the_question() {
         .iter()
         .any(|e| matches!(e, Event::OfferGone { xfer: 7, .. })));
     host.close();
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+fn fake_meta(path: &Path) -> sc_share::vault::Meta {
+    sc_share::vault::Meta {
+        note: format!(
+            "about {}\u{202E}",
+            path.file_name().unwrap().to_string_lossy()
+        ),
+        tags: vec![sc_share::media::Tag {
+            name: "Clutch".into(),
+            color: [48, 209, 88],
+        }],
+        game: "Valorant".into(),
+        taken: 1_700_000_000,
+    }
+}
+
+/// Big enough to need several pieces.
+fn fake_preview(_: &Path) -> Option<Vec<u8>> {
+    let mut out = b"\x89PNG\r\n\x1a\n".to_vec();
+    out.extend((0..150_000u32).map(|i| (i % 255) as u8));
+    Some(out)
+}
+
+#[test]
+fn previews_tags_and_descriptions_travel_with_clips() {
+    let dir = temp("meta");
+    let p = pair(&dir, true);
+    let describer = sc_share::p2p::Describer {
+        meta: fake_meta,
+        preview: fake_preview,
+    };
+    p.host.set_describer(describer);
+    let file = clip(&dir, "ace.mp4", 500);
+    p.host.set_shares(std::slice::from_ref(&file));
+    let item = listed(&p, 1).remove(0);
+    assert_eq!(item.meta.game, "Valorant");
+    assert_eq!(
+        item.meta.note, "about ace.mp4",
+        "direction marks are removed"
+    );
+    assert_eq!(item.meta.tags[0].name, "Clutch");
+
+    p.guest.want_preview(p.guest_session, item.id);
+    p.guest.want_preview(p.guest_session, item.id);
+    let end = Instant::now() + Duration::from_secs(10);
+    while p.guest.preview(p.guest_session, item.id).is_none() {
+        assert!(Instant::now() < end, "the preview never arrived");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let got = p.guest.preview(p.guest_session, item.id).unwrap();
+    assert_eq!(*got, fake_preview(&file).unwrap());
+
+    p.guest.get(p.guest_session, item.id).unwrap();
+    let (path, meta) = wait(&p.guest_rx, |e| match e {
+        Event::Received { path, meta } => Some((path, meta)),
+        _ => None,
+    });
+    assert!(path.is_file());
+    assert_eq!(meta.tags, item.meta.tags);
+    assert_eq!(meta.note, item.meta.note);
+
+    // A pushed clip carries them too, and has a preview before the answer.
+    p.host.offer(p.host_session, &file).unwrap();
+    let xfer = wait(&p.guest_rx, |e| match e {
+        Event::Offered { xfer, .. } => Some(xfer),
+        _ => None,
+    });
+    assert_eq!(
+        p.guest.offer_meta(p.guest_session, xfer).unwrap().game,
+        "Valorant"
+    );
+    p.guest.want_preview(p.guest_session, xfer);
+    let end = Instant::now() + Duration::from_secs(10);
+    while p.guest.preview(p.guest_session, xfer).is_none() {
+        assert!(Instant::now() < end, "the offer's preview never arrived");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn a_long_list_with_long_descriptions_still_arrives_whole() {
+    let dir = temp("bigpages");
+    let p = pair(&dir, true);
+    p.host.set_describer(sc_share::p2p::Describer {
+        meta: |_| sc_share::vault::Meta {
+            note: "\u{00e8}".repeat(2000),
+            ..Default::default()
+        },
+        preview: |_| None,
+    });
+    let files: Vec<PathBuf> = (0..200)
+        .map(|i| clip(&dir, &format!("clip number {i}.mp4"), 10))
+        .collect();
+    p.host.set_shares(&files);
+    assert_eq!(listed(&p, 200).len(), 200);
     let _ = std::fs::remove_dir_all(dir);
 }

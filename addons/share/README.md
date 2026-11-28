@@ -29,9 +29,12 @@ older versions have **Send...** in a clip's details.)
 Paste your vault key once. It then works like your own clip library and a file
 manager: previews, search, grouping by game, date or bookmark, folders, drag
 onto a folder, select several, grid or list. **Upload clips** shows your local
-clips to tick. Click a clip for its details: Play, Trim and edit, Copy file,
-Compress for Discord, Download, bookmarks, folder and note. Those that need the
-video download it once into `Shared with me`, where it is an ordinary clip.
+clips to tick. Click a clip to **watch it without downloading**: only the parts you
+watch are fetched, and nothing is saved. From there, or from its right-click
+menu: Details, Trim and edit, Copy file, Compress for Discord and Download.
+Those that need the whole file download it once into `Shared with me`, where it
+is an ordinary clip. Previews, bookmarks, descriptions and game go with every
+clip.
 
 To run a vault, see [vault/README.md](vault/README.md).
 
@@ -47,6 +50,9 @@ To run a vault, see [vault/README.md](vault/README.md).
 | Same network or VPN | Together at home, or on Tailscale, Nebula or WireGuard. |
 | Through Cloudflare | A [quick tunnel](https://developers.cloudflare.com/cloudflare-one/connections/connect-networks/do-more-with-tunnels/trycloudflare/). No router setup. The first use downloads cloudflared. |
 | Through my router | Direct. Needs UPnP and a public address. |
+
+A friend's clips show their preview, bookmarks and description, and you
+download the ones you want. Watching without downloading is for vaults only.
 
 You can also type an address. Then both of you compare the safety code before
 anything is shared. Clips you receive go to `Shared with me` in your clips
@@ -71,7 +77,8 @@ to it.
 
 ```powershell
 cd addons\share
-cargo test                                  # needs Python on PATH
+# set FFMPEG_DIR as for SimpleClip; Python and FFmpeg's bin must be on PATH
+cargo test
 cd vault; python -m unittest test_server
 powershell -ExecutionPolicy Bypass -File ..\package.ps1
 ```
@@ -95,6 +102,9 @@ folder and start the program. `SC_SHARE_DATA` moves its data folder.
 | `src/media.rs` | your local clips, read as SimpleClip reads them |
 | `src/net.rs` | local addresses, router port |
 | `src/vault.rs` | vault client |
+| `src/stream.rs` | the relay that lets the player watch a vault clip |
+| `src/app/watch.rs`, `src/app/player.rs` | the watch screen; SimpleClip's player, copied |
+| `build.rs`, `ffmpeg-delay.ps1` | load SimpleClip's FFmpeg only when something plays |
 | `src/app/library.rs` | the library view used everywhere |
 | `src/app/` | the window; `hosted.rs` is the page inside SimpleClip |
 | `src/look/` | theme and widgets copied from SimpleClip |

@@ -4,6 +4,7 @@ use super::library::{self, Entry as Menu, Group, Item, Out, Setup, View};
 use super::modal::Dialog;
 use super::picker::Target;
 use super::thumbs::Source;
+use super::watch::Watch;
 use super::{background, file_label, take, App, Slot};
 use crate::data::{self, Settings, VaultAccount};
 use crate::look::theme::{self, icon, pal_ui};
@@ -19,7 +20,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 const REFRESH: Duration = Duration::from_secs(30);
-const PREVIEW_LIMIT: u64 = 500 * 1024;
+const PREVIEW_LIMIT: usize = 480 * 1024;
 
 /// What to do with a vault clip once it is on this PC.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -95,6 +96,9 @@ pub struct Details {
     pub folder: String,
 }
 
+/// A vault signed in to: the client, the key it came from and who we are there.
+type Joined = Result<(Client, String, Info), String>;
+
 #[derive(Default)]
 pub struct VaultState {
     client: Option<Client>,
@@ -111,7 +115,7 @@ pub struct VaultState {
     error: Option<String>,
     loaded: bool,
     listing: Option<Slot<Result<Listing, String>>>,
-    joining: Option<Slot<Result<(Client, String, Info), String>>>,
+    joining: Option<Slot<Joined>>,
     change: Option<Slot<Result<(), String>>>,
     waiting: VecDeque<Task>,
     active: Option<Transfer>,
@@ -130,41 +134,19 @@ fn parent_of(path: &str) -> &str {
     path.rsplit_once('/').map_or("", |(a, _)| a)
 }
 
-/// The note, bookmarks, game and date of one of your clips.
-pub fn meta_of(file: &Path, library: &media::Library) -> Meta {
-    let found = file
-        .parent()
-        .map(|folder| media::scan(&[folder.to_path_buf()], library));
-    found
-        .unwrap_or_default()
-        .into_iter()
-        .find(|c| c.path == file)
-        .map(|c| Meta {
-            note: c.note,
-            tags: c.tags,
-            game: c.game,
-            taken: media::unix_secs(c.taken),
-        })
-        .unwrap_or_default()
-}
-
-/// Sends the clip's preview along, so the vault looks like your library.
+/// Sends the clip's preview along, so the vault looks like your library. A
+/// big picture is made smaller, and a hiccup is tried again. If it still
+/// fails, the server makes one itself.
 fn send_preview(client: &Client, file: &Path, path: &str) {
-    let picture = if file
-        .extension()
-        .is_some_and(|e| e.eq_ignore_ascii_case("png"))
-    {
-        Some(file.to_path_buf())
-    } else {
-        media::preview_file(file)
-    };
-    let Some(bytes) = picture
-        .filter(|p| p.metadata().is_ok_and(|m| m.len() <= PREVIEW_LIMIT))
-        .and_then(|p| std::fs::read(p).ok())
-    else {
+    let Some(bytes) = media::small_preview(file, PREVIEW_LIMIT) else {
         return;
     };
-    let _ = client.put_thumb(path, &bytes);
+    for attempt in 1..=3 {
+        if client.put_thumb(path, &bytes).is_ok() {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(500 * attempt));
+    }
 }
 
 impl VaultState {
@@ -460,8 +442,14 @@ impl App {
         let Some(entry) = self.vault.entry(inside).filter(|e| !e.dir).cloned() else {
             return;
         };
+        if after == After::Play {
+            return self.watch_clip(ctx, inside);
+        }
         match self.local_copy(&entry.sha, entry.size) {
-            Some(path) => self.use_clip(ctx, &path, after, true),
+            Some(path) => {
+                self.annotate(&path, &entry.meta);
+                self.use_clip(ctx, &path, after, true);
+            }
             None => {
                 let path = self.vault.full(inside);
                 self.vault.queue(Task::Download {
@@ -472,6 +460,19 @@ impl App {
                 });
             }
         }
+    }
+
+    /// Plays a vault clip straight from the vault, or from this PC if it is
+    /// already here.
+    pub fn watch_clip(&mut self, ctx: &egui::Context, inside: &str) {
+        let Some(entry) = self.vault.entry(inside).filter(|e| !e.dir).cloned() else {
+            return;
+        };
+        self.vault.details = None;
+        let local = self.local_copy(&entry.sha, entry.size);
+        let remote = local.is_none().then(|| self.vault.client()).flatten();
+        let path = self.vault.full(inside);
+        self.watch = Some(Watch::open(ctx, entry, &path, remote, local));
     }
 
     /// A clip on this PC, handed to SimpleClip's own tools.
@@ -550,7 +551,7 @@ impl App {
     pub fn upload(&mut self, files: Vec<PathBuf>, folder: &str) {
         let library = media::Library::load();
         for file in files {
-            let meta = meta_of(&file, &library);
+            let meta = media::meta_of(&file, &library);
             self.vault.queue(Task::Upload {
                 file,
                 folder: folder.to_string(),
@@ -659,7 +660,7 @@ impl App {
         }
     }
 
-    fn open_item(&mut self, _ctx: &egui::Context, id: &str) {
+    fn open_item(&mut self, ctx: &egui::Context, id: &str) {
         match self.vault.entry(id) {
             Some(e) if e.dir => {
                 self.vault.here = id.to_string();
@@ -667,7 +668,7 @@ impl App {
                 self.vault.view.search.clear();
                 self.vault.view.clear();
             }
-            Some(_) => self.vault.open_details(id),
+            Some(_) => self.watch_clip(ctx, id),
             None => {}
         }
     }
@@ -742,7 +743,7 @@ pub fn poll(app: &mut App, ctx: &egui::Context) {
                 app.settings.downloads.insert(sha, path.clone());
                 app.store();
                 // Now an ordinary clip of yours, with its notes and bookmarks.
-                app.ask_host(serde_json::json!({ "do": "annotate", "path": path, "note": meta.note, "tags": meta.tags }));
+                app.annotate(&path, &meta);
                 app.ask_host(serde_json::json!({ "do": "rescan" }));
                 if after == After::Keep {
                     app.note(true, format!("Saved {}", path.display()));
@@ -854,7 +855,7 @@ fn menu(chosen: &[&Item], folders: &[String], tags: &[Tag], mine: bool) -> Vec<M
         out.push(item("Open", Cmd::Open));
     }
     if one && clips {
-        out.push(item("Play", Cmd::Do(After::Play)));
+        out.push(item("Watch", Cmd::Do(After::Play)));
         if !chosen[0].is_image() {
             out.push(item("Edit", Cmd::Do(After::Edit)));
         }
@@ -1308,7 +1309,7 @@ pub fn details_sheet(app: &mut App, ui: &mut egui::Ui, ctx: &egui::Context) {
                 ),
             );
             ui.horizontal_wrapped(|ui| {
-                if primary_button(ui, Some(icon::PLAY), "Play").clicked() {
+                if primary_button(ui, Some(icon::PLAY), "Watch").clicked() {
                     after = Some(After::Play);
                 }
                 if !image && quiet_button(ui, Some(icon::CUT), "Trim and edit").clicked() {

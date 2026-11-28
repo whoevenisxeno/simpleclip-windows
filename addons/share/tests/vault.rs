@@ -105,7 +105,7 @@ fn upload_browse_and_download_through_the_real_server() {
     assert_eq!(list.len(), 1);
     assert_eq!(list[0].name, saved);
     assert_eq!(list[0].meta, meta);
-    assert!(!list[0].thumb && list[0].sha.len() == 64);
+    assert!(list[0].sha.len() == 64);
     let inside = format!("shared/best of/{saved}");
     let picture = b"\x89PNG\r\n\x1a\nnot much of a picture".to_vec();
     client.put_thumb(&inside, &picture).unwrap();

@@ -26,6 +26,8 @@ class VaultTest(unittest.TestCase):
         self.keys = {name: self.add(name, role) for name, role in
                      [("ann", "member"), ("bob", "member"), ("root", "admin"), ("eve", "viewer")]}
         self.vault = server.Vault(self.root)
+        # Tests that want server-made previews switch this on themselves.
+        self.vault.ffmpeg = None
         self.http = server.Server(("127.0.0.1", 0), self.vault, quiet=True)
         threading.Thread(target=self.http.serve_forever, daemon=True).start()
 
@@ -251,6 +253,75 @@ class VaultTest(unittest.TestCase):
         self.assertTrue(self.entries("bob", "list", "shared")[0]["thumb"])
         self.upload("ann", "mine", "secret.mp4")
         self.assertEqual(self.call("bob", "GET", "/v1/thumb?path=mine/secret.mp4")[0], 404)
+
+    def ranged(self, who, spec, path="shared/a.mp4"):
+        conn = http.client.HTTPConnection(*self.http.server_address, timeout=10)
+        conn.request("GET", f"/v1/file?path={path}",
+                     headers={"Authorization": f"Bearer {self.keys[who]}", "Range": spec})
+        res = conn.getresponse()
+        got = (res.status, res.read(), res.getheader("Content-Range"))
+        conn.close()
+        return got
+
+    def test_part_of_a_clip_can_be_watched(self):
+        self.upload("ann", "shared", "a.mp4")
+        size = len(CLIP)
+        self.assertEqual(self.ranged("bob", "bytes=0-9"), (206, CLIP[:10], f"bytes 0-9/{size}"))
+        self.assertEqual(self.ranged("eve", "bytes=100-")[1], CLIP[100:])
+        self.assertEqual(self.ranged("bob", "bytes=-5")[1], CLIP[-5:])
+        self.assertEqual(self.ranged("bob", f"bytes=5-{size * 9}")[1], CLIP[5:])
+        for bad in (f"bytes={size}-", "bytes=9-2"):
+            self.assertEqual(self.ranged("bob", bad)[0], 416, bad)
+        # Anything stranger than one simple range gets the whole file.
+        for odd in ("bytes=0-1,5-9", "items=0-3", "bytes=-"):
+            self.assertEqual(self.ranged("bob", odd)[:2], (200, CLIP), odd)
+        self.upload("ann", "mine", "secret.mp4")
+        self.assertEqual(self.ranged("bob", "bytes=0-9", "mine/secret.mp4")[0], 404)
+
+    def test_the_server_makes_a_missing_preview_once(self):
+        self.upload("ann", "shared", "a.mp4")
+        png = b"\x89PNG\r\n\x1a\nmade here"
+        calls = []
+
+        def fake(source, ext):
+            calls.append((Path(source).name, ext))
+            return png
+
+        self.vault.ffmpeg, self.vault.picture_of = "ffmpeg", fake
+        self.assertTrue(self.entries("bob", "list", "shared")[0]["thumb"])
+        self.assertEqual(self.vault.make_missing_previews(), 1)
+        for _ in range(2):
+            self.assertEqual(self.call("bob", "GET", "/v1/thumb?path=shared/a.mp4"), (200, png))
+        self.assertEqual(calls, [("a.mp4", "mp4")])
+
+    def test_a_clip_no_picture_can_come_from_is_not_retried(self):
+        self.upload("ann", "shared", "a.mp4")
+        calls = []
+        self.vault.ffmpeg = "ffmpeg"
+        self.vault.picture_of = lambda *a: calls.append(a)
+        for _ in range(3):
+            self.assertEqual(self.call("bob", "GET", "/v1/thumb?path=shared/a.mp4")[0], 404)
+        self.assertEqual(len(calls), 1)
+        self.assertFalse(self.entries("bob", "list", "shared")[0]["thumb"])
+
+    def test_the_preview_command_pins_the_reader_and_the_protocol(self):
+        seen = []
+        original = server.subprocess.run
+
+        def spy(command, **options):
+            seen.append(command)
+            raise OSError("not run here")
+
+        server.subprocess.run = spy
+        try:
+            self.vault.ffmpeg = "ffmpeg"
+            self.assertIsNone(self.vault.picture_of(Path("x.mp4"), "mp4"))
+        finally:
+            server.subprocess.run = original
+        command = seen[0]
+        self.assertEqual(command[command.index("-protocol_whitelist") + 1], "file")
+        self.assertEqual(command[command.index("-f") + 1], "mov")
+        self.assertLess(command.index("-f"), command.index("-i"))
 
     def test_the_whole_tree_in_one_go(self):
         self.post("ann", "/v1/mkdir", {"path": "shared/a"})

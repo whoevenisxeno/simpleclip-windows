@@ -7,6 +7,7 @@ pub mod net;
 pub mod notice;
 pub mod p2p;
 pub mod safe;
+pub mod stream;
 pub mod tunnel;
 pub mod vault;
 pub mod wire;

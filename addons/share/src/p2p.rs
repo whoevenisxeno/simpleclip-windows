@@ -9,7 +9,9 @@
 //! - a file is only written if you asked for it or said yes to it.
 
 use crate::safe;
+use crate::vault::{tidy_meta, Meta};
 use crate::wire::{self, Frame, Item, Keys, Link, Msg, CHUNK};
+use base64::Engine;
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::fs::File;
@@ -29,7 +31,15 @@ const MAX_HANDSHAKES: usize = 8;
 const MAX_WAITING: usize = 3;
 const MAX_SESSIONS: usize = 8;
 const MAX_SHARES: usize = 400;
-const PAGE: usize = 60;
+/// How much of a share list goes in one message.
+const PAGE_BYTES: usize = 40_000;
+/// Descriptions in a share list are shortened to this.
+const LIST_NOTE: usize = 400;
+const PREVIEW_PART: usize = 40_000;
+const PREVIEW_PARTS: usize = 8;
+pub const MAX_PREVIEW: usize = 200 * 1024;
+/// Preview pictures kept for, or made for, one friend on one connection.
+const MAX_PREVIEWS: usize = 500;
 const MAX_QUEUE: usize = 32;
 const MAX_OFFERS: usize = 20;
 /// Offers one friend can make on one connection, answered or not.
@@ -39,6 +49,22 @@ const COOL_OFF: Duration = Duration::from_secs(60);
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|p| p.into_inner())
+}
+
+/// How the app describes its own clips. Without one, clips are sent bare.
+#[derive(Clone, Copy)]
+pub struct Describer {
+    pub meta: fn(&Path) -> Meta,
+    pub preview: fn(&Path) -> Option<Vec<u8>>,
+}
+
+impl Default for Describer {
+    fn default() -> Self {
+        Self {
+            meta: |_| Meta::default(),
+            preview: |_| None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Default)]
@@ -83,6 +109,12 @@ pub enum Event {
     Disconnected {
         session: u64,
         why: String,
+    },
+    /// A friend's clip arrived, with what they wrote about it. Sent just
+    /// before `Done`.
+    Received {
+        path: PathBuf,
+        meta: Meta,
     },
     RemoteList {
         session: u64,
@@ -132,6 +164,7 @@ enum Out {
 }
 
 struct Incoming {
+    meta: Meta,
     name: String,
     size: u64,
     done: u64,
@@ -145,9 +178,15 @@ struct State {
     verified: bool,
     remote: Vec<Item>,
     /// Files we asked for or accepted and that have not started yet.
-    expected: HashMap<u64, (String, u64)>,
+    expected: HashMap<u64, (String, u64, Meta)>,
     /// Offers from the friend waiting for the user.
-    offered: HashMap<u64, (String, u64)>,
+    offered: HashMap<u64, (String, u64, Meta)>,
+    /// Previews we asked for, and the pieces that have come so far.
+    asked_previews: HashSet<u64>,
+    preview_parts: HashMap<u64, Vec<Option<String>>>,
+    previews: HashMap<u64, Arc<Vec<u8>>>,
+    /// Previews the friend has already had from us.
+    served: HashSet<u64>,
     /// Every offer number the friend has used. None can be used again, so what
     /// the user is shown cannot be swapped before they answer.
     seen_offers: HashSet<u64>,
@@ -157,7 +196,12 @@ struct State {
     sending: usize,
 }
 
+/// Someone asking to connect: their key, and where the answer goes.
+type Waiting = ([u8; 32], Sender<bool>);
+
 struct Session {
+    /// Previews waiting to be made for this friend.
+    jobs: Sender<Job>,
     peer: Peer,
     incoming: bool,
     out: Sender<Out>,
@@ -175,8 +219,9 @@ struct Inner {
     keys: Keys,
     policy: Mutex<Policy>,
     shares: Mutex<Vec<Share>>,
+    describer: Mutex<Describer>,
     sessions: Mutex<HashMap<u64, Arc<Session>>>,
-    waiting: Mutex<HashMap<u64, ([u8; 32], Sender<bool>)>>,
+    waiting: Mutex<HashMap<u64, Waiting>>,
     progress: Mutex<BTreeMap<(u64, u64), Progress>>,
     listening: Mutex<Option<Listening>>,
     handshakes: AtomicUsize,
@@ -219,15 +264,25 @@ impl Inner {
 
     fn share_pages(&self) -> Vec<Msg> {
         let items: Vec<Item> = lock(&self.shares).iter().map(|s| s.item.clone()).collect();
-        if items.is_empty() {
-            return vec![Msg::List { first: true, items }];
+        let mut pages: Vec<Vec<Item>> = vec![Vec::new()];
+        let mut size = 0;
+        for item in items {
+            let bytes = serde_json::to_vec(&item).map_or(0, |b| b.len()) + 1;
+            if size + bytes > PAGE_BYTES && size > 0 {
+                pages.push(Vec::new());
+                size = 0;
+            }
+            size += bytes;
+            if let Some(page) = pages.last_mut() {
+                page.push(item);
+            }
         }
-        items
-            .chunks(PAGE)
+        pages
+            .into_iter()
             .enumerate()
-            .map(|(i, c)| Msg::List {
+            .map(|(i, items)| Msg::List {
                 first: i == 0,
-                items: c.to_vec(),
+                items,
             })
             .collect()
     }
@@ -255,6 +310,7 @@ impl Node {
             keys,
             policy: Mutex::new(policy),
             shares: Mutex::default(),
+            describer: Mutex::default(),
             sessions: Mutex::default(),
             waiting: Mutex::default(),
             progress: Mutex::default(),
@@ -287,6 +343,34 @@ impl Node {
             .collect();
         for id in kicked {
             self.disconnect(id);
+        }
+    }
+
+    pub fn set_describer(&self, describer: Describer) {
+        *lock(&self.inner.describer) = describer;
+    }
+
+    /// The preview of a friend's clip, once it has arrived.
+    pub fn preview(&self, session: u64, id: u64) -> Option<Arc<Vec<u8>>> {
+        lock(&self.inner.session(session)?.state)
+            .previews
+            .get(&id)
+            .cloned()
+    }
+
+    /// Asks for the preview of a clip the friend shares or offers. Asking
+    /// again does nothing.
+    pub fn want_preview(&self, session: u64, id: u64) {
+        let Some(s) = self.inner.session(session) else {
+            return;
+        };
+        let mut st = lock(&s.state);
+        let new = st.verified
+            && st.previews.len() < MAX_PREVIEWS
+            && !st.previews.contains_key(&id)
+            && st.asked_previews.insert(id);
+        if new {
+            let _ = s.out.send(Out::Msg(Msg::GetPreview { id }));
         }
     }
 
@@ -410,8 +494,15 @@ impl Node {
                     .iter()
                     .find(|s| &s.path == p)
                     .map_or_else(safe::random_u64, |s| s.item.id);
+                let mut meta = (lock(&self.inner.describer).meta)(p);
+                meta.note = meta.note.chars().take(LIST_NOTE).collect();
                 next.push(Share {
-                    item: Item { id, name, size },
+                    item: Item {
+                        id,
+                        name,
+                        size,
+                        meta,
+                    },
                     path: p.clone(),
                 });
             }
@@ -453,8 +544,9 @@ impl Node {
             .ok_or("that clip is gone")?;
         let name = safe::clean_name(&found.name).ok_or("that is not a clip")?;
         let size = found.size;
+        let meta = found.meta.clone();
         let xfer = safe::random_u64();
-        st.expected.insert(xfer, (name, size));
+        st.expected.insert(xfer, (name, size, meta));
         let _ = s.out.send(Out::Msg(Msg::Get { id: item, xfer }));
         Ok(())
     }
@@ -473,7 +565,13 @@ impl Node {
         let xfer = safe::random_u64();
         st.offers_out
             .insert(xfer, (path.to_path_buf(), name.clone(), size));
-        let _ = s.out.send(Out::Msg(Msg::Offer { xfer, name, size }));
+        let meta = (lock(&self.inner.describer).meta)(path);
+        let _ = s.out.send(Out::Msg(Msg::Offer {
+            xfer,
+            name,
+            size,
+            meta,
+        }));
         Ok(())
     }
 
@@ -495,6 +593,14 @@ impl Node {
             }
         };
         let _ = s.out.send(Out::Msg(msg));
+    }
+
+    /// What the friend wrote about a clip they are offering.
+    pub fn offer_meta(&self, session: u64, xfer: u64) -> Option<Meta> {
+        lock(&self.inner.session(session)?.state)
+            .offered
+            .get(&xfer)
+            .map(|o| o.2.clone())
     }
 
     pub fn progress(&self) -> Vec<((u64, u64), Progress)> {
@@ -704,7 +810,11 @@ fn run(inner: &Arc<Inner>, link: Link, peer: Peer, through: Option<u64>, verifie
     let Some(stream) = writer.socket() else {
         return;
     };
+    let (jobs, waiting_jobs) = mpsc::channel();
+    let previews_out = tx.clone();
+    std::thread::spawn(move || preview_worker(waiting_jobs, previews_out));
     let session = Arc::new(Session {
+        jobs,
         peer: peer.clone(),
         incoming,
         out: tx,
@@ -780,10 +890,13 @@ fn receive(inner: &Arc<Inner>, s: &Arc<Session>, frame: Frame) -> Result<(), Str
                     break;
                 }
                 if let Some(name) = safe::clean_name(&i.name).filter(|_| i.size <= safe::MAX_FILE) {
+                    let mut meta = i.meta;
+                    tidy_meta(&mut meta);
                     st.remote.push(Item {
                         id: i.id,
                         name,
                         size: i.size,
+                        meta,
                     });
                 }
             }
@@ -812,7 +925,13 @@ fn receive(inner: &Arc<Inner>, s: &Arc<Session>, frame: Frame) -> Result<(), Str
                 }),
             }
         }
-        Msg::Offer { xfer, name, size } => {
+        Msg::Offer {
+            xfer,
+            name,
+            size,
+            mut meta,
+        } => {
+            tidy_meta(&mut meta);
             let name = safe::clean_name(&name);
             let mut st = lock(&s.state);
             match name {
@@ -826,7 +945,7 @@ fn receive(inner: &Arc<Inner>, s: &Arc<Session>, frame: Frame) -> Result<(), Str
                         && st.seen_offers.len() < MAX_OFFERS_EVER
                         && st.seen_offers.insert(xfer) =>
                 {
-                    st.offered.insert(xfer, (name.clone(), size));
+                    st.offered.insert(xfer, (name.clone(), size, meta));
                     drop(st);
                     inner.emit(Event::Offered {
                         session: id,
@@ -869,7 +988,7 @@ fn receive(inner: &Arc<Inner>, s: &Arc<Session>, frame: Frame) -> Result<(), Str
         Msg::Start { xfer, size } => {
             let mut st = lock(&s.state);
             // The name and size are the ones the user saw and agreed to.
-            let Some((name, want)) = st.expected.remove(&xfer) else {
+            let Some((name, want, meta)) = st.expected.remove(&xfer) else {
                 return Ok(());
             };
             let started = if size == want {
@@ -891,6 +1010,7 @@ fn receive(inner: &Arc<Inner>, s: &Arc<Session>, frame: Frame) -> Result<(), Str
                     st.receiving.insert(
                         xfer,
                         Incoming {
+                            meta,
                             name,
                             size,
                             done: 0,
@@ -911,8 +1031,15 @@ fn receive(inner: &Arc<Inner>, s: &Arc<Session>, frame: Frame) -> Result<(), Str
             let got = lock(&s.state).receiving.remove(&xfer);
             if let Some(r) = got {
                 let name = r.name.clone();
+                let meta = r.meta.clone();
                 let dir = lock(&inner.policy).download_dir.clone();
                 let result = keep(r, &dir, &sha256).map(Some);
+                if let Ok(Some(path)) = &result {
+                    inner.emit(Event::Received {
+                        path: path.clone(),
+                        meta,
+                    });
+                }
                 inner.done((id, xfer), name, false, result);
             }
         }
@@ -941,11 +1068,102 @@ fn receive(inner: &Arc<Inner>, s: &Arc<Session>, frame: Frame) -> Result<(), Str
                 }
             }
         }
+        Msg::GetPreview { id: wanted } => {
+            let shared = lock(&inner.shares)
+                .iter()
+                .find(|x| x.item.id == wanted)
+                .map(|x| x.path.clone());
+            let mut st = lock(&s.state);
+            let path = shared.or_else(|| st.offers_out.get(&wanted).map(|o| o.0.clone()));
+            // The same rule as for the clip itself, once for each clip.
+            if let Some(path) = path {
+                if st.verified && st.served.len() < MAX_PREVIEWS && st.served.insert(wanted) {
+                    let describer = *lock(&inner.describer);
+                    let _ = s.jobs.send((wanted, path, describer));
+                }
+            }
+        }
+        Msg::Preview {
+            id: about,
+            part,
+            parts,
+            data,
+        } => {
+            if take_preview(&mut lock(&s.state), about, part, parts, data) {
+                inner.emit(Event::RemoteList { session: id });
+            }
+        }
         Msg::Hello { .. } | Msg::Welcome { .. } | Msg::Denied { .. } => {
             return Err("unexpected message".into())
         }
     }
     Ok(())
+}
+
+/// Collects the pieces of a preview we asked for. True once it is whole.
+fn take_preview(st: &mut State, id: u64, part: u8, parts: u8, data: String) -> bool {
+    let (part, parts) = (usize::from(part), usize::from(parts));
+    if !st.asked_previews.contains(&id)
+        || st.previews.contains_key(&id)
+        || parts == 0
+        || parts > PREVIEW_PARTS
+        || part >= parts
+        || data.len() > PREVIEW_PART
+    {
+        return false;
+    }
+    let pieces = st
+        .preview_parts
+        .entry(id)
+        .or_insert_with(|| vec![None; parts]);
+    if pieces.len() != parts {
+        return false;
+    }
+    pieces[part] = Some(data);
+    if pieces.iter().any(Option::is_none) {
+        return false;
+    }
+    let whole: String = st
+        .preview_parts
+        .remove(&id)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .collect();
+    match base64::engine::general_purpose::STANDARD.decode(whole) {
+        Ok(bytes) if bytes.len() <= MAX_PREVIEW && bytes.starts_with(b"\x89PNG") => {
+            st.previews.insert(id, Arc::new(bytes));
+            true
+        }
+        _ => false,
+    }
+}
+
+/// A preview to make: its number, the file and how to picture it.
+type Job = (u64, PathBuf, Describer);
+
+/// Makes previews one at a time, away from the connection.
+fn preview_worker(jobs: Receiver<Job>, out: Sender<Out>) {
+    for (id, path, describer) in jobs {
+        let Some(bytes) = (describer.preview)(&path).filter(|b| b.len() <= MAX_PREVIEW) else {
+            continue;
+        };
+        let text = base64::engine::general_purpose::STANDARD.encode(bytes);
+        let pieces: Vec<&[u8]> = text.as_bytes().chunks(PREVIEW_PART).collect();
+        let parts = pieces.len() as u8;
+        for (part, piece) in pieces.into_iter().enumerate() {
+            let data = String::from_utf8_lossy(piece).into_owned();
+            let msg = Msg::Preview {
+                id,
+                part: part as u8,
+                parts,
+                data,
+            };
+            if out.send(Out::Msg(msg)).is_err() {
+                return;
+            }
+        }
+    }
 }
 
 fn start_file(inner: &Inner, name: &str, size: u64) -> Result<(PathBuf, File), String> {
@@ -994,6 +1212,7 @@ fn take_chunk(inner: &Inner, s: &Session, xfer: u64, data: &[u8]) -> Result<(), 
 
 fn keep(r: Incoming, dir: &Path, sha256: &str) -> Result<PathBuf, String> {
     let Incoming {
+        meta: _,
         name,
         size,
         done,

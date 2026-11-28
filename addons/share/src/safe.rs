@@ -65,10 +65,12 @@ pub fn looks_like_media(path: &Path, name: &str) -> bool {
     let ext = name.rsplit('.').next().unwrap_or("").to_ascii_lowercase();
     let mut head = [0u8; 12];
     let read = std::fs::File::open(path).and_then(|mut f| f.read_exact(&mut head));
-    if read.is_err() {
-        return false;
-    }
-    match ext.as_str() {
+    read.is_ok() && head_matches(&head, &ext)
+}
+
+/// The same check on the first bytes alone. `ext` is in lower case.
+pub fn head_matches(head: &[u8; 12], ext: &str) -> bool {
+    match ext {
         "mp4" | "mov" => matches!(&head[4..8], b"ftyp" | b"moov" | b"mdat" | b"wide" | b"free"),
         "mkv" | "webm" => head[..4] == [0x1A, 0x45, 0xDF, 0xA3],
         "png" => head[..8] == *b"\x89PNG\r\n\x1a\n",
