@@ -55,6 +55,7 @@ pub fn show(app: &mut App, ui: &mut egui::Ui, ctx: &egui::Context) {
     );
     ready_banner(app, ui);
     connected(app, ui, ctx);
+    super::reconnect::show(app, ui, ctx);
     if app.node.port().is_some() {
         hosting_card(app, ui, ctx);
         ui.add_space(14.0);
@@ -157,6 +158,9 @@ fn connected(app: &mut App, ui: &mut egui::Ui, ctx: &egui::Context) {
                         if primary_button(ui, None, "The codes match").clicked() {
                             app.node.verify(session);
                             app.conns[at].verified = true;
+                            // We were the ones connecting if an address is waiting.
+                            let incoming = app.again.dialing.is_none();
+                            app.remember_friend(&peer, incoming);
                         }
                         if quiet_button(ui, None, "Disconnect").clicked() {
                             app.node.disconnect(session);
@@ -424,6 +428,7 @@ fn hosting_card(app: &mut App, ui: &mut egui::Ui, ctx: &egui::Context) {
     if stop {
         app.stop_hosting(ctx);
     }
+    super::reconnect::visibility(app, ui);
 }
 
 fn join(app: &mut App, ui: &mut egui::Ui) {
@@ -460,6 +465,8 @@ fn connect(app: &mut App) {
             return app.note(false, "That invite code is incomplete or damaged");
         };
         app.target.clear();
+        app.again.trying = None;
+        app.again.dialing = Some(crate::known::Reach::invite(&code));
         let direct: Vec<SocketAddr> = code.addrs.into_iter().map(SocketAddr::V4).collect();
         match code.tunnel {
             Some(host) => {

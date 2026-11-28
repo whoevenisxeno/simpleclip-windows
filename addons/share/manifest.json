@@ -1,6 +1,6 @@
 {
   "name": "share",
-  "version": "2.3.0",
+  "version": "2.4.0",
   "title": "Clip sharing",
   "about": "Send clips straight to a friend, peer to peer, or to a private vault server. Nothing opens until you say so.",
   "exe": "sc-share.exe",

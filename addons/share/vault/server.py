@@ -29,7 +29,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, quote, urlsplit
 
-VERSION = "1.3.0"
+VERSION = "1.4.0"
 GB = 1_000_000_000
 MEDIA = ("mp4", "mkv", "mov", "webm", "png", "jpg", "jpeg")
 ROLES = ("viewer", "member", "admin")
@@ -37,6 +37,9 @@ MAX_CHUNK = 32 * 1024 * 1024
 # Pieces of one upload that may arrive at the same time.
 PIECES_AT_ONCE = 4
 MAX_PIECES = 100_000
+# How long a member counts as sharing after last saying so.
+SHARING_SECONDS = 90
+INVITE_CODE = re.compile(r"^SC1-[A-Za-z0-9_-]{40,600}$")
 MAX_THUMB = 512 * 1024
 MAX_NOTE = 2000
 MAX_TAGS = 8
@@ -222,6 +225,9 @@ class Vault:
             self.db.execute("ALTER TABLE items ADD COLUMN meta TEXT NOT NULL DEFAULT ''")
         self.db.commit()
         self.uploads = {}
+        # Who is sharing right now, and their invite code. Memory only: it is
+        # never written to disk or the log.
+        self.sharing = {}
         self.ffmpeg = shutil.which("ffmpeg") if self.config["make_previews"] else None
         self.no_preview = set()
         self.preview_turn = threading.Lock()
@@ -654,6 +660,28 @@ class Vault:
             made += self.make_preview(key)
         return made
 
+    # -- who is sharing ----------------------------------------------------
+
+    def say_sharing(self, user, code):
+        if not isinstance(code, str) or not INVITE_CODE.match(code):
+            raise Fail(400, "that is not an invite code")
+        with self.lock:
+            self.sharing[user["name"]] = (code, time.time())
+
+    def stop_sharing(self, user):
+        with self.lock:
+            self.sharing.pop(user["name"], None)
+
+    def who_is_sharing(self, user):
+        """Everyone else sharing now, leaving out anyone no longer a member."""
+        members = {u["name"] for u in self.users()}
+        with self.lock:
+            now = time.time()
+            self.sharing = {name: (code, at) for name, (code, at) in self.sharing.items()
+                            if now - at < SHARING_SECONDS and name in members}
+            return [{"user": name, "code": code}
+                    for name, (code, _) in sorted(self.sharing.items()) if name != user["name"]]
+
     # -- uploads -----------------------------------------------------------
 
     def start_upload(self, user, folder, name, size, sha256, meta=None):
@@ -936,6 +964,14 @@ class Handler(BaseHTTPRequestHandler):
         vault, method, name = self.server.vault, self.command, user["name"]
         if method == "GET" and path == "/v1/info":
             self.reply(200, vault.info(user))
+        elif method == "GET" and path == "/v1/sharing":
+            self.reply(200, {"friends": vault.who_is_sharing(user)})
+        elif method == "PUT" and path == "/v1/sharing":
+            vault.say_sharing(user, self.json_body().get("code"))
+            self.reply(200, {})
+        elif method == "DELETE" and path == "/v1/sharing":
+            vault.stop_sharing(user)
+            self.reply(200, {})
         elif method == "GET" and path == "/v1/list":
             self.reply(200, {"entries": vault.listing(user, query.get("path"))})
         elif method == "GET" and path == "/v1/all":

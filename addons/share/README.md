@@ -60,6 +60,11 @@ SimpleClip minimised. Sharing has to be running, so don't quit SimpleClip.
 A friend's clips show their preview, bookmarks and description, and you
 download the ones you want. Watching without downloading is for vaults only.
 
+**Next time it's one click.** Friends you've connected with are listed with
+**Reconnect**, and **Go online** shares the same way as before so they can reach
+you. A Cloudflare tunnel changes address every time, so for that, turn on
+**Let people on your vault join without a code** and they get a **Join** button.
+
 You can also type an address. Then both of you compare the safety code before
 anything is shared. Clips you receive go to `Shared with me` in your clips
 folder.

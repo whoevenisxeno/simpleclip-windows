@@ -1,5 +1,17 @@
 # Clip sharing changelog
 
+## 2.4.0
+
+### Added
+- Getting back to friends is one click. Everyone you've connected with is listed on the Friends tab with Reconnect, which needs no code and no safety code, because it only accepts the computer holding their key.
+- Go online shares the same way as last time, so friends can reconnect to you.
+- Through a vault: switch on "Let people on your vault join without a code" while sharing, and they see you're sharing with a Join button, even through a Cloudflare tunnel. Off unless you turn it on.
+- Each saved friend can be let in without asking, or forgotten. A request from someone you've connected with before says so.
+
+### Compatibility
+- Reconnect uses the address from last time, so it works when that hasn't changed and they're sharing. A tunnel gets a new address each time: use the vault for those, or send a new code.
+- Seeing who is sharing needs the vault server 1.4.0 (run deploy.sh again; clips and keys are kept).
+
 ## 2.3.0
 
 ### Added

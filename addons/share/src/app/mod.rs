@@ -10,6 +10,7 @@ mod library;
 mod modal;
 mod picker;
 mod player;
+mod reconnect;
 mod setup;
 mod shots;
 mod squeeze;
@@ -106,6 +107,7 @@ pub struct App {
     pub copied: Option<Instant>,
     pub watch: Option<watch::Watch>,
     pub facts: estimate::Facts,
+    pub again: reconnect::Reconnect,
     came_from_clips: bool,
     pub notes: Vec<(bool, String)>,
     pub vault: vaultui::VaultState,
@@ -176,6 +178,7 @@ impl App {
             copied: None,
             watch: None,
             facts: Default::default(),
+            again: Default::default(),
             came_from_clips: false,
             notes: Vec::new(),
             vault: Default::default(),
@@ -318,14 +321,29 @@ impl App {
                         "Waiting for them to let you in. Your safety code: {safety}"
                     ))
                 }
-                Event::Connected { peer, verified, .. } => {
+                Event::Connected {
+                    peer,
+                    verified,
+                    incoming,
+                } => {
                     self.connecting = None;
                     self.note(true, format!("Connected to {}", peer.name));
+                    // By address, they are remembered once the codes match.
+                    if verified {
+                        self.remember_friend(&peer, incoming);
+                    }
                     self.conns.push(Conn { peer, verified });
                 }
                 Event::ConnectFailed(why) => {
                     self.connecting = None;
-                    self.note(false, why);
+                    self.again.dialing = None;
+                    match self.again.trying.take() {
+                        Some(name) => self.note(
+                            false,
+                            format!("Couldn't reach {name}: {why}. Ask them to press Go online, or to send a new code"),
+                        ),
+                        None => self.note(false, why),
+                    }
                 }
                 Event::Disconnected { session, .. } => {
                     if let Some(c) = self.conns.iter().find(|c| c.peer.session == session) {
@@ -753,6 +771,7 @@ impl eframe::App for App {
             }
         }
         self.alerts.find_windows(self.host.as_ref());
+        self.announce();
         self.screen(ctx);
         if let Some(mut shots) = self.shots.take() {
             shots.step(self, ctx);
@@ -764,6 +783,7 @@ impl eframe::App for App {
     fn on_exit(&mut self, _: Option<&eframe::glow::Context>) {
         self.watch = None;
         self.vault.stop_all();
+        self.again.announcer.leave();
         // Ends the tunnel's program with us.
         self.hosting.cloud = hosting::Cloud::Off;
         self.node.close();

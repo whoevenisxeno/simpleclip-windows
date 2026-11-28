@@ -2,6 +2,7 @@ pub mod app;
 pub mod data;
 pub mod decoder;
 pub mod invite;
+pub mod known;
 pub mod look;
 pub mod media;
 pub mod net;

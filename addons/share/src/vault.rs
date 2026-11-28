@@ -282,6 +282,42 @@ impl Client {
         Self::json(self.request("POST", path).send_json(body))
     }
 
+    /// Tells the other members we are sharing, with our invite code. It lapses
+    /// unless repeated.
+    pub fn say_sharing(&self, code: &str) -> Result<(), String> {
+        let body = serde_json::json!({ "code": code });
+        Self::ok(self.request("PUT", "/v1/sharing").send_json(body)).map(|_| ())
+    }
+
+    pub fn stop_sharing(&self) -> Result<(), String> {
+        Self::ok(self.request("DELETE", "/v1/sharing").call()).map(|_| ())
+    }
+
+    /// Other members sharing now: their vault name and invite code.
+    pub fn who_is_sharing(&self) -> Result<Vec<(String, String)>, String> {
+        #[derive(Deserialize)]
+        struct One {
+            user: String,
+            code: String,
+        }
+        #[derive(Deserialize)]
+        struct All {
+            friends: Vec<One>,
+        }
+        let all: All = Self::json(self.request("GET", "/v1/sharing").call())?;
+        Ok(all
+            .friends
+            .into_iter()
+            .take(100)
+            .map(|f| {
+                (
+                    safe::clean_text(&f.user, 40),
+                    f.code.chars().take(700).collect(),
+                )
+            })
+            .collect())
+    }
+
     pub fn info(&self) -> Result<Info, String> {
         let mut i: Info = Self::json(self.request("GET", "/v1/info").call())?;
         i.name = safe::clean_text(&i.name, 60);
