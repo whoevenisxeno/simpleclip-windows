@@ -137,6 +137,23 @@ fn upload_browse_and_download_through_the_real_server() {
     client.delete("shared/best of/renamed.mp4").unwrap();
     assert!(client.list("shared/best of").unwrap().is_empty());
 
+    // Who is sharing: you see the others, never yourself.
+    let made = python(&root, &["add-user", "ben"]).output().unwrap();
+    let ben = String::from_utf8_lossy(&made.stdout)
+        .trim()
+        .lines()
+        .last()
+        .unwrap()
+        .to_string();
+    let (address_b, token_b) = parse_key(&ben).unwrap();
+    let other = Client::new(&address_b, &token_b).unwrap();
+    let code = format!("SC1-{}", "A".repeat(60));
+    client.say_sharing(&code).unwrap();
+    assert!(client.who_is_sharing().unwrap().is_empty());
+    assert_eq!(other.who_is_sharing().unwrap(), [("ann".to_string(), code)]);
+    client.stop_sharing().unwrap();
+    assert!(other.who_is_sharing().unwrap().is_empty());
+
     let wrong = Client::new(&address, "wrong-wrong-wrong-wrong").unwrap();
     assert_eq!(wrong.info().unwrap_err(), "wrong vault key");
 

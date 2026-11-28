@@ -39,6 +39,15 @@ or for any other damage.
   channel you already trust** (a voice call with someone you recognise). If the
   codes differ, disconnect.
 - The host approves each new person. "Always allow" remembers that key.
+- **Friends you connect with are remembered** (name, key and last known address)
+  until you press Forget. Reconnect accepts only the computer holding that key.
+- **"Let people on your vault join without a code"** (off by default) gives your
+  invite code to **everyone with a key to your vault** while you share, including
+  people you don't know well. The code holds your network or tunnel address. The
+  server keeps it in memory only, for 90 seconds after it was last repeated, and
+  does not log it. You still approve anyone not on your Always allow list. The
+  vault's owner can see it, and a dishonest owner could list a false code: after
+  connecting to someone new this way, compare the safety code.
 - Notifications show the other person's name, which they typed themselves, on
   your screen, and it may appear on a stream or screen share. Anyone with your
   invite code can cause one. They are limited to a few a minute, and you can
@@ -145,8 +154,9 @@ or for any other damage.
 ## What is stored on your PC
 
 In `%LOCALAPPDATA%\SimpleClip\data\share-data`: your sharing name, your sharing
-key and vault token (encrypted for your Windows account), your always-allowed
-and blocked friends, and settings. No account, no analytics, no telemetry.
+key and vault token (encrypted for your Windows account), the friends you have
+connected with and their last known addresses, your always-allowed and blocked
+friends, and settings. No account, no analytics, no telemetry.
 Malware or another person using your Windows account can still use these.
 
 ## Removing it

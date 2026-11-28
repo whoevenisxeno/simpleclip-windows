@@ -69,6 +69,10 @@ pub const COMPARE: &str =
     "Compare this code with your friend over a call or chat you already trust. \
 Nothing is shared in either direction until you confirm.";
 
+pub const ON_VAULT: &str =
+    "While you share, other people with a key to your vault see that you are, and get your invite code, \
+which holds your network address (or tunnel address). You still approve anyone not on your Always allow list.";
+
 pub const SHARE_LIST: &str =
     "Every friend connected to you can see and download everything on this \
 list, with each clip's preview, bookmarks and description. It is empty again the next time you start.";
@@ -99,7 +103,7 @@ pub const UPLOAD_MINE: &str =
 It is not end-to-end encrypted.";
 
 pub const PRIVACY: &str = "What this add-on stores, only on this PC: your sharing name, your sharing key \
-and vault key (both encrypted for your Windows account), the friends you always allow or blocked, and a \
+and vault key (both encrypted for your Windows account), the friends you have connected with and where to find them, those you always allow or blocked, and a \
 few settings. There is no account, no analytics and no server of ours. It talks only to the friends you \
 connect to, your router if you ask it to, and the vault you add. Malware or another person using your \
 Windows account could still read or use these.";

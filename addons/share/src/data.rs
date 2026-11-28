@@ -57,6 +57,11 @@ pub struct Prefs {
     /// looking: a popup over whatever you're doing, and a sound.
     pub notify_popup: bool,
     pub notify_sound: bool,
+    /// While sharing, give other members of your vault your invite code, so
+    /// they can join without it being sent to them.
+    pub show_on_vault: bool,
+    /// How you last invited someone, for going online again in one click.
+    pub last_way: Option<crate::invite::Way>,
     /// Sharing turns off after this long with nobody connected.
     pub close_after_min: u32,
 }
@@ -74,6 +79,8 @@ impl Default for Prefs {
             volume: 1.0,
             notify_popup: true,
             notify_sound: true,
+            show_on_vault: false,
+            last_way: None,
             close_after_min: 120,
         }
     }
@@ -95,6 +102,8 @@ impl Prefs {
 #[serde(default)]
 pub struct Settings {
     pub prefs: Prefs,
+    /// Friends you have connected with, newest first.
+    pub known: Vec<crate::known::Known>,
     /// How fast this PC has uploaded and compressed, for time estimates.
     pub rates: crate::speed::Rates,
     pub name: String,

@@ -12,13 +12,7 @@ use std::time::{Duration, Instant};
 
 const RENEW_EVERY: Duration = Duration::from_secs((net::LEASE_SECS / 2) as u64);
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum Way {
-    #[default]
-    Local,
-    Router,
-    Tunnel,
-}
+pub use crate::invite::Way;
 
 #[derive(Default)]
 pub enum Router {
@@ -70,6 +64,10 @@ impl App {
             Err(e) => return self.note(false, e),
         };
         self.hosting.way = way;
+        if self.settings.prefs.last_way != Some(way) {
+            self.settings.prefs.last_way = Some(way);
+            self.store();
+        }
         self.idle_since = Instant::now();
         match way {
             Way::Local => {}

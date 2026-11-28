@@ -249,6 +249,8 @@ fn question(app: &mut App, ctx: &egui::Context) {
             ui.horizontal(|ui| {
                 if primary_button(ui, None, "Connect").clicked() {
                     app.connecting = Some("Connecting\u{2026}".into());
+                    app.again.trying = None;
+                    app.again.dialing = Some(crate::known::Reach::typed(addrs));
                     app.node.connect(addrs.clone(), None);
                     app.target.clear();
                     keep = false;
@@ -577,6 +579,16 @@ fn request(app: &mut App, ctx: &egui::Context, peer: &Peer, awake: bool) {
     frame(ctx, "Someone wants to connect", 460.0, |ui| {
         ui.label(RichText::new(&peer.name).size(20.0).strong());
         ui.weak(format!("ID {}   {from}", wire::fingerprint(&peer.key)));
+        let key = safe::hex(&peer.key);
+        if let Some(before) = app.settings.known.iter().find(|f| f.key == key) {
+            small(
+                ui,
+                format!(
+                    "You've connected with this computer before, as {}.",
+                    before.name
+                ),
+            );
+        }
         ui.label("Safety code:");
         ui.label(RichText::new(&peer.safety).monospace().size(24.0).strong());
         warn(ui, notice::REQUEST);

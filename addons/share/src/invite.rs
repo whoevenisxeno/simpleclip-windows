@@ -11,6 +11,15 @@ pub const PREFIX: &str = "SC1-";
 pub const DEFAULT_PORT: u16 = 47813;
 const MAX_ADDRS: usize = 8;
 
+/// How a friend gets to you.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
+pub enum Way {
+    #[default]
+    Local,
+    Router,
+    Tunnel,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct Invite {
     pub key: [u8; 32],

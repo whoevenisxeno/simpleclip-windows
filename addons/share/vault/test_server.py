@@ -215,6 +215,23 @@ class VaultTest(unittest.TestCase):
         self.assertEqual(status, 200, saved)
         self.assertEqual(self.names("ann", "shared"), ["p.mp4"])
 
+    def test_members_sharing_now_are_listed_to_the_others_only_for_a_while(self):
+        code = "SC1-" + "A" * 60
+        other = "SC1-" + "B" * 60
+        self.assertEqual(self.call("ann", "PUT", "/v1/sharing", {"code": code})[0], 200)
+        self.assertEqual(self.call("bob", "PUT", "/v1/sharing", {"code": other})[0], 200)
+        got = self.call("bob", "GET", "/v1/sharing")[1]
+        self.assertEqual(got, {"friends": [{"user": "ann", "code": code}]})
+        for bad in ("", "SC1-short", "SC1-" + "A" * 700, "SC1-" + "<" * 60, 7, None):
+            self.assertEqual(self.call("ann", "PUT", "/v1/sharing", {"code": bad})[0], 400, bad)
+        self.assertEqual(self.call("ann", "DELETE", "/v1/sharing")[0], 200)
+        self.assertEqual(self.call("bob", "GET", "/v1/sharing")[1], {"friends": []})
+        # Silence for too long counts as gone.
+        self.call("ann", "PUT", "/v1/sharing", {"code": code})
+        kept, at = self.vault.sharing["ann"]
+        self.vault.sharing["ann"] = (kept, at - server.SHARING_SECONDS - 1)
+        self.assertEqual(self.call("bob", "GET", "/v1/sharing")[1], {"friends": []})
+
     def raw(self, text):
         """Everything the server sends back on one connection."""
         with socket.create_connection(self.http.server_address, timeout=5) as conn:
