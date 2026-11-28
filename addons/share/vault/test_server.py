@@ -5,6 +5,7 @@ import hashlib
 import http.client
 import io
 import json
+import socket
 import tempfile
 import threading
 import unittest
@@ -174,6 +175,44 @@ class VaultTest(unittest.TestCase):
         self.assertEqual(self.call("ann", "PUT", url, bytes(21))[0], 413)
         self.assertEqual(self.call("bob", "PUT", url, bytes(20))[0], 404)
         self.assertEqual(self.call("ann", "PUT", f"/v1/upload/{upload_id}?offset=5", bytes(5))[0], 409)
+
+    def raw(self, text):
+        """Everything the server sends back on one connection."""
+        with socket.create_connection(self.http.server_address, timeout=5) as conn:
+            conn.sendall(text.encode())
+            got = b""
+            while True:
+                block = conn.recv(65536)
+                if not block:
+                    return got
+                got += block
+
+    def test_nothing_hidden_in_a_body_runs_as_a_second_request(self):
+        hidden = "GET /v1/info HTTP/1.1\r\nHost: v\r\nX-Pad: "
+        auth = f"Host: v\r\nAuthorization: Bearer {self.keys['ann']}\r\n"
+        size = f"Content-Length: {len(hidden)}\r\n"
+        cases = [
+            f"GET /v1/info HTTP/1.1\r\n{auth}{size}\r\n{hidden}",
+            f"GET /v1/list?path=shared HTTP/1.1\r\n{auth}{size}\r\n{hidden}",
+            f"DELETE /v1/upload/{'0' * 32} HTTP/1.1\r\n{auth}{size}\r\n{hidden}",
+            f"POST /v1/nothing HTTP/1.1\r\n{auth}{size}\r\n{hidden}",
+            f"GET /v1/info HTTP/1.1\r\n{auth}Content-Length: 0\r\n{size}\r\n{hidden}",
+            f"GET /v1/info HTTP/1.1\r\n{auth}Transfer-Encoding: chunked\r\n\r\n0\r\n\r\n{hidden}",
+        ]
+        for case in cases:
+            answer = self.raw(case + "\r\n\r\n")
+            self.assertEqual(answer.count(b"HTTP/1.1 "), 1, (case, answer))
+            self.assertIn(b"Connection: close", answer)
+
+    def test_a_repeated_long_name_can_still_be_deleted(self):
+        for long in ["a" * 116 + ".mp4", "\u00e8" * 112 + ".mp4"]:
+            first = self.upload("ann", "shared", long)
+            second = self.upload("ann", "shared", long)
+            self.assertEqual((first[0], second[0]), (200, 200), (first, second))
+            for saved in (first[1]["name"], second[1]["name"]):
+                self.assertEqual(
+                    self.call("root", "POST", "/v1/delete", {"path": f"shared/{saved}"})[0], 200, saved)
+        self.assertEqual(self.names("ann", "shared"), [])
 
     def test_forwarded_address_is_trusted_only_from_loopback(self):
         for _ in range(server.FAIL_LIMIT):

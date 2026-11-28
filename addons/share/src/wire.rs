@@ -12,7 +12,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 const PATTERN: &str = "Noise_XX_25519_ChaChaPoly_BLAKE2s";
-const PROLOGUE: &[u8] = b"SimpleClip-Share/1";
+const PROLOGUE: &[u8] = b"SimpleClip-Share/2";
 const MAX_WIRE: usize = 65535;
 pub const CHUNK: usize = 60_000;
 pub const HANDSHAKE_TIME: Duration = Duration::from_secs(10);
@@ -156,26 +156,87 @@ fn recv_step(hs: &mut HandshakeState, stream: &mut TcpStream, by: Instant) -> Re
     Ok(())
 }
 
-fn finish(hs: HandshakeState, stream: TcpStream) -> Result<Link, String> {
+fn random32() -> Result<[u8; 32], String> {
+    let mut out = [0u8; 32];
+    getrandom::getrandom(&mut out).map_err(bad)?;
+    Ok(out)
+}
+
+pub fn commitment(nonce: &[u8; 32]) -> [u8; 32] {
+    let mut h = Sha256::new();
+    h.update(b"SimpleClip safety code commitment");
+    h.update(nonce);
+    h.finalize().into()
+}
+
+fn exactly32(bytes: Vec<u8>) -> Result<[u8; 32], String> {
+    bytes
+        .try_into()
+        .map_err(|_| "not a SimpleClip connection".to_string())
+}
+
+/// The safety code mixes a random value from each side. The dialling side is
+/// locked into its value before it sees the other one, and reveals it only
+/// afterwards. So someone in the middle cannot try values until the codes on
+/// the two screens match: they get one blind guess.
+fn safety_code(
+    reader: &mut Reader,
+    writer: &mut Writer,
+    transcript: &[u8],
+    dialling: bool,
+    by: Instant,
+) -> Result<String, String> {
+    let mine = random32()?;
+    let (first, second) = if dialling {
+        writer.seal(&commitment(&mine))?;
+        let theirs = exactly32(reader.open(by)?)?;
+        writer.seal(&mine)?;
+        (mine, theirs)
+    } else {
+        let promised = exactly32(reader.open(by)?)?;
+        writer.seal(&mine)?;
+        let theirs = exactly32(reader.open(by)?)?;
+        if commitment(&theirs) != promised {
+            return Err(
+                "the other side changed its safety value: someone may be in between".into(),
+            );
+        }
+        (theirs, mine)
+    };
+    let mut h = Sha256::new();
+    h.update(transcript);
+    h.update(first);
+    h.update(second);
+    Ok(group(&hex(&h.finalize()[..6]).to_uppercase()))
+}
+
+fn finish(
+    hs: HandshakeState,
+    stream: TcpStream,
+    dialling: bool,
+    by: Instant,
+) -> Result<Link, String> {
     let remote: [u8; 32] = hs
         .get_remote_static()
         .and_then(|k| k.try_into().ok())
         .ok_or("the other side sent no key")?;
-    let digest = Sha256::digest(hs.get_handshake_hash());
-    let safety = group(&hex(&digest[..6]).to_uppercase());
+    let transcript = hs.get_handshake_hash().to_vec();
     let state = Arc::new(hs.into_stateless_transport_mode().map_err(bad)?);
     let clone = stream.try_clone().map_err(bad)?;
+    let mut reader = Reader {
+        stream: clone,
+        state: state.clone(),
+        nonce: 0,
+    };
+    let mut writer = Writer {
+        stream,
+        state,
+        nonce: 0,
+    };
+    let safety = safety_code(&mut reader, &mut writer, &transcript, dialling, by)?;
     Ok(Link {
-        reader: Reader {
-            stream: clone,
-            state: state.clone(),
-            nonce: 0,
-        },
-        writer: Writer {
-            stream,
-            state,
-            nonce: 0,
-        },
+        reader,
+        writer,
         remote,
         safety,
     })
@@ -202,7 +263,7 @@ pub fn initiate(mut stream: TcpStream, keys: &Keys, pin: Option<[u8; 32]>) -> Re
         }
     }
     send_step(&mut hs, &mut stream)?;
-    finish(hs, stream)
+    finish(hs, stream, true, by)
 }
 
 pub fn respond(mut stream: TcpStream, keys: &Keys) -> Result<Link, String> {
@@ -212,7 +273,7 @@ pub fn respond(mut stream: TcpStream, keys: &Keys) -> Result<Link, String> {
     recv_step(&mut hs, &mut stream, by)?;
     send_step(&mut hs, &mut stream)?;
     recv_step(&mut hs, &mut stream, by)?;
-    finish(hs, stream)
+    finish(hs, stream, false, by)
 }
 
 impl Writer {
@@ -250,9 +311,8 @@ impl Writer {
 }
 
 impl Reader {
-    /// Waits at most `wait` for one whole message.
-    pub fn recv(&mut self, wait: Duration) -> Result<Frame, String> {
-        let body = read_wire(&mut self.stream, Instant::now() + wait)?;
+    fn open(&mut self, by: Instant) -> Result<Vec<u8>, String> {
+        let body = read_wire(&mut self.stream, by)?;
         let mut plain = vec![0u8; body.len()];
         let n = self
             .state
@@ -260,6 +320,12 @@ impl Reader {
             .map_err(|_| "a damaged message arrived".to_string())?;
         self.nonce += 1;
         plain.truncate(n);
+        Ok(plain)
+    }
+
+    /// Waits at most `wait` for one whole message.
+    pub fn recv(&mut self, wait: Duration) -> Result<Frame, String> {
+        let mut plain = self.open(Instant::now() + wait)?;
         match plain.first() {
             Some(0) => serde_json::from_slice(&plain[1..])
                 .map(Frame::Msg)
@@ -270,5 +336,61 @@ impl Reader {
             }
             _ => Err("an unknown message arrived".into()),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::net::TcpListener;
+
+    fn pair() -> (Result<Link, String>, Result<Link, String>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let at = listener.local_addr().unwrap();
+        let host =
+            std::thread::spawn(move || respond(listener.accept().unwrap().0, &generate_keys()));
+        let guest = initiate(TcpStream::connect(at).unwrap(), &generate_keys(), None);
+        (guest, host.join().unwrap())
+    }
+
+    #[test]
+    fn both_ends_get_the_same_code_and_every_connection_a_new_one() {
+        let (a, b) = pair();
+        let (c, _d) = pair();
+        let first = a.unwrap().safety;
+        assert_eq!(first, b.unwrap().safety);
+        assert_ne!(first, c.unwrap().safety);
+    }
+
+    #[test]
+    fn a_value_other_than_the_promised_one_ends_the_connection() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let at = listener.local_addr().unwrap();
+        let host =
+            std::thread::spawn(move || respond(listener.accept().unwrap().0, &generate_keys()));
+        // A dialler that waits to see the host's value and then picks its own.
+        let mut stream = TcpStream::connect(at).unwrap();
+        let by = Instant::now() + HANDSHAKE_TIME;
+        let keys = generate_keys();
+        let mut hs = builder(&keys).build_initiator().unwrap();
+        send_step(&mut hs, &mut stream).unwrap();
+        recv_step(&mut hs, &mut stream, by).unwrap();
+        send_step(&mut hs, &mut stream).unwrap();
+        let state = Arc::new(hs.into_stateless_transport_mode().unwrap());
+        let mut reader = Reader {
+            stream: stream.try_clone().unwrap(),
+            state: state.clone(),
+            nonce: 0,
+        };
+        let mut writer = Writer {
+            stream,
+            state,
+            nonce: 0,
+        };
+        writer.seal(&commitment(&[1; 32])).unwrap();
+        reader.open(by).unwrap();
+        writer.seal(&[2; 32]).unwrap();
+        let why = host.join().unwrap().err().expect("the host accepted it");
+        assert!(why.contains("someone may be in between"), "{why}");
     }
 }

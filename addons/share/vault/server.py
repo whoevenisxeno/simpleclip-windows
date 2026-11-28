@@ -78,6 +78,15 @@ def check_segment(part):
     return part
 
 
+def numbered(name, n):
+    """'clip (2).mp4', with the stem cut so the result is still a legal name."""
+    stem, ext = name.rsplit(".", 1)
+    tail = f" ({n}).{ext}"
+    while stem and (len(stem + tail) > 120 or len((stem + tail).encode("utf-8", "surrogatepass")) > 230):
+        stem = stem[:-1]
+    return check_segment((stem.rstrip(". ") or "clip") + tail)
+
+
 def is_media(name):
     return "." in name and name.rsplit(".", 1)[1].lower() in MEDIA
 
@@ -436,10 +445,9 @@ class Vault:
                 key, parent = self.resolve(user, upload["folder"])
                 if not parent.is_dir():
                     raise Fail(404, "the folder was removed")
-                stem, ext = upload["name"].rsplit(".", 1)
-                name, n = upload["name"], 2
+                name, n = check_segment(upload["name"]), 2
                 while (parent / name).exists():
-                    name, n = f"{stem} ({n}).{ext}", n + 1
+                    name, n = numbered(upload["name"], n), n + 1
                 os.replace(upload["part"], parent / name)
                 self.db.execute(
                     "INSERT OR REPLACE INTO items VALUES (?, 0, ?, ?, ?, ?)",
@@ -525,7 +533,29 @@ class Handler(BaseHTTPRequestHandler):
                 pass
         return peer
 
+    def has_unread_body(self):
+        headers = getattr(self, "headers", None)
+        if headers is None or self.consumed:
+            return False
+        if headers.get("Transfer-Encoding"):
+            return True
+        return headers.get("Content-Length", "0").strip() != "0"
+
+    def check_framing(self):
+        """Refuses anything a proxy and this server could disagree about."""
+        if self.headers.get("Transfer-Encoding"):
+            raise Fail(411, "send a Content-Length")
+        lengths = self.headers.get_all("Content-Length") or []
+        if len(lengths) > 1 or any(not re.fullmatch(r"[0-9]{1,12}", v) for v in lengths):
+            raise Fail(400, "bad length")
+        if self.command in ("GET", "DELETE") and lengths and int(lengths[0]) != 0:
+            raise Fail(400, "this request takes no body")
+
     def reply(self, status, value):
+        # Bytes nobody read would be taken for the next request on this
+        # connection, which may be someone else's if a proxy shares it.
+        if self.has_unread_body():
+            self.close_connection = True
         body = json.dumps(value).encode()
         self.send_response(status)
         self.send_header("Content-Type", "application/json")
@@ -573,6 +603,7 @@ class Handler(BaseHTTPRequestHandler):
     def handle_any(self):
         self.consumed = False
         try:
+            self.check_framing()
             user = self.authenticate()
             url = urlsplit(self.path)
             query = {k: v[0] for k, v in parse_qs(url.query).items()}
@@ -588,8 +619,7 @@ class Handler(BaseHTTPRequestHandler):
     do_GET = do_POST = do_PUT = do_DELETE = handle_any
 
     def refuse(self, status, message):
-        # An unread body would be taken for the next request.
-        if not self.consumed and self.headers.get("Content-Length", "0") != "0":
+        if status in (400, 411):
             self.close_connection = True
         try:
             self.reply(status, {"error": message})
