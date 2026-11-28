@@ -114,7 +114,14 @@ or for any other damage.
 - Clips carry their note, bookmarks, game, date and a preview picture to the
   vault, where the same people who can see the clip can see them. **Check your
   notes before uploading.**
-- **Watching** a vault clip streams it without saving a file. The server's
+- Clips are compressed on your PC before uploading, in a folder inside the
+  add-on's data folder. The copy is deleted when the upload ends, or the next
+  time sharing starts if the PC lost power.
+- A clip you receive is labelled with the friend's name, or the vault and who
+  added it. A friend chooses their own name, so the label is not proof of who
+  sent it.
+- **Watching** a vault clip streams it without saving a file. What has loaded
+  is held in memory, up to 384 MB, until you close it. The server's
   owner can still see what you watch. The player reads it through a relay that
   answers only on your own PC, at a random address, while you watch. The vault
   key is not given to the video decoder.

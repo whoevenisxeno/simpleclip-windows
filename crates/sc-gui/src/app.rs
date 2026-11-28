@@ -573,6 +573,7 @@ impl ScApp {
     #[cfg(windows)]
     fn covers_page(&self) -> bool {
         self.sheet.open.is_some()
+            || self.sheet.renaming.is_some()
             || self.sheet.manage
             || self.sheet.ask.is_some()
             || self.sheet.folder_dialog.is_some()
@@ -694,7 +695,11 @@ impl ScApp {
                         note,
                         tags,
                         game,
-                    } => self.annotate(&path, &note, &tags, &game),
+                        from,
+                    } => {
+                        self.annotate(&path, &note, &tags, &game);
+                        self.library.set_from_if_unset(&path, &from);
+                    }
                     Ask::Back => {
                         if let Some(screen) = self.back_to.take() {
                             self.goto(screen);

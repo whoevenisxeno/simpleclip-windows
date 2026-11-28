@@ -5,6 +5,7 @@ use sc_core::compress::CompressOptions;
 use sc_core::time::Timestamp;
 use std::path::Path;
 use std::sync::atomic::AtomicBool;
+use std::sync::mpsc::{sync_channel, SyncSender};
 use std::sync::Arc;
 
 const AUDIO_RATE: u32 = 48_000;
@@ -155,55 +156,12 @@ struct Pass {
     aac: Option<AacEncoder>,
     audio: Vec<f32>,
     audio_pos: usize,
-    scaler: Option<ff::software::scaling::Context>,
-    out: ff::frame::Video,
-    w: u32,
-    h: u32,
-    tb: f64,
     first: Option<f64>,
     last_ns: i64,
-    min_gap: f64,
-    last_kept: Option<f64>,
 }
 
 impl Pass {
-    fn video_frame(&mut self, frame: &ff::frame::Video) -> Result<()> {
-        let at = frame.pts().map(|p| p as f64 * self.tb).unwrap_or(0.0);
-        if self.last_kept.is_some_and(|last| at - last < self.min_gap) {
-            return Ok(());
-        }
-        self.last_kept = Some(at);
-        if self.scaler.is_none() {
-            self.scaler = Some(
-                ff::software::scaling::Context::get(
-                    frame.format(),
-                    frame.width(),
-                    frame.height(),
-                    ff::format::Pixel::NV12,
-                    self.w,
-                    self.h,
-                    ff::software::scaling::Flags::BICUBIC,
-                )
-                .map_err(err)?,
-            );
-        }
-        self.scaler
-            .as_mut()
-            .unwrap()
-            .run(frame, &mut self.out)
-            .map_err(err)?;
-        let (w, h) = (self.w as usize, self.h as usize);
-        let mut nv12 = Vec::with_capacity(w * h * 3 / 2);
-        let (s0, s1) = (self.out.stride(0), self.out.stride(1));
-        let (d0, d1) = (self.out.data(0), self.out.data(1));
-        for row in 0..h {
-            nv12.extend_from_slice(&d0[row * s0..row * s0 + w]);
-        }
-        for row in 0..h / 2 {
-            nv12.extend_from_slice(&d1[row * s1..row * s1 + w]);
-        }
-
-        let pts = frame.pts().map(|p| p as f64 * self.tb).unwrap_or(0.0);
+    fn video_frame(&mut self, (pts, nv12): (f64, Vec<u8>)) -> Result<()> {
         let first = *self.first.get_or_insert(pts);
         let ns = (((pts - first).max(0.0)) * 1e9) as i64;
         let ns = ns.max(self.last_ns + 1);
@@ -254,14 +212,69 @@ impl Pass {
     }
 }
 
-fn encode_once(
-    src: &Path,
-    dst: &Path,
-    (w, h): (u32, u32),
-    fps: u32,
+/// How many resized frames may wait for the encoder.
+const FRAMES_AHEAD: usize = 8;
+
+/// Turns decoded frames into the size and pixel layout the encoder takes,
+/// leaving out those over the frame rate limit.
+struct Resize {
+    scaler: Option<ff::software::scaling::Context>,
+    out: ff::frame::Video,
+    w: u32,
+    h: u32,
+    tb: f64,
     min_gap: f64,
-    video_kbps: u32,
-    audio: &[f32],
+    last_kept: Option<f64>,
+}
+
+impl Resize {
+    /// None for a frame that is left out.
+    fn frame(&mut self, frame: &ff::frame::Video) -> Result<Option<(f64, Vec<u8>)>> {
+        let at = frame.pts().map(|p| p as f64 * self.tb).unwrap_or(0.0);
+        if self.last_kept.is_some_and(|last| at - last < self.min_gap) {
+            return Ok(None);
+        }
+        self.last_kept = Some(at);
+        if self.scaler.is_none() {
+            self.scaler = Some(
+                ff::software::scaling::Context::get(
+                    frame.format(),
+                    frame.width(),
+                    frame.height(),
+                    ff::format::Pixel::NV12,
+                    self.w,
+                    self.h,
+                    ff::software::scaling::Flags::BICUBIC,
+                )
+                .map_err(err)?,
+            );
+        }
+        self.scaler
+            .as_mut()
+            .unwrap()
+            .run(frame, &mut self.out)
+            .map_err(err)?;
+        let (w, h) = (self.w as usize, self.h as usize);
+        let mut nv12 = Vec::with_capacity(w * h * 3 / 2);
+        let (s0, s1) = (self.out.stride(0), self.out.stride(1));
+        let (d0, d1) = (self.out.data(0), self.out.data(1));
+        for row in 0..h {
+            nv12.extend_from_slice(&d0[row * s0..row * s0 + w]);
+        }
+        for row in 0..h / 2 {
+            nv12.extend_from_slice(&d1[row * s1..row * s1 + w]);
+        }
+        Ok(Some((at, nv12)))
+    }
+}
+
+/// Decodes and resizes the whole video, handing each frame to `send`. It stops
+/// early, without an error, when nobody is taking them any more.
+fn read_frames(
+    src: &Path,
+    (w, h): (u32, u32),
+    min_gap: f64,
+    send: &SyncSender<(f64, Vec<u8>)>,
 ) -> Result<()> {
     let mut ictx = ff::format::input(&src).map_err(err)?;
     let (index, params, tb) = {
@@ -276,12 +289,59 @@ fn encode_once(
             r.numerator() as f64 / r.denominator().max(1) as f64,
         )
     };
-    let mut decoder = ff::codec::context::Context::from_parameters(params)
-        .map_err(err)?
-        .decoder()
-        .video()
-        .map_err(err)?;
+    let mut context = ff::codec::context::Context::from_parameters(params).map_err(err)?;
+    // On one thread, decoding is most of the time a compression takes.
+    context.set_threading(ff::threading::Config {
+        kind: ff::threading::Type::Frame,
+        count: crate::edit::decode_threads(),
+    });
+    let mut decoder = context.decoder().video().map_err(err)?;
+    let mut resize = Resize {
+        scaler: None,
+        out: ff::frame::Video::empty(),
+        w,
+        h,
+        tb,
+        min_gap,
+        last_kept: None,
+    };
+    let mut frame = ff::frame::Video::empty();
+    for (stream, packet) in ictx.packets() {
+        if stream.index() != index || decoder.send_packet(&packet).is_err() {
+            continue;
+        }
+        while decoder.receive_frame(&mut frame).is_ok() {
+            if let Some(ready) = resize.frame(&frame)? {
+                if send.send(ready).is_err() {
+                    return Ok(());
+                }
+            }
+        }
+    }
+    let _ = decoder.send_eof();
+    while decoder.receive_frame(&mut frame).is_ok() {
+        if let Some(ready) = resize.frame(&frame)? {
+            if send.send(ready).is_err() {
+                return Ok(());
+            }
+        }
+    }
+    Ok(())
+}
 
+/// One whole encode. The picture is read and resized on a second thread while
+/// this one encodes, so neither waits for the other to finish.
+#[allow(clippy::too_many_arguments)]
+fn encode_once(
+    src: &Path,
+    dst: &Path,
+    (w, h): (u32, u32),
+    fps: u32,
+    min_gap: f64,
+    video_kbps: u32,
+    audio: &[f32],
+    keep_going: &mut dyn FnMut(f64) -> bool,
+) -> Result<()> {
     let enc = Encoder::new(w, h, fps, video_kbps, fps * 2, false)?;
     let vparams = enc.codec_params()?;
     let aac = if audio.is_empty() {
@@ -299,34 +359,38 @@ fn encode_once(
         aac,
         audio: audio.to_vec(),
         audio_pos: 0,
-        scaler: None,
-        out: ff::frame::Video::empty(),
-        w,
-        h,
-        tb,
         first: None,
         last_ns: -1,
-        min_gap,
-        last_kept: None,
     };
-
-    let mut frame = ff::frame::Video::empty();
-    for (stream, packet) in ictx.packets() {
-        if stream.index() != index || decoder.send_packet(&packet).is_err() {
-            continue;
+    std::thread::scope(|scope| {
+        let (send, frames) = sync_channel(FRAMES_AHEAD);
+        let reader = scope.spawn(move || read_frames(src, (w, h), min_gap, &send));
+        for ready in &frames {
+            pass.video_frame(ready)?;
+            if !keep_going(pass.last_ns.max(0) as f64 / 1e9) {
+                // Leaving drops the channel, which stops the reader.
+                return Err(Error::Ffmpeg("cancelled".into()));
+            }
         }
-        while decoder.receive_frame(&mut frame).is_ok() {
-            pass.video_frame(&frame)?;
-        }
-    }
-    let _ = decoder.send_eof();
-    while decoder.receive_frame(&mut frame).is_ok() {
-        pass.video_frame(&frame)?;
-    }
+        reader
+            .join()
+            .map_err(|_| Error::Ffmpeg("reading the video failed".into()))?
+    })?;
     pass.finish()
 }
 
 pub fn compress(src: &Path, dst: &Path, opts: &CompressOptions) -> Result<Compressed> {
+    compress_watched(src, dst, opts, &mut |_| true)
+}
+
+/// `compress`, telling `step` how far along it is, from 0 to 1. When `step`
+/// returns false it stops, with the error "cancelled", and leaves no file.
+pub fn compress_watched(
+    src: &Path,
+    dst: &Path,
+    opts: &CompressOptions,
+    step: &mut dyn FnMut(f32) -> bool,
+) -> Result<Compressed> {
     crate::init()?;
     opts.validate().map_err(Error::Ffmpeg)?;
     let facts = source_facts(src)?;
@@ -357,7 +421,21 @@ pub fn compress(src: &Path, dst: &Path, opts: &CompressOptions) -> Result<Compre
     for _ in 0..3 {
         let (w, h) = pick_size(facts.width, facts.height, fps, video_kbps, opts.max_height);
         let _ = std::fs::remove_file(dst);
-        encode_once(src, dst, (w, h), fps, min_gap, video_kbps as u32, &audio)?;
+        let secs = facts.secs.max(0.5);
+        let done = encode_once(
+            src,
+            dst,
+            (w, h),
+            fps,
+            min_gap,
+            video_kbps as u32,
+            &audio,
+            &mut |at| step((at / secs).clamp(0.0, 1.0) as f32),
+        );
+        if let Err(e) = done {
+            let _ = std::fs::remove_file(dst);
+            return Err(e);
+        }
         let got = std::fs::metadata(dst)
             .map_err(|e| Error::Ffmpeg(e.to_string()))?
             .len();

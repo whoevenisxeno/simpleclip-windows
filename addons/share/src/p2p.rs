@@ -74,6 +74,8 @@ pub struct Policy {
     /// Keys the user chose to always let in.
     pub trusted: HashSet<[u8; 32]>,
     pub blocked: HashSet<[u8; 32]>,
+    /// Leave bookmarks and descriptions out of what we send.
+    pub keep_details: bool,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -115,6 +117,8 @@ pub enum Event {
     Received {
         path: PathBuf,
         meta: Meta,
+        /// The friend's name.
+        from: String,
     },
     RemoteList {
         session: u64,
@@ -260,6 +264,15 @@ impl Inner {
             sending,
             result,
         });
+    }
+
+    /// What goes with a clip of ours, as the settings allow.
+    fn meta_to_send(&self, path: &Path) -> Meta {
+        let mut meta = (lock(&self.describer).meta)(path);
+        if lock(&self.policy).keep_details {
+            meta.keep_private();
+        }
+        meta
     }
 
     fn share_pages(&self) -> Vec<Msg> {
@@ -494,7 +507,7 @@ impl Node {
                     .iter()
                     .find(|s| &s.path == p)
                     .map_or_else(safe::random_u64, |s| s.item.id);
-                let mut meta = (lock(&self.inner.describer).meta)(p);
+                let mut meta = self.inner.meta_to_send(p);
                 meta.note = meta.note.chars().take(LIST_NOTE).collect();
                 next.push(Share {
                     item: Item {
@@ -565,7 +578,7 @@ impl Node {
         let xfer = safe::random_u64();
         st.offers_out
             .insert(xfer, (path.to_path_buf(), name.clone(), size));
-        let meta = (lock(&self.inner.describer).meta)(path);
+        let meta = self.inner.meta_to_send(path);
         let _ = s.out.send(Out::Msg(Msg::Offer {
             xfer,
             name,
@@ -1038,6 +1051,7 @@ fn receive(inner: &Arc<Inner>, s: &Arc<Session>, frame: Frame) -> Result<(), Str
                     inner.emit(Event::Received {
                         path: path.clone(),
                         meta,
+                        from: s.peer.name.clone(),
                     });
                 }
                 inner.done((id, xfer), name, false, result);

@@ -10,7 +10,6 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-const IDLE_CLOSE: Duration = Duration::from_secs(2 * 3600);
 const RENEW_EVERY: Duration = Duration::from_secs((net::LEASE_SECS / 2) as u64);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -218,11 +217,12 @@ impl App {
         if port.is_some() {
             if !self.conns.is_empty() || !self.requests.is_empty() {
                 self.idle_since = Instant::now();
-            } else if self.idle_since.elapsed() >= IDLE_CLOSE {
+            } else if self.idle_since.elapsed() >= self.settings.prefs.close_after() {
                 self.stop_hosting(ctx);
+                let minutes = self.settings.prefs.close_after().as_secs() / 60;
                 self.note(
                     false,
-                    "Sharing was turned off after 2 hours with nobody connected",
+                    format!("Sharing was turned off after {minutes} minutes with nobody connected"),
                 );
             }
         }

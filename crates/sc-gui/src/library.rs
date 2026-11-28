@@ -34,6 +34,9 @@ pub struct ClipMeta {
     pub game: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tag: Option<String>,
+    /// Where a clip someone else sent came from, as an add-on told us.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub from: Option<String>,
 }
 
 impl ClipMeta {
@@ -44,6 +47,7 @@ impl ClipMeta {
             && !self.compressed
             && self.game.is_none()
             && self.tag.is_none()
+            && self.from.is_none()
     }
 }
 
@@ -227,6 +231,19 @@ impl Library {
         }
     }
 
+    pub fn source(&self, path: &Path) -> Option<&str> {
+        self.meta(path).and_then(|m| m.from.as_deref())
+    }
+
+    /// The first answer stays: it is where the clip came from.
+    pub fn set_from_if_unset(&mut self, path: &Path, from: &str) {
+        let from = from.trim();
+        if from.is_empty() || self.source(path).is_some() {
+            return;
+        }
+        self.meta_mut(path).from = Some(from.to_string());
+    }
+
     pub fn set_trimmed(&mut self, path: &Path, trimmed: bool) {
         if self.meta(path).is_some_and(|m| m.trimmed) == trimmed {
             return;
@@ -383,6 +400,23 @@ mod tests {
         let _ = std::fs::remove_dir_all(&d);
         std::fs::create_dir_all(&d).unwrap();
         d
+    }
+
+    #[test]
+    fn where_a_clip_came_from_is_kept_and_never_replaced() {
+        let dir = std::env::temp_dir().join(format!("sc-from-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("library.json");
+        let clip = dir.join("a.mp4");
+        let mut lib = Library::load_from(file.clone());
+        lib.set_from_if_unset(&clip, "  ");
+        assert!(lib.meta(&clip).is_none());
+        lib.set_from_if_unset(&clip, "Marco");
+        lib.set_from_if_unset(&clip, "someone else");
+        assert_eq!(lib.source(&clip), Some("Marco"));
+        lib.save().unwrap();
+        assert_eq!(Library::load_from(file).source(&clip), Some("Marco"));
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]

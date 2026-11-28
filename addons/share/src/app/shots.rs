@@ -287,6 +287,7 @@ fn set_up(app: &mut App, name: &str) {
                 target: Target::Vault("shared".into()),
                 items: local.iter().map(item_of).collect(),
                 view,
+                compress: true,
             });
         }
         "send" => {

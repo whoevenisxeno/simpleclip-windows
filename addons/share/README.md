@@ -29,8 +29,10 @@ older versions have **Send...** in a clip's details.)
 Paste your vault key once. It then works like your own clip library and a file
 manager: previews, search, grouping by game, date or bookmark, folders, drag
 onto a folder, select several, grid or list. **Upload clips** shows your local
-clips to tick. Click a clip to **watch it without downloading**: only the parts you
-watch are fetched, and nothing is saved. From there, or from its right-click
+clips to tick. Clips are **compressed before they upload** (switch it off or pick a
+quality in Setup), with the expected size and time shown first, then the speed
+and time left. Click a clip to **watch it without downloading**: it loads into
+memory, each part once, and nothing is saved. From there, or from its right-click
 menu: Details, Trim and edit, Copy file, Compress for Discord and Download.
 Those that need the whole file download it once into `Shared with me`, where it
 is an ordinary clip. Previews, bookmarks, descriptions and game go with every
@@ -103,6 +105,7 @@ folder and start the program. `SC_SHARE_DATA` moves its data folder.
 | `src/net.rs` | local addresses, router port |
 | `src/vault.rs` | vault client |
 | `src/stream.rs` | the relay that lets the player watch a vault clip |
+| `src/shrink.rs`, `src/speed.rs` | compressing before upload; speeds and time estimates |
 | `src/app/watch.rs`, `src/app/player.rs` | the watch screen; SimpleClip's player, copied |
 | `build.rs`, `ffmpeg-delay.ps1` | load SimpleClip's FFmpeg only when something plays |
 | `src/app/library.rs` | the library view used everywhere |

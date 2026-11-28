@@ -5,6 +5,7 @@ use it like a folder of their own: make folders, upload, download, rename and
 delete.
 
 It is one Python file with no packages to install (Python 3.9 or newer, Linux).
+An upload may arrive as up to four pieces at once, in any order.
 If FFmpeg is installed, it also makes a preview for any clip that arrives
 without one. To turn that off, set `"make_previews": false` in
 `data/config.json` and restart.

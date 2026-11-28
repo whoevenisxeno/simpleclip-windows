@@ -4,15 +4,24 @@
 use super::player::{self, Player};
 use super::vaultui::After;
 use super::{background, take, App, Slot};
+use crate::data::Prefs;
 use crate::look::theme::{self, icon, pal_ui};
 use crate::look::widgets::{self, primary_button, quiet_button, small};
 use crate::media::{self, Tag};
 use crate::safe;
-use crate::stream::Relay;
+use crate::stream::{self, Relay};
 use crate::vault::{Client, Entry};
 use eframe::egui::{self, Color32, FontId, RichText};
 use sc_ffmpeg::MediaInfo;
 use std::path::PathBuf;
+use std::time::{Duration, Instant};
+
+/// Seconds of video to have ready before playing, on a quick connection.
+const START_WITH: f64 = 3.0;
+/// Below this many seconds ready, playback stops to load more.
+const RUN_LOW: f64 = 0.7;
+/// Reading ahead when only what is coming up is wanted.
+const AHEAD_LITTLE: u64 = 24 * 1024 * 1024;
 
 struct Ready {
     relay: Option<Relay>,
@@ -29,21 +38,11 @@ pub struct Watch {
     local: bool,
     volume: f32,
     error: Option<String>,
-}
-
-/// FFmpeg comes with SimpleClip. Asking for it before it is there would end
-/// the add-on, so its presence is checked first.
-fn decoder_present() -> bool {
-    use windows::core::PCWSTR;
-    use windows::Win32::System::LibraryLoader::LoadLibraryW;
-    let names = option_env!("SC_FFMPEG_DLLS").unwrap_or_default();
-    names
-        .split(';')
-        .filter(|n| n.starts_with("avformat") || n.starts_with("avcodec"))
-        .all(|name| {
-            let wide: Vec<u16> = name.encode_utf16().chain(Some(0)).collect();
-            unsafe { LoadLibraryW(PCWSTR(wide.as_ptr())) }.is_ok()
-        })
+    /// Should it be playing, as soon as enough is loaded?
+    wants_play: bool,
+    /// Waiting for more of the clip.
+    loading: bool,
+    began: Instant,
 }
 
 impl Watch {
@@ -55,11 +54,17 @@ impl Watch {
         path: &str,
         client: Option<Client>,
         local: Option<PathBuf>,
+        prefs: &Prefs,
     ) -> Self {
+        let ahead = if prefs.load_all {
+            stream::AHEAD_ALL
+        } else {
+            AHEAD_LITTLE
+        };
         let path = path.to_string();
         let on_pc = local.is_some();
         let opening = background(ctx, move || {
-            if !decoder_present() {
+            if !crate::decoder::present() {
                 return Err(
                     "Watching needs SimpleClip's video files. Open Sharing from inside SimpleClip"
                         .to_string(),
@@ -68,7 +73,7 @@ impl Watch {
             let (relay, source) = match (local, client) {
                 (Some(file), _) => (None, file),
                 (None, Some(client)) => {
-                    let relay = Relay::start(client, &path)?;
+                    let relay = Relay::start(client, &path, ahead)?;
                     let url = PathBuf::from(&relay.url);
                     (Some(relay), url)
                 }
@@ -89,12 +94,16 @@ impl Watch {
             player: None,
             relay: None,
             local: on_pc,
-            volume: 1.0,
+            volume: prefs.volume.clamp(0.0, 1.5),
             error: None,
+            wants_play: prefs.autoplay,
+            loading: false,
+            began: Instant::now(),
         }
     }
 
     pub fn pause(&mut self) {
+        self.wants_play = false;
         if let Some(p) = &mut self.player {
             if p.is_playing() {
                 p.pause();
@@ -108,17 +117,102 @@ impl Watch {
                 let mut player = Player::with_info(&ready.source, Ok(ready.info));
                 player.set_gain(self.volume);
                 self.relay = ready.relay;
+                self.loading = self.relay.is_some();
+                // Shows the first picture and waits.
+                if self.loading || !self.wants_play {
+                    player.pause();
+                    player.seek(0.0);
+                }
                 self.player = Some(player);
             }
             Some(Err(e)) => self.error = Some(e),
             None => {}
         }
     }
+
+    /// Plays or pauses, as the button and space bar do.
+    fn toggle(&mut self) {
+        self.wants_play = !self.wants_play;
+        if let Some(p) = &mut self.player {
+            if !self.loading && p.is_playing() != self.wants_play {
+                p.toggle();
+            }
+        }
+    }
+
+    /// The part of the clip loaded from where it is playing, as fractions.
+    fn loaded(&self, now: f64, total: f64) -> Option<(f32, f32)> {
+        let relay = self.relay.as_ref()?;
+        let size = self.entry.size.max(1) as f64;
+        let at = (now / total.max(0.1)).clamp(0.0, 1.0);
+        let until = relay.loaded_from((at * size) as u64) as f64 / size;
+        Some((at as f32, until.clamp(at, 1.0) as f32))
+    }
+
+    /// Holds playback while there is too little loaded to play smoothly, and
+    /// starts it again once there is enough. Returns how far along the
+    /// waiting is.
+    fn buffer(&mut self) -> Option<f32> {
+        let (now, total) = self.player.as_ref().map(|p| (p.position(), p.duration()))?;
+        let (at, until) = self.loaded(now, total)?;
+        let received = self.relay.as_ref().map_or(0, Relay::received);
+        let speed = received as f64 / self.began.elapsed().as_secs_f64().max(0.5);
+        let left = (total - now).max(0.0);
+        let ready = f64::from(until - at) * total;
+        let all = until >= 0.999;
+        if self.loading {
+            let need = seconds_needed(speed, self.entry.size as f64 / total.max(0.1), left);
+            if all || ready >= need {
+                self.loading = false;
+                if let Some(p) = &mut self.player {
+                    if self.wants_play && !p.is_playing() {
+                        p.toggle();
+                    }
+                }
+                return None;
+            }
+            return Some((ready / need.max(0.1)).clamp(0.0, 1.0) as f32);
+        }
+        if !all && ready < RUN_LOW.min(left) {
+            if let Some(p) = &mut self.player {
+                if p.is_playing() {
+                    p.pause();
+                }
+            }
+            self.loading = true;
+            return Some(0.0);
+        }
+        None
+    }
+}
+
+/// How much to load before playing, so it doesn't stop again soon. When the
+/// connection is slower than the clip plays, `speed` and `plays` in bytes a
+/// second, enough is loaded to cover the shortfall for the rest of it.
+fn seconds_needed(speed: f64, plays: f64, left: f64) -> f64 {
+    let behind = (1.0 - speed / (plays.max(1.0) * 1.15)).max(0.0);
+    (behind * left).max(START_WITH).min(left)
 }
 
 fn clock(secs: f64) -> String {
     let s = secs.max(0.0) as u64;
     format!("{}:{:02}", s / 60, s % 60)
+}
+
+/// A short message over the picture.
+fn banner(ui: &egui::Ui, over: egui::Rect, text: &str) {
+    let font = FontId::proportional(13.0);
+    let words = ui
+        .painter()
+        .layout_no_wrap(text.to_string(), font, Color32::WHITE);
+    let back = egui::Rect::from_center_size(over.center(), words.size() + egui::vec2(28.0, 16.0));
+    ui.painter().rect_filled(
+        back,
+        egui::Rounding::same(9.0),
+        Color32::from_black_alpha(190),
+    );
+    ui.painter()
+        .galley(back.min + egui::vec2(14.0, 8.0), words, Color32::WHITE);
 }
 
 /// Bookmarks as coloured pills, then the description.
@@ -144,13 +238,20 @@ pub fn tags_and_note(ui: &mut egui::Ui, tags: &[Tag], note: &str) {
 }
 
 /// A bar to click or drag along, with what is played filled in.
-fn seek_bar(ui: &mut egui::Ui, part: f32, width: f32) -> Option<f32> {
+fn seek_bar(ui: &mut egui::Ui, part: f32, loaded: Option<f32>, width: f32) -> Option<f32> {
     let p = pal_ui(ui);
     let (rect, resp) =
         ui.allocate_exact_size(egui::vec2(width, 18.0), egui::Sense::click_and_drag());
     let bar = egui::Rect::from_center_size(rect.center(), egui::vec2(rect.width(), 5.0));
     ui.painter()
         .rect_filled(bar, egui::Rounding::same(2.5), p.card_hi);
+    if let Some(loaded) = loaded {
+        let mut have = bar;
+        have.set_width(bar.width() * loaded.clamp(0.0, 1.0));
+        let shade = theme::mix(p.card_hi, p.text, 0.3);
+        ui.painter()
+            .rect_filled(have, egui::Rounding::same(2.5), shade);
+    }
     let mut done = bar;
     done.set_width(bar.width() * part.clamp(0.0, 1.0));
     ui.painter()
@@ -176,6 +277,11 @@ pub fn sheet(app: &mut App, ui: &mut egui::Ui, ctx: &egui::Context) {
         return;
     };
     watch.poll();
+    let waiting = watch.buffer();
+    if waiting.is_some() || watch.opening.is_some() {
+        ctx.request_repaint_after(Duration::from_millis(100));
+    }
+    let broken = watch.relay.as_ref().is_some_and(Relay::broken);
     let p = pal_ui(ui);
     let e = watch.entry.clone();
     let game = if e.meta.game.is_empty() {
@@ -203,11 +309,25 @@ pub fn sheet(app: &mut App, ui: &mut egui::Ui, ctx: &egui::Context) {
     });
     // Leaves room for the controls and what is written about the clip.
     let tallest = (ctx.screen_rect().height() - 340.0).clamp(180.0, 520.0);
+    let (mut toggle, mut new_volume) = (false, None);
+    let wants_play = watch.wants_play;
+    let loaded = watch
+        .player
+        .as_ref()
+        .and_then(|p| watch.loaded(p.position(), p.duration()));
     match &mut watch.player {
         Some(player) => {
-            if let Some((_, response)) = player.frame(ui, player::View::default(), tallest) {
-                if response.clicked() {
-                    player.toggle();
+            if let Some((rect, response)) = player.frame(ui, player::View::default(), tallest) {
+                toggle |= response.clicked();
+                if broken {
+                    banner(
+                        ui,
+                        rect,
+                        "The vault stopped answering. Close this and try again.",
+                    );
+                } else if let Some(part) = waiting {
+                    let text = format!("Loading {}%", (part * 100.0) as u32);
+                    banner(ui, rect, &text);
                 }
             }
             let (space, back, forward) = ui.input(|i| {
@@ -217,32 +337,36 @@ pub fn sheet(app: &mut App, ui: &mut egui::Ui, ctx: &egui::Context) {
                     i.key_pressed(egui::Key::ArrowRight),
                 )
             });
-            if space {
-                player.toggle();
-            }
+            toggle |= space;
             if back || forward {
                 player.seek(player.position() + if forward { 5.0 } else { -5.0 });
             }
             ui.horizontal(|ui| {
-                let (glyph, fallback) = if player.is_playing() {
+                // While it loads, the button shows what will happen after.
+                let going = player.is_playing() || (waiting.is_some() && wants_play);
+                let (glyph, fallback) = if going {
                     (icon::PAUSE, "Pause")
                 } else {
                     (icon::PLAY, "Play")
                 };
-                if widgets::icon_button(ui, glyph, fallback, "Space", false).clicked() {
-                    player.toggle();
-                }
+                toggle |= widgets::icon_button(ui, glyph, fallback, "Space", false).clicked();
                 let (now, total) = (player.position(), player.duration());
                 small(ui, format!("{} / {}", clock(now), clock(total)));
                 let width = (ui.available_width() - 150.0).max(80.0);
-                if let Some(part) = seek_bar(ui, (now / total.max(0.01)) as f32, width) {
-                    player.seek(f64::from(part) * total);
+                let part = (now / total.max(0.01)) as f32;
+                if let Some(to) = seek_bar(ui, part, loaded.map(|l| l.1), width) {
+                    player.seek(f64::from(to) * total);
                 }
                 ui.spacing_mut().slider_width = 90.0;
                 ui.spacing_mut().interact_size.y = 18.0;
                 let slider = egui::Slider::new(&mut watch.volume, 0.0..=1.5).show_value(false);
-                if ui.add(slider).on_hover_text("Volume").changed() {
+                let changed = ui.add(slider).on_hover_text("Volume");
+                if changed.changed() {
                     player.set_gain(watch.volume);
+                }
+                // Kept for next time, once the knob is let go.
+                if changed.drag_stopped() || (changed.changed() && !changed.dragged()) {
+                    new_volume = Some(watch.volume);
                 }
             });
         }
@@ -268,6 +392,13 @@ pub fn sheet(app: &mut App, ui: &mut egui::Ui, ctx: &egui::Context) {
                 ),
             }
         }
+    }
+    if toggle {
+        watch.toggle();
+    }
+    if let Some(volume) = new_volume {
+        app.settings.prefs.volume = volume;
+        app.store();
     }
     let streamed = if watch.local {
         "Playing the copy already on this PC".to_string()
@@ -316,4 +447,18 @@ pub fn sheet(app: &mut App, ui: &mut egui::Ui, ctx: &egui::Context) {
         app.with_clip(ctx, &inside, a);
     }
     app.watch = Some(watch);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_slow_connection_loads_more_before_playing() {
+        assert_eq!(seconds_needed(10e6, 1e6, 60.0), START_WITH);
+        let half = seconds_needed(0.575e6, 1e6, 60.0);
+        assert!((half - 30.0).abs() < 0.1, "{half}");
+        assert!(seconds_needed(0.0, 1e6, 60.0) >= 59.9);
+        assert_eq!(seconds_needed(10e6, 1e6, 1.0), 1.0);
+    }
 }

@@ -22,7 +22,16 @@ pub struct SheetState {
     pub folder_dialog: Option<FolderDialog>,
     error: Option<String>,
     pub ask: Option<AskDialog>,
+    pub renaming: Option<Renaming>,
     answers: HashMap<(String, String), Vec<String>>,
+}
+
+/// The small box that only renames, from a clip's right-click menu.
+pub struct Renaming {
+    path: PathBuf,
+    name: String,
+    /// The old name has been selected, ready to be typed over.
+    started: bool,
 }
 
 pub struct FolderDialog {
@@ -68,6 +77,20 @@ impl AskDialog {
 }
 
 impl SheetState {
+    pub fn start_rename(&mut self, path: PathBuf) {
+        let name = path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or_default()
+            .to_string();
+        self.error = None;
+        self.renaming = Some(Renaming {
+            path,
+            name,
+            started: false,
+        });
+    }
+
     pub fn open_clip(&mut self, path: PathBuf) {
         self.open = Some(path);
         self.loaded_for = None;
@@ -216,6 +239,8 @@ pub fn show(app: &mut ScApp, ctx: &egui::Context) {
         ask_dialog(app, ctx);
     } else if app.sheet.folder_dialog.is_some() {
         folder_dialog(app, ctx);
+    } else if app.sheet.renaming.is_some() {
+        rename_dialog(app, ctx);
     } else if app.sheet.manage {
         manager(app, ctx);
     } else if app.sheet.open.is_some() {
@@ -353,6 +378,16 @@ fn details(app: &mut ScApp, ctx: &egui::Context) {
                     .size(12.5)
                     .color(p.text_2),
                 );
+                if let Some(from) = app.library.source(&clip.path) {
+                    egui::Frame::none()
+                        .fill(p.card_hi)
+                        .rounding(9.0)
+                        .inner_margin(egui::Margin::symmetric(9.0, 3.0))
+                        .show(ui, |ui| {
+                            let text = RichText::new(format!("From {from}")).size(12.0);
+                            ui.add(egui::Label::new(text.color(p.text)).wrap());
+                        });
+                }
                 ui.add_space(6.0);
                 ui.spacing_mut().item_spacing.y = 6.0;
                 if widgets::quiet_button(ui, Some(icon::PLAY), "Play").clicked() {
@@ -528,6 +563,66 @@ fn rename(app: &mut ScApp, clip: &Clip) {
         }
         Err(e) => app.sheet.error = Some(e),
     }
+}
+
+fn rename_dialog(app: &mut ScApp, ctx: &egui::Context) {
+    let Some(mut r) = app.sheet.renaming.take() else {
+        return;
+    };
+    let Some(clip) = app.gallery.find(&r.path) else {
+        return;
+    };
+    let ext = clip
+        .path
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("mp4")
+        .to_string();
+    let (mut go, mut cancel) = (false, false);
+    let error = app.sheet.error.clone();
+    let clicked_away = modal(ctx, "rename-clip", 440.0, |ui| {
+        let p = theme::pal_ui(ui);
+        title(ui, "Rename");
+        ui.horizontal(|ui| {
+            let mut edit = egui::TextEdit::singleline(&mut r.name)
+                .desired_width(ui.available_width() - 70.0)
+                .char_limit(120)
+                .show(ui);
+            if !r.started {
+                r.started = true;
+                edit.response.request_focus();
+                let all = egui::text::CCursorRange::two(
+                    egui::text::CCursor::new(0),
+                    egui::text::CCursor::new(r.name.chars().count()),
+                );
+                edit.state.cursor.set_char_range(Some(all));
+                edit.state.store(ui.ctx(), edit.response.id);
+            }
+            go |= edit.response.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+            ui.label(RichText::new(format!(".{ext}")).color(p.text_3));
+        });
+        if let Some(e) = &error {
+            widgets::notice(ui, p.red, e);
+        }
+        ui.horizontal(|ui| {
+            go |= widgets::primary_button(ui, None, "Rename").clicked();
+            cancel |= widgets::quiet_button(ui, None, "Cancel").clicked();
+        });
+    });
+    if cancel || clicked_away || ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+        app.sheet.error = None;
+        return;
+    }
+    if go {
+        app.sheet.error = None;
+        app.sheet.name_buf = r.name.clone();
+        rename(app, &clip);
+        if app.sheet.error.is_none() {
+            return;
+        }
+        r.started = false;
+    }
+    app.sheet.renaming = Some(r);
 }
 
 fn after_file_change(app: &mut ScApp, old: &std::path::Path, new: &std::path::Path) {

@@ -28,9 +28,69 @@ pub struct VaultAccount {
     pub secret: String,
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Quality {
+    Small,
+    #[default]
+    Balanced,
+    High,
+}
+
+/// How sharing behaves. All of it is changed on the Setup tab.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Prefs {
+    /// Make clips smaller before uploading them to a vault.
+    pub compress: bool,
+    pub quality: Quality,
+    /// The most frames a second a compressed upload keeps. 0 keeps them all.
+    pub max_fps: u32,
+    /// Send bookmarks and descriptions along with clips.
+    pub send_details: bool,
+    /// Clicking a vault clip watches it. Otherwise it opens its details.
+    pub click_watches: bool,
+    pub autoplay: bool,
+    /// Load the whole clip while watching, not only what is coming up.
+    pub load_all: bool,
+    pub volume: f32,
+    /// Sharing turns off after this long with nobody connected.
+    pub close_after_min: u32,
+}
+
+impl Default for Prefs {
+    fn default() -> Self {
+        Self {
+            compress: true,
+            quality: Quality::default(),
+            max_fps: 0,
+            send_details: true,
+            click_watches: true,
+            autoplay: true,
+            load_all: true,
+            volume: 1.0,
+            close_after_min: 120,
+        }
+    }
+}
+
+impl Prefs {
+    pub fn fps_limit(&self) -> Option<u32> {
+        (self.max_fps > 0).then_some(self.max_fps)
+    }
+
+    /// Never longer than the router rule lasts.
+    pub fn close_after(&self) -> std::time::Duration {
+        let minutes = self.close_after_min.clamp(5, crate::net::LEASE_SECS / 60);
+        std::time::Duration::from_secs(u64::from(minutes) * 60)
+    }
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
+    pub prefs: Prefs,
+    /// How fast this PC has uploaded and compressed, for time estimates.
+    pub rates: crate::speed::Rates,
     pub name: String,
     pub terms: u32,
     pub download_dir: Option<PathBuf>,
@@ -74,6 +134,7 @@ impl Settings {
             download_dir: self.download_dir(),
             trusted: keys(&self.friends),
             blocked: keys(&self.blocked),
+            keep_details: !self.prefs.send_details,
         }
     }
 }
@@ -203,6 +264,17 @@ mod tests {
         assert!(!sealed.windows(11).any(|w| w == b"vault token"));
         assert_eq!(unprotect(&sealed).unwrap(), b"vault token");
         assert_eq!(unprotect(b"junk"), None);
+    }
+
+    #[test]
+    fn settings_from_before_get_the_new_defaults() {
+        let old: Settings = serde_json::from_str(r#"{"name":"ann","port":5000}"#).unwrap();
+        assert_eq!(old.prefs, Prefs::default());
+        assert!(old.prefs.compress && !old.policy().keep_details);
+        let some: Settings =
+            serde_json::from_str(r#"{"prefs":{"compress":false,"close_after_min":9999}}"#).unwrap();
+        assert!(!some.prefs.compress && some.prefs.autoplay);
+        assert_eq!(some.prefs.close_after().as_secs(), 7200);
     }
 
     #[test]

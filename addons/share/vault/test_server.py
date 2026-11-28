@@ -6,6 +6,7 @@ import http.client
 import io
 import json
 import socket
+import time
 import tempfile
 import threading
 import unittest
@@ -176,7 +177,43 @@ class VaultTest(unittest.TestCase):
         url = f"/v1/upload/{upload_id}?offset=0"
         self.assertEqual(self.call("ann", "PUT", url, bytes(21))[0], 413)
         self.assertEqual(self.call("bob", "PUT", url, bytes(20))[0], 404)
-        self.assertEqual(self.call("ann", "PUT", f"/v1/upload/{upload_id}?offset=5", bytes(5))[0], 409)
+        self.assertEqual(self.call("ann", "PUT", f"/v1/upload/{upload_id}?offset=18", bytes(5))[0], 413)
+        self.assertEqual(self.call("ann", "PUT", f"/v1/upload/{upload_id}?offset=5", bytes(5))[0], 200)
+        # Nothing may be written over what has already arrived.
+        for offset, length in ((5, 5), (3, 3), (9, 4), (0, 20)):
+            got = self.call("ann", "PUT", f"/v1/upload/{upload_id}?offset={offset}", bytes(length))
+            self.assertEqual(got[0], 409, (offset, length))
+        self.assertEqual(self.call("ann", "POST", f"/v1/upload/{upload_id}/finish", {})[0], 409)
+
+    def test_pieces_may_arrive_out_of_order_and_together(self):
+        data = CLIP
+        body = {"folder": "shared", "name": "p.mp4", "size": len(data),
+                "sha256": hashlib.sha256(data).hexdigest()}
+        status, got = self.call("ann", "POST", "/v1/upload", body)
+        self.assertEqual((status, got["pieces"]), (200, 4))
+        step = len(data) // 7 + 1
+        results = []
+
+        def put(at):
+            for _ in range(200):
+                status = self.call("ann", "PUT", f"/v1/upload/{got['id']}?offset={at}",
+                                   data[at:at + step])[0]
+                # More than four at once are told to wait.
+                if status != 409:
+                    break
+                time.sleep(0.02)
+            results.append(status)
+
+        threads = [threading.Thread(target=put, args=(at,))
+                   for at in reversed(range(0, len(data), step))]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join()
+        self.assertEqual(results, [200] * len(threads))
+        status, saved = self.call("ann", "POST", f"/v1/upload/{got['id']}/finish", {})
+        self.assertEqual(status, 200, saved)
+        self.assertEqual(self.names("ann", "shared"), ["p.mp4"])
 
     def raw(self, text):
         """Everything the server sends back on one connection."""

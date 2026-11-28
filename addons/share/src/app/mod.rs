@@ -1,5 +1,6 @@
 //! The Clip sharing window.
 
+mod estimate;
 mod friends;
 mod hosted;
 mod hosting;
@@ -10,6 +11,7 @@ mod picker;
 mod player;
 mod setup;
 mod shots;
+mod squeeze;
 mod thumbs;
 mod vaultui;
 mod watch;
@@ -101,6 +103,7 @@ pub struct App {
     pub local_tags: Option<(Instant, crate::media::Library)>,
     pub copied: Option<Instant>,
     pub watch: Option<watch::Watch>,
+    pub facts: estimate::Facts,
     came_from_clips: bool,
     pub notes: Vec<(bool, String)>,
     pub vault: vaultui::VaultState,
@@ -132,6 +135,8 @@ impl App {
             None => data::identity()?,
         };
         let waker = ctx.clone();
+        // Copies a crash may have left. Only one window runs at a time.
+        crate::shrink::tidy();
         let (node, events) = Node::new(keys, settings.policy(), move || waker.request_repaint());
         node.set_describer(crate::p2p::Describer {
             meta: crate::media::describe,
@@ -163,6 +168,7 @@ impl App {
             local_tags: None,
             copied: None,
             watch: None,
+            facts: Default::default(),
             came_from_clips: false,
             notes: Vec::new(),
             vault: Default::default(),
@@ -261,10 +267,10 @@ impl App {
     }
 
     /// Gives a clip that arrived its description and bookmarks in SimpleClip.
-    pub fn annotate(&self, path: &std::path::Path, meta: &crate::vault::Meta) {
+    pub fn annotate(&self, path: &std::path::Path, meta: &crate::vault::Meta, from: &str) {
         self.ask_host(serde_json::json!({
             "do": "annotate", "path": path,
-            "note": meta.note, "tags": meta.tags, "game": meta.game,
+            "note": meta.note, "tags": meta.tags, "game": meta.game, "from": from,
         }));
     }
 
@@ -323,7 +329,7 @@ impl App {
                     self.offers.retain(|o| o.session != session);
                 }
                 Event::RemoteList { .. } => {}
-                Event::Received { path, meta } => self.annotate(&path, &meta),
+                Event::Received { path, meta, from } => self.annotate(&path, &meta, &from),
                 Event::OfferGone { session, xfer } => self
                     .offers
                     .retain(|o| o.session != session || o.xfer != xfer),
@@ -704,6 +710,15 @@ pub fn file_label(path: &std::path::Path) -> String {
 }
 
 impl eframe::App for App {
+    /// A window inside another program is never told that it is in use, so
+    /// text boxes would not draw their typing cursor. Having the keyboard is
+    /// what counts.
+    fn raw_input_hook(&mut self, _ctx: &egui::Context, input: &mut egui::RawInput) {
+        if let Some(typing) = self.host.as_ref().and_then(|h| h.has_keyboard()) {
+            input.focused = typing;
+        }
+    }
+
     fn update(&mut self, ctx: &egui::Context, _: &mut eframe::Frame) {
         if self.shots.is_none() {
             self.poll_events(ctx);

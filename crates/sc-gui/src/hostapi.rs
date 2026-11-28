@@ -44,6 +44,9 @@ pub enum Ask {
         /// The game it belongs to, when the file's name doesn't say.
         #[serde(default)]
         game: String,
+        /// Where it came from, in words, shown with the clip.
+        #[serde(default)]
+        from: String,
     },
     /// Opens the add-on's own page.
     OpenPage,
@@ -79,8 +82,17 @@ pub fn parse(text: &str) -> Option<Ask> {
             note,
             mut tags,
             game,
+            from,
         } => {
             let game: String = game.chars().filter(|c| !c.is_control()).take(60).collect();
+            let from: String = from
+                .chars()
+                .filter(|c| {
+                    !c.is_control()
+                        && !matches!(c, '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}')
+                })
+                .take(90)
+                .collect();
             tags.truncate(MAX_TAGS);
             for tag in &mut tags {
                 tag.name = tag
@@ -97,6 +109,7 @@ pub fn parse(text: &str) -> Option<Ask> {
                 note,
                 tags,
                 game,
+                from,
             })
         }
         ask => {

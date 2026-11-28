@@ -5,15 +5,40 @@ use crate::safe;
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::io::{Read, Seek, Write};
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::net::IpAddr;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::Mutex;
 use std::time::Duration;
 
 const PREFIX: &str = "SCV1-";
 /// Small enough to pass through proxies with request size limits.
 const CHUNK: usize = 8 * 1024 * 1024;
+/// The size of each piece when several go at once.
+const PIECE: usize = 4 * 1024 * 1024;
+
+/// A piece on its way out, counting what has gone so progress moves smoothly,
+/// and stopping part way when asked to.
+struct Counted<'a> {
+    data: &'a [u8],
+    at: usize,
+    sent: &'a AtomicU64,
+    halt: &'a AtomicBool,
+}
+
+impl Read for Counted<'_> {
+    fn read(&mut self, out: &mut [u8]) -> std::io::Result<usize> {
+        if self.halt.load(Ordering::SeqCst) {
+            return Err(std::io::Error::other("stopped"));
+        }
+        let n = out.len().min(32 * 1024).min(self.data.len() - self.at);
+        out[..n].copy_from_slice(&self.data[self.at..self.at + n]);
+        self.at += n;
+        self.sent.fetch_add(n as u64, Ordering::Relaxed);
+        Ok(n)
+    }
+}
 
 #[derive(Deserialize)]
 struct RawKey {
@@ -144,6 +169,14 @@ fn usable(e: &Entry) -> bool {
     plain(&e.name) && !e.name.contains('/') && (e.path.is_empty() || e.path.split('/').all(plain))
 }
 
+impl Meta {
+    /// Drops what you wrote. The game and date stay, so clips still sort.
+    pub fn keep_private(&mut self) {
+        self.note.clear();
+        self.tags.clear();
+    }
+}
+
 /// Notes and bookmarks are written by other people, so they are cleaned
 /// before they reach the screen or SimpleClip.
 pub fn tidy_meta(meta: &mut Meta) {
@@ -203,6 +236,7 @@ fn encode(path: &str) -> String {
 impl Client {
     pub fn new(url: &str, token: &str) -> Result<Self, String> {
         let agent = ureq::AgentBuilder::new()
+            .max_idle_connections_per_host(6)
             // A redirect could carry the key somewhere else.
             .redirects(0)
             .timeout_connect(Duration::from_secs(10))
@@ -363,6 +397,105 @@ impl Client {
             .map(|_| ())
     }
 
+    /// Sends the file's pieces, telling `step` how many bytes have left so far.
+    fn send_pieces(
+        &self,
+        file: &Path,
+        id: &str,
+        size: u64,
+        (workers, piece): (u64, u64),
+        stop: &AtomicBool,
+        step: &mut dyn FnMut(u64, u64),
+    ) -> Result<(), String> {
+        let read = |e: std::io::Error| format!("couldn't read the file: {e}");
+        let next = AtomicU64::new(0);
+        let sent = AtomicU64::new(0);
+        let halt = AtomicBool::new(false);
+        let failed: Mutex<Option<String>> = Mutex::new(None);
+        let work = || -> Result<(), String> {
+            let mut source = std::fs::File::open(file).map_err(read)?;
+            let mut buf = Vec::new();
+            loop {
+                let at = next.fetch_add(piece, Ordering::SeqCst);
+                if at >= size || halt.load(Ordering::SeqCst) {
+                    return Ok(());
+                }
+                buf.resize(piece.min(size - at) as usize, 0);
+                source.seek(SeekFrom::Start(at)).map_err(read)?;
+                source.read_exact(&mut buf).map_err(read)?;
+                self.send_piece(&format!("/v1/upload/{id}?offset={at}"), &buf, &sent, &halt)?;
+            }
+        };
+        step(0, size);
+        std::thread::scope(|scope| {
+            let running: Vec<_> = (0..workers)
+                .map(|_| {
+                    scope.spawn(|| {
+                        if let Err(e) = work() {
+                            if let Ok(mut first) = failed.lock() {
+                                first.get_or_insert(e);
+                            }
+                            halt.store(true, Ordering::SeqCst);
+                        }
+                    })
+                })
+                .collect();
+            while running.iter().any(|w| !w.is_finished()) {
+                if stop.load(Ordering::Relaxed) {
+                    halt.store(true, Ordering::SeqCst);
+                }
+                step(sent.load(Ordering::Relaxed).min(size), size);
+                std::thread::sleep(Duration::from_millis(100));
+            }
+        });
+        if stop.load(Ordering::Relaxed) {
+            return Err("cancelled".into());
+        }
+        match failed.into_inner().ok().flatten() {
+            Some(e) => Err(e),
+            None => {
+                step(size, size);
+                Ok(())
+            }
+        }
+    }
+
+    fn send_piece(
+        &self,
+        path: &str,
+        data: &[u8],
+        sent: &AtomicU64,
+        halt: &AtomicBool,
+    ) -> Result<(), String> {
+        let mut tries = 0;
+        loop {
+            let mut body = Counted {
+                data,
+                at: 0,
+                sent,
+                halt,
+            };
+            let res = self
+                .request("PUT", path)
+                .set("Content-Length", &data.len().to_string())
+                .send(&mut body);
+            let went = body.at as u64;
+            match res {
+                Err(ureq::Error::Transport(_)) if tries < 3 && !halt.load(Ordering::SeqCst) => {
+                    sent.fetch_sub(went, Ordering::Relaxed);
+                    tries += 1;
+                    std::thread::sleep(Duration::from_secs(tries));
+                }
+                // The earlier try arrived and only its answer got lost.
+                Err(ureq::Error::Status(409, _)) if tries > 0 => {
+                    sent.fetch_add(data.len() as u64 - went, Ordering::Relaxed);
+                    return Ok(());
+                }
+                other => return Self::ok(other).map(|_| ()),
+            }
+        }
+    }
+
     /// Returns the name the vault saved it under.
     pub fn upload(
         &self,
@@ -406,36 +539,16 @@ impl Client {
             .filter(|s| s.len() == 32 && s.bytes().all(|b| b.is_ascii_hexdigit()))
             .ok_or("the vault did not start the upload")?
             .to_string();
+        // A newer vault takes several pieces at once, which keeps the line busy
+        // while it answers each. An older one takes them one by one, in order.
+        let at_once = started["pieces"].as_u64().unwrap_or(1).clamp(1, 4);
+        let (workers, piece) = if at_once > 1 {
+            (at_once.min(3), PIECE)
+        } else {
+            (1, CHUNK)
+        };
         let mut send = || -> Result<String, String> {
-            source.rewind().map_err(read)?;
-            let mut done = 0u64;
-            step(0, size);
-            while done < size {
-                if stop.load(Ordering::Relaxed) {
-                    return Err("cancelled".into());
-                }
-                let want = (size - done).min(CHUNK as u64) as usize;
-                source.read_exact(&mut buf[..want]).map_err(read)?;
-                let path = format!("/v1/upload/{id}?offset={done}");
-                let mut tries = 0;
-                loop {
-                    let res = self.request("PUT", &path).send_bytes(&buf[..want]);
-                    match res {
-                        Err(ureq::Error::Transport(_)) if tries < 3 => {
-                            tries += 1;
-                            std::thread::sleep(Duration::from_secs(tries));
-                        }
-                        // The earlier try arrived and only its answer got lost.
-                        Err(ureq::Error::Status(409, _)) if tries > 0 => break,
-                        other => {
-                            Self::ok(other)?;
-                            break;
-                        }
-                    }
-                }
-                done += want as u64;
-                step(done, size);
-            }
+            self.send_pieces(file, &id, size, (workers, piece as u64), stop, step)?;
             let saved = self.post(&format!("/v1/upload/{id}/finish"), serde_json::json!({}))?;
             Ok(safe::clean_text(
                 saved["name"].as_str().unwrap_or_default(),

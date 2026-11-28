@@ -24,6 +24,8 @@ pub struct Picker {
     pub target: Target,
     pub items: Vec<Item>,
     pub view: View,
+    /// Make this upload smaller. It starts as set in Setup.
+    pub compress: bool,
 }
 
 pub fn item_of(c: &media::LocalClip) -> Item {
@@ -57,6 +59,7 @@ impl App {
             target,
             items,
             view: View::new(Group::Date),
+            compress: self.settings.prefs.compress,
         });
     }
 
@@ -66,7 +69,11 @@ impl App {
             return;
         }
         match target {
-            Target::Vault(folder) => self.upload(files, folder),
+            Target::Vault(folder) => {
+                let prefs = self.settings.prefs.compress;
+                let compress = self.picker.as_ref().map_or(prefs, |p| p.compress);
+                self.upload(files, folder, compress)
+            }
             Target::Friend { session, name } => self.offer_all(*session, name, &files),
             Target::ShareList => self.add_shares(files),
         }
@@ -121,6 +128,7 @@ pub fn footer(app: &mut App, ctx: &egui::Context, free: bool) {
         return;
     };
     let target = picker.target.clone();
+    let mut compress = picker.compress;
     let (files, bytes) = chosen(picker);
     let p = pal(ctx);
     let (mut confirm, mut cancel, mut browse) = (false, false, false);
@@ -140,6 +148,13 @@ pub fn footer(app: &mut App, ctx: &egui::Context, free: bool) {
                         notice::UPLOAD_MINE
                     };
                     small(ui, text);
+                    ui.horizontal(|ui| {
+                        crate::look::widgets::toggle(ui, &mut compress);
+                        ui.label("Compress to save space");
+                        if !files.is_empty() {
+                            super::estimate::line(app, ui, &files, compress);
+                        }
+                    });
                 }
                 ui.horizontal(|ui| {
                     let n = files.len();
@@ -152,7 +167,8 @@ pub fn footer(app: &mut App, ctx: &egui::Context, free: bool) {
                     };
                     confirm = button_if(ui, n > 0, Tone::Primary, Some(icon::SHARE), &label);
                     cancel = quiet_button(ui, None, "Cancel").clicked();
-                    if n > 0 {
+                    // A vault upload shows the size in its estimate instead.
+                    if n > 0 && !matches!(target, Target::Vault(_)) {
                         small(ui, safe::size_text(bytes));
                     }
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -162,6 +178,9 @@ pub fn footer(app: &mut App, ctx: &egui::Context, free: bool) {
                 });
             });
         });
+    if let Some(picker) = &mut app.picker {
+        picker.compress = compress;
+    }
     if confirm {
         app.picked(&target, files);
     } else if browse {
