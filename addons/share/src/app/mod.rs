@@ -62,7 +62,6 @@ pub struct Conn {
 }
 
 pub struct Offer {
-    pub since: Instant,
     pub session: u64,
     pub xfer: u64,
     pub name: String,
@@ -87,6 +86,7 @@ pub struct App {
     pub conns: Vec<Conn>,
     pub requests: Vec<(Peer, Instant)>,
     pub offers: Vec<Offer>,
+    pub shown: modal::Shown,
     pub dialog: Option<modal::Dialog>,
     pub router: Router,
     /// A router answer that will arrive after the port was already closed.
@@ -138,6 +138,7 @@ impl App {
             conns: Vec::new(),
             requests: Vec::new(),
             offers: Vec::new(),
+            shown: Default::default(),
             dialog: None,
             router: Router::Off,
             late: None,
@@ -304,6 +305,9 @@ impl App {
                     self.offers.retain(|o| o.session != session);
                 }
                 Event::RemoteList { .. } => {}
+                Event::OfferGone { session, xfer } => self
+                    .offers
+                    .retain(|o| o.session != session || o.xfer != xfer),
                 Event::Offered {
                     session,
                     xfer,
@@ -311,7 +315,6 @@ impl App {
                     size,
                 } => {
                     self.offers.push(Offer {
-                        since: Instant::now(),
                         session,
                         xfer,
                         name,

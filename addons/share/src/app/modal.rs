@@ -11,11 +11,33 @@ use crate::{notice, safe, wire};
 use eframe::egui::{self, FontId, RichText};
 use std::net::SocketAddr;
 use std::path::PathBuf;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// Buttons that let someone in wake up after this long, so a click meant for
 /// something else can't answer by accident.
 const THINK: Duration = Duration::from_millis(1500);
+
+/// Which question is on screen, and since when. Waiting in a queue does not
+/// count: a question that has just replaced another must not take the second
+/// click meant for the first one.
+#[derive(Default)]
+pub struct Shown(Option<((u64, u64), std::time::Instant)>);
+
+impl Shown {
+    pub fn long_enough(&mut self, question: (u64, u64), now: std::time::Instant) -> bool {
+        match self.0 {
+            Some((q, since)) if q == question => now.duration_since(since) >= THINK,
+            _ => {
+                self.0 = Some((question, now));
+                false
+            }
+        }
+    }
+
+    pub fn nothing(&mut self) {
+        self.0 = None;
+    }
+}
 
 pub enum Dialog {
     OpenPort,
@@ -91,12 +113,15 @@ fn warn(ui: &mut egui::Ui, text: &str) {
 }
 
 pub fn show(app: &mut App, ctx: &egui::Context) {
-    if let Some((peer, since)) = app.requests.first().cloned() {
-        return request(app, ctx, &peer, since.elapsed() >= THINK);
+    if let Some((peer, _)) = app.requests.first().cloned() {
+        let awake = app.shown.long_enough((peer.session, 0), Instant::now());
+        return request(app, ctx, &peer, awake);
     }
-    if !app.offers.is_empty() {
-        return offer(app, ctx);
+    if let Some((session, xfer)) = app.offers.first().map(|o| (o.session, o.xfer)) {
+        let awake = app.shown.long_enough((session, xfer), Instant::now());
+        return offer(app, ctx, awake);
     }
+    app.shown.nothing();
     let Some(mut dialog) = app.dialog.take() else {
         return;
     };
@@ -303,7 +328,7 @@ fn request(app: &mut App, ctx: &egui::Context, peer: &Peer, awake: bool) {
     }
 }
 
-fn offer(app: &mut App, ctx: &egui::Context) {
+fn offer(app: &mut App, ctx: &egui::Context, awake: bool) {
     let Some(o) = app.offers.first() else {
         return;
     };
@@ -314,7 +339,6 @@ fn offer(app: &mut App, ctx: &egui::Context) {
         .map_or_else(|| "A friend".to_string(), |c| c.peer.name.clone());
     let (session, xfer, name, size) = (o.session, o.xfer, o.name.clone(), o.size);
     let folder = app.settings.download_dir();
-    let awake = o.since.elapsed() >= THINK;
     if !awake {
         ctx.request_repaint_after(Duration::from_millis(100));
     }
@@ -344,5 +368,24 @@ fn offer(app: &mut App, ctx: &egui::Context) {
     } else if let Some(yes) = answer {
         app.node.answer_offer(session, xfer, yes);
         app.offers.remove(0);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_question_that_just_appeared_cannot_be_answered_however_long_it_waited() {
+        let start = Instant::now();
+        let mut shown = Shown::default();
+        assert!(!shown.long_enough((1, 0), start));
+        assert!(shown.long_enough((1, 0), start + THINK));
+        // The next in the queue takes its place and starts from nothing.
+        assert!(!shown.long_enough((2, 0), start + THINK * 10));
+        assert!(!shown.long_enough((2, 0), start + THINK * 10 + THINK / 2));
+        assert!(shown.long_enough((2, 0), start + THINK * 11));
+        shown.nothing();
+        assert!(!shown.long_enough((2, 0), start + THINK * 20));
     }
 }

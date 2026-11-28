@@ -339,3 +339,52 @@ fn a_hostile_friend_cannot_push_a_file_without_a_yes() {
     host.close();
     let _ = std::fs::remove_dir_all(dir);
 }
+
+#[test]
+fn an_offer_cannot_be_swapped_under_the_question() {
+    let dir = temp("swap");
+    let (host, host_rx) = node("Host", dir.join("host-in"));
+    let port = host.open(Ipv4Addr::LOCALHOST, 0).unwrap();
+    let keys = wire::generate_keys();
+    let stream = TcpStream::connect(local(port)[0]).unwrap();
+    let mut link = wire::initiate(stream, &keys, None).unwrap();
+    link.writer
+        .send(&Msg::Hello {
+            name: "Mallory".into(),
+        })
+        .unwrap();
+    let peer = wait(&host_rx, |e| match e {
+        Event::Request { peer } => Some(peer),
+        _ => None,
+    });
+    assert_eq!(peer.safety, link.safety);
+    host.answer(peer.session, true);
+    wait(&host_rx, |e| {
+        matches!(e, Event::Connected { .. }).then_some(())
+    });
+    let offer = |name: &str, size| Msg::Offer {
+        xfer: 7,
+        name: name.into(),
+        size,
+    };
+    link.writer.send(&offer("photo.png", 200_000)).unwrap();
+    link.writer.send(&offer("other.mkv", 8_000_000)).unwrap();
+    // Withdrawing it does not free the number either.
+    link.writer.send(&Msg::Cancel { xfer: 7 }).unwrap();
+    link.writer.send(&offer("third.mkv", 9_000_000)).unwrap();
+    std::thread::sleep(Duration::from_millis(500));
+    let seen: Vec<Event> = host_rx.try_iter().collect();
+    let offers: Vec<_> = seen
+        .iter()
+        .filter_map(|e| match e {
+            Event::Offered { name, .. } => Some(name.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(offers, ["photo.png"]);
+    assert!(seen
+        .iter()
+        .any(|e| matches!(e, Event::OfferGone { xfer: 7, .. })));
+    host.close();
+    let _ = std::fs::remove_dir_all(dir);
+}

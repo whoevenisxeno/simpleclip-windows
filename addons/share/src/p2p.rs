@@ -32,6 +32,8 @@ const MAX_SHARES: usize = 400;
 const PAGE: usize = 60;
 const MAX_QUEUE: usize = 32;
 const MAX_OFFERS: usize = 20;
+/// Offers one friend can make on one connection, answered or not.
+const MAX_OFFERS_EVER: usize = 500;
 /// How long an address that was turned away has to wait before asking again.
 const COOL_OFF: Duration = Duration::from_secs(60);
 
@@ -84,6 +86,11 @@ pub enum Event {
     },
     RemoteList {
         session: u64,
+    },
+    /// The friend withdrew an offer, so its question has to go.
+    OfferGone {
+        session: u64,
+        xfer: u64,
     },
     Offered {
         session: u64,
@@ -141,6 +148,9 @@ struct State {
     expected: HashMap<u64, (String, u64)>,
     /// Offers from the friend waiting for the user.
     offered: HashMap<u64, (String, u64)>,
+    /// Every offer number the friend has used. None can be used again, so what
+    /// the user is shown cannot be swapped before they answer.
+    seen_offers: HashSet<u64>,
     /// Our offers waiting for the friend.
     offers_out: HashMap<u64, (PathBuf, String, u64)>,
     receiving: HashMap<u64, Incoming>,
@@ -794,7 +804,9 @@ fn receive(inner: &Arc<Inner>, s: &Arc<Session>, frame: Frame) -> Result<(), Str
                         && size <= safe::MAX_FILE
                         && st.offered.len() < MAX_OFFERS
                         && !st.expected.contains_key(&xfer)
-                        && !st.receiving.contains_key(&xfer) =>
+                        && !st.receiving.contains_key(&xfer)
+                        && st.seen_offers.len() < MAX_OFFERS_EVER
+                        && st.seen_offers.insert(xfer) =>
                 {
                     st.offered.insert(xfer, (name.clone(), size));
                     drop(st);
@@ -889,7 +901,9 @@ fn receive(inner: &Arc<Inner>, s: &Arc<Session>, frame: Frame) -> Result<(), Str
         Msg::Cancel { xfer } => {
             let got = {
                 let mut st = lock(&s.state);
-                st.offered.remove(&xfer);
+                if st.offered.remove(&xfer).is_some() {
+                    inner.emit(Event::OfferGone { session: id, xfer });
+                }
                 st.expected.remove(&xfer);
                 st.receiving.remove(&xfer)
             };
