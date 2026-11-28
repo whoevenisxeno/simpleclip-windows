@@ -1,0 +1,14 @@
+{
+  "name": "share",
+  "version": "1.0.0",
+  "title": "Clip sharing",
+  "about": "Send clips straight to a friend, peer to peer, or to a private vault server. Nothing opens until you say so.",
+  "exe": "sc-share.exe",
+  "min_app": "7.4.0",
+  "background": false,
+  "buttons": [
+    { "id": "open", "label": "Clip sharing", "place": "home", "icon": "share", "hint": "Connect to a friend or open your vault" },
+    { "id": "friend", "label": "Share with friend", "place": "clip", "icon": "share", "hint": "Opens Clip sharing with this clip ready to send" },
+    { "id": "vault", "label": "Send to vault", "place": "clip", "icon": "folder", "hint": "Opens Clip sharing with this clip ready to upload" }
+  ]
+}

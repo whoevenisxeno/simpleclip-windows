@@ -1,0 +1,3 @@
+# Cargo output. The root .gitignore only covers the top level target folder.
+/target
+__pycache__/
