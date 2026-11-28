@@ -12,4 +12,4 @@ if (Test-Path $to) {
 }
 New-Item -ItemType Directory -Force $to | Out-Null
 Expand-Archive $zip.FullName -DestinationPath $to
-Write-Host "Installed into $to. Open SimpleClip: the Clip sharing button is on Home." -ForegroundColor Green
+Write-Host "Installed into $to. In SimpleClip 7.7.0 and later, Sharing is under Clips. Older versions have a button on Home." -ForegroundColor Green
