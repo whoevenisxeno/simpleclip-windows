@@ -35,10 +35,10 @@ fn start_window() -> std::io::Result<()> {
 
 /// With `hosted`, SimpleClip shows the page itself, so no window is started.
 fn button(request: inbox::Request, hosted: bool) {
-    let what = if request.clip.is_some() {
-        "Your clip is ready in Clip sharing"
-    } else {
+    let what = if request.picked.is_empty() {
         "Opening Clip sharing"
+    } else {
+        "Choose where to send it in Clip sharing"
     };
     let done = inbox::post(&request).and_then(|()| {
         if hosted || inbox::window_open() {
@@ -48,6 +48,8 @@ fn button(request: inbox::Request, hosted: bool) {
         }
     });
     let answer = match done {
+        // Hosted, the page opens right there, so no message is needed.
+        Ok(()) if hosted => serde_json::json!({}),
         Ok(()) => serde_json::json!({ "toast": what }),
         Err(e) => serde_json::json!({ "error": format!("Clip sharing couldn't open: {e}") }),
     };
@@ -75,7 +77,7 @@ fn main() {
                     .and_then(|a| a.into_string().ok())
                     .unwrap_or_default()
             }
-            Some("--clip") => request.clip = args.next().map(PathBuf::from),
+            Some("--clip") => request.picked.extend(args.next().map(PathBuf::from)),
             Some("--clips" | "--also") => request.clips.extend(args.next().map(PathBuf::from)),
             // SimpleClip 7.7.0 and later: show ourselves inside its window.
             Some("--host") => parent = args.next().and_then(|a| a.to_str()?.parse::<isize>().ok()),

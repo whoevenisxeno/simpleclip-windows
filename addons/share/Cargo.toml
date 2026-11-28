@@ -4,7 +4,7 @@
 
 [package]
 name = "sc-share"
-version = "1.1.0"
+version = "2.0.0"
 edition = "2021"
 rust-version = "1.95"
 license = "MIT"
@@ -32,7 +32,13 @@ getrandom = "0.2"
 if-addrs = "0.13"
 igd-next = "0.16"
 ureq = { version = "2", features = ["json"] }
-windows = { version = "0.62.2", features = ["Win32_Foundation", "Win32_Security_Cryptography", "Win32_System_Console", "Win32_Storage_FileSystem", "Win32_UI_WindowsAndMessaging", "Win32_UI_Input_KeyboardAndMouse"] }
+tungstenite = { version = "0.24", default-features = false, features = ["handshake", "rustls-tls-webpki-roots"] }
+# SimpleClip's own message types, to ask its service for clip previews.
+sc-core = { path = "../../crates/sc-core" }
+interprocess = "2"
+time = { version = "0.3", features = ["local-offset"] }
+clipboard-win = "5"
+windows = { version = "0.62.2", features = ["Win32_Foundation", "Win32_Security_Cryptography", "Win32_System_Console", "Win32_Storage_FileSystem", "Win32_UI_WindowsAndMessaging", "Win32_UI_Input_KeyboardAndMouse", "Win32_System_JobObjects", "Win32_System_Threading", "Win32_Security"] }
 
 [profile.release]
 lto = "thin"

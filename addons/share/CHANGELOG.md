@@ -1,5 +1,23 @@
 # Clip sharing changelog
 
+## 2.0.0
+
+### Changed
+- Sharing is rebuilt to be simpler: three tabs (Vault, Friends and Setup), and the vault opens first once you have one.
+- The vault looks and works like your Clips library: previews, grouping by game, date or bookmark, search, bookmarks and notes. It also works like a file manager: folders with a path you can click, selecting several, dragging onto folders, grid or list, and keyboard shortcuts (Ctrl+A, Delete, F2, Backspace).
+- Play, Trim and edit, Compress for Discord and Copy file work on vault clips. The clip is downloaded once and opens in SimpleClip's own player and tools.
+- Choosing clips to upload or send shows your own library to tick, instead of a Windows file window.
+- Friends starts with two cards, Invite and Join. Pasting an invite code joins straight away.
+- One "Send" button on clips replaces "Share with friend" and "Send to vault". After you pick where they go, you are back on your clips and they send in the background.
+
+### Added
+- Invite through a Cloudflare quick tunnel, for when your router can't open a port. cloudflared is downloaded once from its official release, checked against its checksum, and ends when sharing does.
+- Uploaded clips keep their note, bookmarks, game, date and preview.
+- Copy someone else's shared clip to My folder.
+
+### Compatibility
+- The vault server needs updating to 1.1.0 (run deploy.sh again; clips and keys are kept). Friends need Clip sharing 2.0.0 to use a tunnel invite.
+
 ## 1.1.0
 
 ### Added

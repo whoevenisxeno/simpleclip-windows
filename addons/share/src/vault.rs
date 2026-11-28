@@ -1,8 +1,9 @@
 //! Talking to a vault server (see vault/server.py).
 
+use crate::media::Tag;
 use crate::safe;
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::io::{Read, Seek, Write};
 use std::net::IpAddr;
@@ -95,20 +96,73 @@ pub struct Info {
     pub trash_days: u64,
 }
 
+/// What a clip carries with it into the vault.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Meta {
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub note: String,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub tags: Vec<Tag>,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub game: String,
+    #[serde(skip_serializing_if = "is_zero")]
+    pub taken: u64,
+}
+
+fn is_zero(n: &u64) -> bool {
+    *n == 0
+}
+
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(default)]
 pub struct Entry {
     pub name: String,
+    /// The path inside the folder asked for, when listing a whole tree.
+    pub path: String,
     pub dir: bool,
     pub owner: String,
     pub size: u64,
+    pub added: u64,
+    /// The checksum of the file, which also names its preview.
+    pub sha: String,
+    pub thumb: bool,
+    pub meta: Meta,
     pub can_change: bool,
 }
 
 /// Names from the server are not trusted with our screen or our disk. One
 /// that would change when cleaned is left out.
 fn usable(e: &Entry) -> bool {
-    safe::clean_text(&e.name, 120) == e.name && !e.name.is_empty() && !e.name.contains(['/', '\\'])
+    let plain = |part: &str| {
+        !part.is_empty()
+            && part != ".."
+            && part != "."
+            && safe::clean_text(part, 120) == part
+            && !part.contains('\\')
+    };
+    plain(&e.name) && !e.name.contains('/') && (e.path.is_empty() || e.path.split('/').all(plain))
+}
+
+/// Everything shown on screen that someone else wrote.
+fn tidy(e: &mut Entry) {
+    e.owner = safe::clean_text(&e.owner, 40);
+    e.meta.game = safe::clean_text(&e.meta.game, 60);
+    e.meta.note = e
+        .meta
+        .note
+        .chars()
+        .filter(|c| *c == '\n' || !safe::clean_text(&c.to_string(), 1).is_empty() || *c == ' ')
+        .take(2000)
+        .collect();
+    e.meta.tags.truncate(8);
+    for t in &mut e.meta.tags {
+        t.name = safe::clean_text(&t.name, 30);
+    }
+    if !(e.sha.len() == 64 && e.sha.bytes().all(|b| b.is_ascii_hexdigit())) {
+        e.sha.clear();
+        e.thumb = false;
+    }
 }
 
 #[derive(Clone)]
@@ -196,20 +250,75 @@ impl Client {
         Ok(i)
     }
 
-    pub fn list(&self, folder: &str) -> Result<Vec<Entry>, String> {
+    fn entries(&self, route: &str, folder: &str) -> Result<Vec<Entry>, String> {
         #[derive(Deserialize)]
         struct List {
             entries: Vec<Entry>,
         }
-        let path = format!("/v1/list?path={}", encode(folder));
+        let path = format!("/v1/{route}?path={}", encode(folder));
         let mut list: List = Self::json(self.request("GET", &path).call())?;
         list.entries.retain(usable);
-        for e in &mut list.entries {
-            e.owner = safe::clean_text(&e.owner, 40);
-        }
-        list.entries
-            .sort_by_key(|e| (!e.dir, e.name.to_lowercase()));
+        list.entries.iter_mut().for_each(tidy);
         Ok(list.entries)
+    }
+
+    /// What is directly inside a folder.
+    pub fn list(&self, folder: &str) -> Result<Vec<Entry>, String> {
+        let mut list = self.entries("list", folder)?;
+        list.sort_by_key(|e| (!e.dir, e.name.to_lowercase()));
+        Ok(list)
+    }
+
+    /// Everything below a folder, each with its `path` inside it.
+    pub fn all(&self, folder: &str) -> Result<Vec<Entry>, String> {
+        let mut list = self.entries("all", folder)?;
+        list.retain(|e| !e.path.is_empty());
+        Ok(list)
+    }
+
+    pub fn set_meta(&self, path: &str, meta: &Meta) -> Result<(), String> {
+        self.post(
+            "/v1/meta",
+            serde_json::json!({ "path": path, "meta": meta }),
+        )
+        .map(|_| ())
+    }
+
+    pub fn move_to(&self, path: &str, folder: &str) -> Result<(), String> {
+        self.post(
+            "/v1/move",
+            serde_json::json!({ "path": path, "folder": folder }),
+        )
+        .map(|_| ())
+    }
+
+    /// A copy of your own, so you can keep or change someone else's clip.
+    pub fn copy_to(&self, path: &str, folder: &str) -> Result<(), String> {
+        self.post(
+            "/v1/copy",
+            serde_json::json!({ "path": path, "folder": folder }),
+        )
+        .map(|_| ())
+    }
+
+    pub fn thumb(&self, path: &str) -> Result<Vec<u8>, String> {
+        let res = Self::ok(
+            self.request("GET", &format!("/v1/thumb?path={}", encode(path)))
+                .call(),
+        )?;
+        let mut out = Vec::new();
+        res.into_reader()
+            .take(600 * 1024)
+            .read_to_end(&mut out)
+            .map_err(|_| "the preview was cut off".to_string())?;
+        Ok(out)
+    }
+
+    pub fn put_thumb(&self, path: &str, picture: &[u8]) -> Result<(), String> {
+        let res = self
+            .request("PUT", &format!("/v1/thumb?path={}", encode(path)))
+            .send_bytes(picture);
+        Self::ok(res).map(|_| ())
     }
 
     pub fn mkdir(&self, path: &str) -> Result<(), String> {
@@ -235,6 +344,7 @@ impl Client {
         &self,
         file: &Path,
         folder: &str,
+        meta: &Meta,
         stop: &AtomicBool,
         step: &mut dyn FnMut(u64, u64),
     ) -> Result<String, String> {
@@ -264,6 +374,7 @@ impl Client {
             serde_json::json!({
                 "folder": folder, "name": name, "size": size,
                 "sha256": safe::hex(&hash.finalize()),
+                "meta": meta,
             }),
         )?;
         let id = started["id"]

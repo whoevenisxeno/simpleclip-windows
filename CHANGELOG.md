@@ -6,8 +6,10 @@ Versions: a big update raises the first number, a minor update the middle one, a
 
 ### Added
 - Add-ons can now have their own page, with an entry in the sidebar right under Clips. With no add-on like that installed, SimpleClip looks and works as before.
+- With an add-on that takes several clips, you can pick clips in Clips with Ctrl or Shift and send them together. Add-on clip buttons are also in a clip's right-click menu, and a Send button shows on a clip when you point at it.
+- Add-ons can ask SimpleClip to open a clip in the editor, its details or Compress for Discord, to give a downloaded clip its note and bookmarks, and to go back to the screen you were on.
 - Add-ons can ask SimpleClip to show a message, play a clip, look for new clips or open their page, and can put a short label beside their sidebar entry. SimpleClip tells them its version, your clip folders and your theme colours. New add-ons can use all of this without a SimpleClip update. How to make one is in docs/ADDONS.md, with a starter in addons/hello.
-- Clip sharing 1.1.0 (add-on): a Sharing page for sending clips straight to friends over an encrypted connection, or keeping them in a vault on your own server, with setup help and safety notes. Read its SECURITY.md before using it.
+- Clip sharing 2.0.0 (add-on): a Sharing page with a vault that works like your clip library and a file manager, and sending straight to friends over an encrypted connection, directly or through a Cloudflare quick tunnel. Read its SECURITY.md before using it.
 
 ### Fixed
 - An add-on with a kind of setting this version does not know now still loads, without that one setting.

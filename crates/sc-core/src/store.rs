@@ -61,6 +61,10 @@ pub struct Button {
     pub wait: u32,
     #[serde(skip_serializing_if = "String::is_empty")]
     pub busy: String,
+    /// A clip button that also works on several selected clips at once. Each
+    /// is passed as its own `--clip`.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub multi: bool,
 }
 
 fn is_zero(n: &u32) -> bool {

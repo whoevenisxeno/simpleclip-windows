@@ -13,48 +13,44 @@ build.
 
 ## Where it is
 
-On SimpleClip 7.7.0 and later, **Sharing** is in the sidebar under Clips. On
-older versions it opens in its own window from a button on Home.
+On SimpleClip 7.7.0 and later, **Sharing** is in the sidebar under Clips, with
+three tabs: **Vault**, **Friends** and **Setup**. On older versions it opens in
+its own window from a button on Home.
 
-## Friend to friend
+## Send from your clips
 
-1. Both of you open **Sharing**.
-2. One presses **Open a port...** and **Allow and open**, then sends the invite
-   code to the other.
-3. The other pastes it under **Or connect to a friend** and presses **Connect**.
-4. The host sees who is asking, with a safety code, and chooses **Allow this
-   time**, **Always allow**, **No** or **Block**.
-
-Then either side can **Send clips...** (the other must accept), or put clips on
-their **share list** for the other to download. On a clip in SimpleClip,
-**Share with friend** brings it straight here.
-
-You can also type an address (`192.168.0.20`) instead of a code. Then both of
-you compare the safety code before anything is shared.
-
-**Which connection works?**
-
-| Where your friend is | What to do |
-|---|---|
-| Same home network | Open a port. Leave the router box off. |
-| Same VPN (Tailscale, Nebula, WireGuard) | Same. |
-| Somewhere else | Tick "Also open the port on my router". Needs UPnP and a public IP address. |
-| UPnP off | Forward TCP 47813 in your router yourself, and give your friend `your-public-ip:47813`. |
-| Your provider uses CGNAT | Direct connections can't work. Use a VPN or a vault. |
-
-Both PCs need the window open. There is no relay server.
+In **Clips**, point at a clip and press the send button, or right-click and
+choose **Send...**. Hold Ctrl or Shift to pick several. Choose a friend or a
+vault folder, and you are back on your clips while they send. (Needs 7.7.0;
+older versions have **Send...** in a clip's details.)
 
 ## Vault
 
-A folder on a server, with a size limit you choose. Paste your vault key in the
-**Vault** tab. Browse **Shared** and **My folder**, upload (or drag clips in),
-download, make folders, rename and delete. **Send to vault** on a clip in
-SimpleClip brings it here.
+Paste your vault key once. It then works like your own clip library and a file
+manager: previews, search, grouping by game, date or bookmark, folders, drag
+onto a folder, select several, grid or list. **Upload clips** shows your local
+clips to tick. Click a clip for its details: Play, Trim and edit, Copy file,
+Compress for Discord, Download, bookmarks, folder and note. Those that need the
+video download it once into `Shared with me`, where it is an ordinary clip.
 
-To run one, see [vault/README.md](vault/README.md).
+To run a vault, see [vault/README.md](vault/README.md).
 
-Clips you receive or download go to `Shared with me` inside your clips folder,
-so they show up in SimpleClip.
+## Friends
+
+1. One presses **Invite a friend** and picks how they will be reached, then
+   **Copy invite code** and sends it.
+2. The other pastes it under **Join a friend**.
+3. The host sees who is asking, with a safety code, and chooses.
+
+| How | When |
+|---|---|
+| Same network or VPN | Together at home, or on Tailscale, Nebula or WireGuard. |
+| Through Cloudflare | A [quick tunnel](https://developers.cloudflare.com/cloudflare-one/connections/connect-networks/do-more-with-tunnels/trycloudflare/). No router setup. The first use downloads cloudflared. |
+| Through my router | Direct. Needs UPnP and a public address. |
+
+You can also type an address. Then both of you compare the safety code before
+anything is shared. Clips you receive go to `Shared with me` in your clips
+folder.
 
 ## Install and remove
 
@@ -94,11 +90,16 @@ folder and start the program. `SC_SHARE_DATA` moves its data folder.
 |---|---|
 | `src/wire.rs`, `src/invite.rs` | encrypted channel, invite codes |
 | `src/p2p.rs` | who may connect, send and fetch |
+| `src/tunnel.rs` | Cloudflare quick tunnel |
 | `src/safe.rs` | checks on everything that comes from elsewhere |
+| `src/media.rs` | your local clips, read as SimpleClip reads them |
 | `src/net.rs` | local addresses, router port |
 | `src/vault.rs` | vault client |
-| `src/app/` | the window |
-| `src/app/hosted.rs` | the page inside SimpleClip |
+| `src/app/library.rs` | the library view used everywhere |
+| `src/app/` | the window; `hosted.rs` is the page inside SimpleClip |
 | `src/look/` | theme and widgets copied from SimpleClip |
 | `src/notice.rs` | every warning text |
 | `vault/server.py` | the vault server |
+
+`cargo test --test tunnel_live -- --ignored` sends a test clip through a real
+quick tunnel.

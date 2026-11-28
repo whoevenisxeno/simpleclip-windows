@@ -28,11 +28,15 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, quote, urlsplit
 
-VERSION = "1.0.0"
+VERSION = "1.1.0"
 GB = 1_000_000_000
 MEDIA = ("mp4", "mkv", "mov", "webm", "png", "jpg", "jpeg")
 ROLES = ("viewer", "member", "admin")
 MAX_CHUNK = 32 * 1024 * 1024
+MAX_THUMB = 512 * 1024
+MAX_NOTE = 2000
+MAX_TAGS = 8
+MAX_WALK = 20000
 MAX_JSON = 64 * 1024
 MAX_DEPTH = 8
 MAX_ENTRIES = 5000
@@ -118,6 +122,41 @@ def write_json(path, value):
     os.replace(temp, path)
 
 
+def clean_line(value, limit, keep_newlines=False):
+    if not isinstance(value, str):
+        return ""
+    return "".join(c for c in value if c.isprintable() or (keep_newlines and c == "\n"))[:limit].strip()
+
+
+def clean_meta(value):
+    """What the app may remember about a clip: a note, bookmarks, the game and
+    when it was recorded. Anything else is dropped."""
+    if not isinstance(value, dict):
+        return {}
+    out = {}
+    note = clean_line(value.get("note"), MAX_NOTE, keep_newlines=True)
+    if note:
+        out["note"] = note
+    game = clean_line(value.get("game"), 60)
+    if game:
+        out["game"] = game
+    taken = value.get("taken")
+    if type(taken) is int and 0 < taken < 10**11:
+        out["taken"] = taken
+    tags = []
+    for tag in value.get("tags") if isinstance(value.get("tags"), list) else []:
+        if not isinstance(tag, dict):
+            continue
+        name = clean_line(tag.get("name"), 30)
+        color = tag.get("color")
+        good = isinstance(color, list) and len(color) == 3 and all(type(c) is int and 0 <= c <= 255 for c in color)
+        if name and good and all(t["name"] != name for t in tags):
+            tags.append({"name": name, "color": color})
+    if tags:
+        out["tags"] = tags[:MAX_TAGS]
+    return out
+
+
 class Vault:
     """All rules about who may do what live here, apart from HTTP."""
 
@@ -131,7 +170,8 @@ class Vault:
         self.files = self.root / "files"
         self.uploads_dir = self.root / "uploads"
         self.trash = self.root / "trash"
-        for folder in (self.files / "shared", self.files / "private", self.uploads_dir, self.trash):
+        self.thumbs = self.root / "thumbs"
+        for folder in (self.files / "shared", self.files / "private", self.uploads_dir, self.trash, self.thumbs):
             folder.mkdir(parents=True, exist_ok=True)
         self.lock = threading.RLock()
         self.db = sqlite3.connect(self.root / "index.sqlite", check_same_thread=False)
@@ -139,6 +179,9 @@ class Vault:
             "CREATE TABLE IF NOT EXISTS items "
             "(path TEXT PRIMARY KEY, is_dir INTEGER, owner TEXT, size INTEGER, sha256 TEXT, added INTEGER)"
         )
+        columns = [row[1] for row in self.db.execute("PRAGMA table_info(items)")]
+        if "meta" not in columns:
+            self.db.execute("ALTER TABLE items ADD COLUMN meta TEXT NOT NULL DEFAULT ''")
         self.db.commit()
         self.uploads = {}
         for stale in self.uploads_dir.glob("*.part"):
@@ -213,7 +256,8 @@ class Vault:
         row = self.row(key)
         if not row or row[1] != user["name"]:
             return False
-        return all(child[2] == user["name"] for child in self.under(key))
+        # Only folders have anything inside, and looking is not free.
+        return not row[0] or all(child[2] == user["name"] for child in self.under(key))
 
     def require_write(self, user):
         if user["role"] == "viewer":
@@ -260,19 +304,150 @@ class Vault:
                 row = self.row(child_key)
                 if row is None or child.is_symlink():
                     continue
-                out.append(
-                    {
-                        "name": child.name,
-                        "dir": bool(row[0]),
-                        "owner": row[1],
-                        "size": row[2],
-                        "added": row[4],
-                        "can_change": self.can_change(user, child_key),
-                    }
-                )
+                out.append(self.entry(user, child_key, child.name, row))
                 if len(out) >= MAX_ENTRIES:
                     break
             return out
+
+    def entry(self, user, key, name, row):
+        meta = self.db.execute("SELECT meta FROM items WHERE path = ?", (key,)).fetchone()[0]
+        sha = row[3]
+        return {
+            "name": name,
+            "dir": bool(row[0]),
+            "owner": row[1],
+            "size": row[2],
+            "added": row[4],
+            "sha": sha,
+            "thumb": bool(sha) and (self.thumbs / sha).is_file(),
+            "meta": json.loads(meta) if meta else {},
+            "can_change": self.can_change(user, key),
+        }
+
+    def walk(self, user, virtual):
+        """Everything below a folder, each with its path inside it."""
+        with self.lock:
+            key, real = self.resolve(user, virtual)
+            if not real.is_dir():
+                raise Fail(404, "no such folder")
+            out = []
+            for path, *_ in sorted(self.under(key))[:MAX_WALK]:
+                row = self.row(path)
+                inner = path[len(key) + 1:]
+                item = self.entry(user, path, inner.rsplit("/", 1)[-1], row)
+                item["path"] = inner
+                out.append(item)
+            return out
+
+    def set_meta(self, user, virtual, meta):
+        with self.lock:
+            self.require_write(user)
+            key, _ = self.resolve(user, virtual, allow_top=False)
+            if self.row(key) is None:
+                raise Fail(404, "not found")
+            if not self.can_change(user, key):
+                raise Fail(403, "that belongs to someone else")
+            self.db.execute("UPDATE items SET meta = ? WHERE path = ?", (json.dumps(clean_meta(meta)), key))
+            self.db.commit()
+
+    def free_name(self, parent, name):
+        out, n = name, 2
+        while (parent / out).exists():
+            out, n = numbered(name, n), n + 1
+        return out
+
+    def move(self, user, virtual, folder):
+        with self.lock:
+            self.require_write(user)
+            key, real = self.resolve(user, virtual, allow_top=False)
+            row = self.row(key)
+            if row is None:
+                raise Fail(404, "not found")
+            if not self.can_change(user, key):
+                raise Fail(403, "that belongs to someone else")
+            dest_key, dest = self.resolve(user, folder)
+            if not dest.is_dir():
+                raise Fail(404, "no such folder")
+            if dest_key == key.rsplit("/", 1)[0]:
+                return real.name
+            if dest_key == key or dest_key.startswith(key + "/"):
+                raise Fail(409, "a folder cannot go inside itself")
+            name = real.name
+            if (dest / name).exists():
+                if row[0]:
+                    raise Fail(409, "that name is taken")
+                name = self.free_name(dest, name)
+            children = self.under(key)
+            new_key = f"{dest_key}/{name}"
+            moved = [key, *[c[0] for c in children]]
+            # Private keys are one part longer than the path people see.
+            extra = 1 if new_key.startswith("private/") else 0
+            if any(len((new_key + old[len(key):]).split("/")) - extra > MAX_DEPTH for old in moved):
+                raise Fail(400, "folders are nested too deeply")
+            os.rename(real, dest / name)
+            private = new_key.startswith("private/")
+            for old in moved:
+                self.db.execute("UPDATE items SET path = ? WHERE path = ?", (new_key + old[len(key):], old))
+                if private:
+                    self.db.execute("UPDATE items SET owner = ? WHERE path = ?",
+                                    (user["name"], new_key + old[len(key):]))
+            self.db.commit()
+            return name
+
+    def copy(self, user, virtual, folder):
+        with self.lock:
+            self.require_write(user)
+            real, size, sha = self.file_for_download(user, virtual)
+            dest_key, dest = self.resolve(user, folder)
+            if not dest.is_dir():
+                raise Fail(404, "no such folder")
+            self.check_space(user, size)
+            name = self.free_name(dest, real.name)
+            key, _ = self.resolve(user, virtual, allow_top=False)
+            meta = self.db.execute("SELECT meta FROM items WHERE path = ?", (key,)).fetchone()[0]
+            shutil.copyfile(real, dest / name)
+            self.db.execute(
+                "INSERT OR REPLACE INTO items (path, is_dir, owner, size, sha256, added, meta) "
+                "VALUES (?, 0, ?, ?, ?, ?, ?)",
+                (f"{dest_key}/{name}", user["name"], size, sha, int(time.time()), meta))
+            self.db.commit()
+            return name
+
+    def check_space(self, user, size):
+        if self.used() + self.pending() + size > self.config["quota_gb"] * GB:
+            raise Fail(507, "the vault is full")
+        limit = user.get("quota_gb", 0) * GB
+        if limit and self.used(user["name"]) + self.pending(user["name"]) + size > limit:
+            raise Fail(507, "you have used all of your space")
+        free = shutil.disk_usage(self.root).free
+        if free - self.pending() - size < self.config["reserve_gb"] * GB:
+            raise Fail(507, "the server's disk is nearly full")
+
+    def put_thumb(self, user, virtual, data):
+        with self.lock:
+            self.require_write(user)
+            key, _ = self.resolve(user, virtual, allow_top=False)
+            row = self.row(key)
+            if row is None or row[0]:
+                raise Fail(404, "no such clip")
+            if not self.can_change(user, key):
+                raise Fail(403, "that belongs to someone else")
+            if not (data.startswith(b"\x89PNG\r\n\x1a\n") or data.startswith(b"\xff\xd8\xff")):
+                raise Fail(415, "a preview must be a picture")
+            target = self.thumbs / row[3]
+            # Previews are shared by identical clips, so the first one stays.
+            if not target.exists():
+                temp = self.thumbs / f"{secrets.token_hex(8)}.tmp"
+                temp.write_bytes(data)
+                os.replace(temp, target)
+
+    def thumb(self, user, virtual):
+        with self.lock:
+            _, _, sha = self.file_for_download(user, virtual)
+            target = self.thumbs / sha
+            if not target.is_file():
+                raise Fail(404, "no preview")
+            return target.read_bytes()
 
     def file_for_download(self, user, virtual):
         with self.lock:
@@ -296,7 +471,7 @@ class Vault:
                 raise Fail(409, "the vault has too many folders")
             real.mkdir()
             self.db.execute(
-                "INSERT OR REPLACE INTO items VALUES (?, 1, ?, 0, '', ?)",
+                "INSERT OR REPLACE INTO items (path, is_dir, owner, size, sha256, added) VALUES (?, 1, ?, 0, '', ?)",
                 (key, user["name"], int(time.time())),
             )
             self.db.commit()
@@ -348,6 +523,11 @@ class Vault:
             for key, upload in list(self.uploads.items()):
                 if now - upload["touched"] > UPLOAD_TTL:
                     self.drop_upload(key)
+            wanted = {r[0] for r in self.db.execute("SELECT sha256 FROM items WHERE is_dir = 0")}
+            for thumb in self.thumbs.iterdir():
+                # Kept a while, so a clip restored from the trash still has one.
+                if thumb.name not in wanted and now - thumb.stat().st_mtime > self.config["trash_days"] * 86400:
+                    thumb.unlink(missing_ok=True)
             bins = []
             for entry in self.trash.iterdir():
                 stamp = entry.name.split("-")[0]
@@ -367,7 +547,7 @@ class Vault:
 
     # -- uploads -----------------------------------------------------------
 
-    def start_upload(self, user, folder, name, size, sha256):
+    def start_upload(self, user, folder, name, size, sha256, meta=None):
         with self.lock:
             self.require_write(user)
             self.clean()
@@ -386,20 +566,14 @@ class Vault:
                 oldest = min((k for k, u in self.uploads.items() if u["user"] == user["name"]),
                              key=lambda k: self.uploads[k]["touched"])
                 self.drop_upload(oldest)
-            if self.used() + self.pending() + size > self.config["quota_gb"] * GB:
-                raise Fail(507, "the vault is full")
-            limit = user.get("quota_gb", 0) * GB
-            if limit and self.used(user["name"]) + self.pending(user["name"]) + size > limit:
-                raise Fail(507, "you have used all of your space")
-            free = shutil.disk_usage(self.root).free
-            if free - self.pending() - size < self.config["reserve_gb"] * GB:
-                raise Fail(507, "the server's disk is nearly full")
+            self.check_space(user, size)
             upload_id = secrets.token_hex(16)
             part = self.uploads_dir / f"{upload_id}.part"
             part.touch(mode=0o600)
             self.uploads[upload_id] = {
                 "user": user["name"], "folder": folder, "name": name, "size": size,
                 "sha256": sha256, "part": part, "done": 0, "busy": False, "touched": time.time(),
+                "meta": clean_meta(meta),
             }
             return upload_id
 
@@ -450,9 +624,11 @@ class Vault:
                     name, n = numbered(upload["name"], n), n + 1
                 os.replace(upload["part"], parent / name)
                 self.db.execute(
-                    "INSERT OR REPLACE INTO items VALUES (?, 0, ?, ?, ?, ?)",
+                    "INSERT OR REPLACE INTO items (path, is_dir, owner, size, sha256, added) VALUES (?, 0, ?, ?, ?, ?)",
                     (f"{key}/{name}", user["name"], upload["size"], upload["sha256"], int(time.time())),
                 )
+                self.db.execute("UPDATE items SET meta = ? WHERE path = ?",
+                                (json.dumps(upload["meta"]), f"{key}/{name}"))
                 self.db.commit()
                 return name
             finally:
@@ -481,6 +657,8 @@ class Throttle:
 
 class Server(ThreadingHTTPServer):
     daemon_threads = True
+    # A library view asks for many previews at once.
+    request_queue_size = 64
     allow_reuse_address = os.name != "nt"
 
     def __init__(self, address, vault, quiet=False):
@@ -503,6 +681,9 @@ class Server(ThreadingHTTPServer):
             self.slots.release()
 
     def handle_error(self, request, client_address):
+        # Apps closing their idle connections is not news.
+        if isinstance(sys.exc_info()[1], (ConnectionError, TimeoutError)):
+            return
         if not self.quiet:
             print(f"connection error: {sys.exc_info()[1]!r}", file=sys.stderr)
 
@@ -632,6 +813,30 @@ class Handler(BaseHTTPRequestHandler):
             self.reply(200, vault.info(user))
         elif method == "GET" and path == "/v1/list":
             self.reply(200, {"entries": vault.listing(user, query.get("path"))})
+        elif method == "GET" and path == "/v1/all":
+            self.reply(200, {"entries": vault.walk(user, query.get("path"))})
+        elif method == "GET" and path == "/v1/thumb":
+            self.send_bytes(vault.thumb(user, query.get("path")))
+        elif method == "PUT" and path == "/v1/thumb":
+            length = self.length()
+            if not 0 < length <= MAX_THUMB:
+                raise Fail(413, "that preview is too big")
+            data = self.rfile.read(length)
+            if len(data) != length:
+                raise ConnectionError("preview cut off")
+            self.consumed = True
+            vault.put_thumb(user, query.get("path"), data)
+            self.reply(200, {})
+        elif method == "POST" and path == "/v1/meta":
+            body = self.json_body()
+            vault.set_meta(user, body.get("path"), body.get("meta"))
+            self.reply(200, {})
+        elif method == "POST" and path in ("/v1/move", "/v1/copy"):
+            body = self.json_body()
+            action = vault.move if path == "/v1/move" else vault.copy
+            saved = action(user, body.get("path"), body.get("folder"))
+            self.audit(name, f"{path[4:]} {body.get('path')} -> {body.get('folder')}")
+            self.reply(200, {"name": saved})
         elif method == "GET" and path == "/v1/file":
             self.send_clip(user, query.get("path"))
         elif method == "POST" and path == "/v1/mkdir":
@@ -652,7 +857,8 @@ class Handler(BaseHTTPRequestHandler):
         elif method == "POST" and path == "/v1/upload":
             body = self.json_body()
             upload_id = vault.start_upload(
-                user, body.get("folder"), str(body.get("name", "")), body.get("size"), body.get("sha256")
+                user, body.get("folder"), str(body.get("name", "")), body.get("size"), body.get("sha256"),
+                body.get("meta")
             )
             self.reply(200, {"id": upload_id})
         elif path.startswith("/v1/upload/"):
@@ -699,6 +905,15 @@ class Handler(BaseHTTPRequestHandler):
             self.reply(200, {})
         else:
             raise Fail(404, "not found")
+
+    def send_bytes(self, body):
+        self.send_response(200)
+        self.send_header("Content-Type", "application/octet-stream")
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("Cache-Control", "no-store")
+        self.end_headers()
+        self.wfile.write(body)
 
     def send_clip(self, user, virtual):
         real, size, sha256 = self.server.vault.file_for_download(user, virtual)

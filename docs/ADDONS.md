@@ -57,6 +57,9 @@ SimpleClip runs your program with:
 --button <id> [--clip <path>] [--clips <folder>] [--also <folder>]... [--set key=value]...
 ```
 
+A `clip` button with `"multi": true` also works on several clips picked in
+Clips: each arrives as its own `--clip`, up to 80.
+
 Print one line of JSON and exit: `{"toast":"text"}`, `{"error":"text"}`,
 `{"open":"path to a clip"}` or `{}`. `"wait"` on the button gives it longer than
 15 seconds, up to 900.
@@ -89,7 +92,12 @@ never read.
 | `{"do":"toast","text":"Done","warn":false}` | shows a message |
 | `{"do":"play","path":"C:\\...\\clip.mp4"}` | plays a clip or screenshot |
 | `{"do":"rescan"}` | looks for new clips |
+| `{"do":"edit","path":"..."}` | opens a clip in the editor |
+| `{"do":"details","path":"..."}` | opens a clip's details |
+| `{"do":"compress","path":"..."}` | opens Compress for Discord |
+| `{"do":"annotate","path":"...","note":"...","tags":[{"name":"Clutch","color":[48,209,88]}]}` | gives a clip a note and bookmarks, only if it has none yet |
 | `{"do":"open-page"}` | opens your sidebar page |
+| `{"do":"back"}` | returns to the screen the person was on before your page opened |
 
 The app reads these while it is open. Requests older than 30 seconds are
 dropped, unknown ones are ignored, and text is cut at 200 characters.

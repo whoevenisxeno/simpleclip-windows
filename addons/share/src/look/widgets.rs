@@ -417,6 +417,53 @@ pub fn hint(ui: &Ui, text: &str) -> RichText {
     RichText::new(text).color(pal_ui(ui).text_3)
 }
 
+pub fn icon_button(ui: &mut Ui, glyph: &str, fallback: &str, tip: &str, danger: bool) -> Response {
+    let p = pal_ui(ui);
+    let has = theme::has_icons(ui.ctx());
+    let size = if has {
+        vec2(32.0, 32.0)
+    } else {
+        vec2(54.0, 28.0)
+    };
+    let (rect, resp) = ui.allocate_exact_size(size, Sense::click());
+    let hover = ui
+        .ctx()
+        .animate_bool_with_time(resp.id.with("hover"), resp.hovered(), 0.12);
+    let bg = mix(
+        p.card_hi,
+        if p.dark {
+            Color32::WHITE
+        } else {
+            Color32::BLACK
+        },
+        0.08 * hover,
+    );
+    ui.painter()
+        .rect_filled(rect, Rounding::same(theme::radius::CONTROL - 1.0), bg);
+    let fg = if danger { p.red } else { p.text };
+    if has {
+        ui.painter().text(
+            rect.center(),
+            Align2::CENTER_CENTER,
+            glyph,
+            FontId::new(14.0, theme::icons()),
+            fg,
+        );
+    } else {
+        ui.painter().text(
+            rect.center(),
+            Align2::CENTER_CENTER,
+            fallback,
+            FontId::new(12.0, egui::FontFamily::Proportional),
+            fg,
+        );
+    }
+    if resp.hovered() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    resp.on_hover_text(tip)
+}
+
 /// Small grey print that wraps.
 pub fn small(ui: &mut Ui, text: impl Into<String>) {
     let p = pal_ui(ui);

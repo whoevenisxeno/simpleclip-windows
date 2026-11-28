@@ -39,6 +39,8 @@ pub struct Settings {
     pub friends: Vec<Friend>,
     pub blocked: Vec<Friend>,
     pub vault: Option<VaultAccount>,
+    /// Vault clips already on this PC, by checksum.
+    pub downloads: std::collections::BTreeMap<String, PathBuf>,
     /// A router port we opened and still have to close.
     pub mapped_port: Option<u16>,
 }

@@ -11,7 +11,8 @@ use std::path::PathBuf;
 #[serde(default)]
 pub struct Request {
     pub action: String,
-    pub clip: Option<PathBuf>,
+    /// The clips the button was pressed on.
+    pub picked: Vec<PathBuf>,
     pub clips: Vec<PathBuf>,
 }
 

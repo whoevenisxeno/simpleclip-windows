@@ -702,6 +702,9 @@ pub fn addon_replies(app: &mut ScApp) {
         .any(|p| p.addon == job.addon);
     if paged && !matches!(reply, Reply::Error(_)) {
         app.sheet.open = None;
+        if !matches!(app.screen, crate::app::Screen::Addon(_)) {
+            app.back_to = Some(app.screen.clone());
+        }
         app.goto(crate::app::Screen::Addon(job.addon.clone()));
     }
     match reply {
