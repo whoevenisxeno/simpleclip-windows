@@ -472,7 +472,7 @@ fn pack_nv12(frame: &ff::frame::Video, (w, h): (u32, u32)) -> Vec<u8> {
     nv12
 }
 
-fn decode_threads() -> usize {
+pub(crate) fn decode_threads() -> usize {
     std::thread::available_parallelism()
         .map(|n| (n.get() / 2).clamp(1, 8))
         .unwrap_or(2)

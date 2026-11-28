@@ -1,5 +1,25 @@
 # Clip sharing changelog
 
+## 2.2.0
+
+### Added
+- Clips are compressed before they go to a vault, so they take less space and load much faster for others. Your own clips don't change. Choose Small, Balanced or High and a frame rate limit in Setup, or switch it off there or for one upload. A compressed copy has one sound track with all of yours mixed.
+- Right-click a vault clip and choose Rename to change just its name.
+- Before uploading you see the size now, about what it will be, and about how long it will take, from what your PC and connection managed before.
+- While uploading, downloading and compressing: how much is done, the speed and the time left, and the time for everything still waiting.
+- More settings: send bookmarks and descriptions or keep them to yourself, what clicking a vault clip does, play by itself or wait, load the whole clip or only what is coming, and when sharing with friends turns itself off. The volume is remembered.
+- A clip from a vault or a friend says where it came from, and who added it, in its details in SimpleClip (needs SimpleClip 7.8.0).
+
+### Fixed
+- Text boxes on the Sharing page inside SimpleClip showed no typing cursor.
+- The right-click menu had very tall rows that ran off the window, and submenus didn't line up.
+- Watching downloaded every clip twice, once for the picture and once for the sound. Now each part is fetched once.
+- On a slow connection a clip skipped and stuttered. It now stops to load, with enough to carry on, and the bar shows what is loaded.
+- Uploads use more of your connection, by sending several pieces at once, and progress moves all the time instead of in big jumps. While one clip uploads, the next is already being compressed.
+
+### Compatibility
+- Parallel uploads need the vault server 1.3.0 (run deploy.sh again; clips and keys are kept). With an older server, uploads work as before.
+
 ## 2.1.0
 
 ### Added

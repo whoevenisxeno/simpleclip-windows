@@ -1,5 +1,6 @@
 pub mod app;
 pub mod data;
+pub mod decoder;
 pub mod invite;
 pub mod look;
 pub mod media;
@@ -7,6 +8,8 @@ pub mod net;
 pub mod notice;
 pub mod p2p;
 pub mod safe;
+pub mod shrink;
+pub mod speed;
 pub mod stream;
 pub mod tunnel;
 pub mod vault;

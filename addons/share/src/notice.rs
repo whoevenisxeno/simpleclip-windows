@@ -36,7 +36,7 @@ pub const OPEN_PORT: &str =
 • Windows Firewall may ask whether to allow sc-share (Clip sharing). Allow it on private networks only, \
 unless you know why you need more. Allowing it can need an administrator.\n\
 • It stays open while you use other parts of SimpleClip. It closes when you press Close, when you \
-quit this window or SimpleClip, or after 2 hours with nobody connected.";
+quit this window or SimpleClip, or after a while with nobody connected (2 hours unless you change it in Setup).";
 
 pub const TUNNEL: &str = "Your friend reaches you through Cloudflare. The connection stays end-to-end encrypted, so \
 Cloudflare can't read what you send, but it sees that you're connected, when, how much, and both IP \

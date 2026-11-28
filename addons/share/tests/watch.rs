@@ -104,7 +104,8 @@ fn a_vault_clip_plays_from_any_point_without_being_downloaded() {
         .upload(&clip, "shared", &Meta::default(), &go, &mut |_, _| {})
         .unwrap();
 
-    let relay = Relay::start(client, &format!("shared/{name}")).unwrap();
+    // Reading only a little ahead, to show what must be fetched.
+    let relay = Relay::start(client, &format!("shared/{name}"), 4 * 1024 * 1024).unwrap();
     let watch = PathBuf::from(&relay.url);
     assert!(
         !relay.url.contains(&token),
@@ -151,6 +152,34 @@ fn a_vault_clip_plays_from_any_point_without_being_downloaded() {
     }
     drop(relay);
 
+    // Played right through, picture and sound together, the clip crosses the
+    // internet once and not once for each decoder.
+    let whole = Relay::start(
+        Client::new(&address, &token).unwrap(),
+        &format!("shared/{name}"),
+        sc_share::stream::AHEAD_ALL,
+    )
+    .unwrap();
+    let url = PathBuf::from(&whole.url);
+    let sound = sc_ffmpeg::spawn_audio(&url, 0.0, 0, Arc::new(AtomicBool::new(false)));
+    let heard = std::thread::spawn(move || sound.iter().map(|c| c.len()).sum::<usize>());
+    assert!(frames_from(&url, 0.0, usize::MAX).len() > 1000);
+    assert!(
+        heard.join().unwrap() > 48_000 * 2 * 35,
+        "the sound was cut short"
+    );
+    let end = Instant::now() + Duration::from_secs(20);
+    while whole.loaded_from(0) < size {
+        assert!(Instant::now() < end, "the rest never loaded");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    println!(
+        "played it all: fetched {} of {size} bytes",
+        whole.received()
+    );
+    assert_eq!(whole.received(), size, "parts were fetched more than once");
+    drop(whole);
+
     // A "clip" that is really a playlist never reaches the decoder. The server
     // refuses to take one, so it is swapped on its disk, as an owner could.
     let stored = root.join("files").join("shared").join(&name);
@@ -163,7 +192,7 @@ http://127.0.0.1:9/x.ts
     )
     .unwrap();
     let client = Client::new(&address, &token).unwrap();
-    let tampered = Relay::start(client, &format!("shared/{name}")).unwrap();
+    let tampered = Relay::start(client, &format!("shared/{name}"), 1024 * 1024).unwrap();
     assert!(sc_ffmpeg::media_info(Path::new(&tampered.url)).is_err());
     assert_eq!(tampered.received(), 0, "the playlist was passed on");
     drop(tampered);

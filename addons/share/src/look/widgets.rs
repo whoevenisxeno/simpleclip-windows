@@ -469,3 +469,26 @@ pub fn small(ui: &mut Ui, text: impl Into<String>) {
     let p = pal_ui(ui);
     ui.add(egui::Label::new(RichText::new(text.into()).size(12.5).color(p.text_2)).wrap());
 }
+
+/// Right-click menus: short rows that light up under the pointer, with every
+/// label, submenus included, starting at the same edge. Each submenu needs it
+/// again, since it starts from the window's own style.
+pub fn menu_style(ui: &mut Ui) {
+    let spacing = ui.spacing_mut();
+    spacing.button_padding = vec2(10.0, 4.0);
+    spacing.item_spacing = vec2(6.0, 1.0);
+    spacing.interact_size.y = 26.0;
+    let widgets = &mut ui.visuals_mut().widgets;
+    widgets.inactive.weak_bg_fill = egui::Color32::TRANSPARENT;
+    widgets.inactive.bg_stroke = egui::Stroke::NONE;
+    for state in [&mut widgets.hovered, &mut widgets.active, &mut widgets.open] {
+        state.bg_stroke = egui::Stroke::NONE;
+        state.expansion = 0.0;
+        state.rounding = egui::Rounding::same(6.0);
+    }
+}
+
+/// One row of a right-click menu.
+pub fn menu_item(ui: &mut Ui, label: &str) -> bool {
+    ui.add(egui::Button::new(label)).clicked()
+}

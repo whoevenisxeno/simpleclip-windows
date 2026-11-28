@@ -443,11 +443,12 @@ fn previews_tags_and_descriptions_travel_with_clips() {
     assert_eq!(*got, fake_preview(&file).unwrap());
 
     p.guest.get(p.guest_session, item.id).unwrap();
-    let (path, meta) = wait(&p.guest_rx, |e| match e {
-        Event::Received { path, meta } => Some((path, meta)),
+    let (path, meta, from) = wait(&p.guest_rx, |e| match e {
+        Event::Received { path, meta, from } => Some((path, meta, from)),
         _ => None,
     });
     assert!(path.is_file());
+    assert_eq!(from, "Host");
     assert_eq!(meta.tags, item.meta.tags);
     assert_eq!(meta.note, item.meta.note);
 
@@ -486,5 +487,35 @@ fn a_long_list_with_long_descriptions_still_arrives_whole() {
         .collect();
     p.host.set_shares(&files);
     assert_eq!(listed(&p, 200).len(), 200);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn descriptions_stay_home_when_that_is_chosen() {
+    let dir = temp("private");
+    let p = pair(&dir, true);
+    p.host.set_describer(sc_share::p2p::Describer {
+        meta: fake_meta,
+        preview: |_| None,
+    });
+    p.host.set_policy(Policy {
+        name: "Host".into(),
+        download_dir: dir.join("host-in"),
+        keep_details: true,
+        ..Default::default()
+    });
+    let file = clip(&dir, "mine.mp4", 100);
+    p.host.set_shares(std::slice::from_ref(&file));
+    let item = listed(&p, 1).remove(0);
+    assert_eq!(item.meta.note, "");
+    assert!(item.meta.tags.is_empty());
+    assert_eq!(item.meta.game, "Valorant");
+    p.host.offer(p.host_session, &file).unwrap();
+    let xfer = wait(&p.guest_rx, |e| match e {
+        Event::Offered { xfer, .. } => Some(xfer),
+        _ => None,
+    });
+    let offered = p.guest.offer_meta(p.guest_session, xfer).unwrap();
+    assert!(offered.note.is_empty() && offered.tags.is_empty());
     let _ = std::fs::remove_dir_all(dir);
 }

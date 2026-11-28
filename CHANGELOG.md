@@ -2,6 +2,17 @@
 
 Versions: a big update raises the first number, a minor update the middle one, and a bug fix the last one.
 
+## 7.8.0
+
+### Added
+- Rename in a clip's right-click menu changes just the name, in a small box. Notes and details is its own entry.
+- A clip an add-on brought in says where it came from in its details, such as a friend's name or a vault and who added it. Searching finds it too.
+- Clip sharing 2.2.0 (add-on): compresses clips before uploading them, loads vault clips without fetching them twice, shows speed and time left, and has more settings.
+
+### Fixed
+- Compress for Discord is much faster. Reading, resizing and encoding the video now run side by side.
+- The right-click menu on a clip is compact, highlights the row under the pointer, and its submenus line up.
+
 ## 7.7.0
 
 ### Added

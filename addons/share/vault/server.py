@@ -29,11 +29,14 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, quote, urlsplit
 
-VERSION = "1.2.0"
+VERSION = "1.3.0"
 GB = 1_000_000_000
 MEDIA = ("mp4", "mkv", "mov", "webm", "png", "jpg", "jpeg")
 ROLES = ("viewer", "member", "admin")
 MAX_CHUNK = 32 * 1024 * 1024
+# Pieces of one upload that may arrive at the same time.
+PIECES_AT_ONCE = 4
+MAX_PIECES = 100_000
 MAX_THUMB = 512 * 1024
 MAX_NOTE = 2000
 MAX_TAGS = 8
@@ -678,7 +681,8 @@ class Vault:
             part.touch(mode=0o600)
             self.uploads[upload_id] = {
                 "user": user["name"], "folder": folder, "name": name, "size": size,
-                "sha256": sha256, "part": part, "done": 0, "busy": False, "touched": time.time(),
+                "sha256": sha256, "part": part, "done": 0, "taken": {}, "busy": 0, "finishing": False,
+                "touched": time.time(),
                 "meta": clean_meta(meta),
             }
             return upload_id
@@ -695,23 +699,38 @@ class Vault:
             upload["part"].unlink(missing_ok=True)
 
     def claim_chunk(self, user, upload_id, offset, length):
+        """Reserves a piece of an upload. Pieces may come in any order and a few
+        at a time, but never over one another, so when their sizes add up to
+        the whole, the whole has arrived."""
         with self.lock:
             self.require_write(user)
             upload = self.upload_of(user, upload_id)
-            if upload["busy"] or offset != upload["done"]:
-                raise Fail(409, "wrong place in the upload")
             if length <= 0 or length > MAX_CHUNK or offset + length > upload["size"]:
                 raise Fail(413, "bad chunk size")
-            upload["busy"] = True
+            taken = upload["taken"]
+            if (upload["finishing"] or upload["busy"] >= PIECES_AT_ONCE or len(taken) >= MAX_PIECES
+                    or any(offset < at + n and at < offset + length for at, n in taken.items())):
+                raise Fail(409, "wrong place in the upload")
+            taken[offset] = length
+            upload["busy"] += 1
             return upload
+
+    def end_chunk(self, upload, offset, arrived):
+        with self.lock:
+            upload["busy"] -= 1
+            if arrived:
+                upload["done"] += upload["taken"][offset]
+                upload["touched"] = time.time()
+            else:
+                del upload["taken"][offset]
 
     def finish_upload(self, user, upload_id):
         with self.lock:
             self.require_write(user)
             upload = self.upload_of(user, upload_id)
-            if upload["busy"] or upload["done"] != upload["size"]:
+            if upload["busy"] or upload["finishing"] or upload["done"] != upload["size"]:
                 raise Fail(409, "the upload is not complete")
-            upload["busy"] = True
+            upload["finishing"] = True
         digest = hashlib.sha256()
         with open(upload["part"], "rb") as handle:
             for block in iter(lambda: handle.read(1 << 20), b""):
@@ -966,7 +985,7 @@ class Handler(BaseHTTPRequestHandler):
                 user, body.get("folder"), str(body.get("name", "")), body.get("size"), body.get("sha256"),
                 body.get("meta")
             )
-            self.reply(200, {"id": upload_id})
+            self.reply(200, {"id": upload_id, "pieces": PIECES_AT_ONCE})
         elif path.startswith("/v1/upload/"):
             self.route_upload(user, method, path[len("/v1/upload/"):].split("/"), query)
         else:
@@ -983,6 +1002,7 @@ class Handler(BaseHTTPRequestHandler):
                 raise Fail(400, "bad offset")
             length = self.length()
             upload = vault.claim_chunk(user, upload_id, int(offset), length)
+            arrived = False
             try:
                 with open(upload["part"], "r+b") as handle:
                     handle.seek(int(offset))
@@ -993,10 +1013,10 @@ class Handler(BaseHTTPRequestHandler):
                             raise ConnectionError("upload cut off")
                         handle.write(block)
                         left -= len(block)
-                upload["done"] += length
-                upload["touched"] = time.time()
+                        upload["touched"] = time.time()
+                arrived = True
             finally:
-                upload["busy"] = False
+                vault.end_chunk(upload, int(offset), arrived)
             self.consumed = True
             self.reply(200, {"done": upload["done"]})
         elif method == "POST" and parts[1:] == ["finish"]:

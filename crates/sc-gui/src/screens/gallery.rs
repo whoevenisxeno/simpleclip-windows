@@ -773,6 +773,10 @@ pub fn view(app: &mut ScApp, ui: &mut Ui) {
                     .is_some_and(|t| t.to_lowercase().contains(&needle))
                 || app
                     .library
+                    .source(&c.path)
+                    .is_some_and(|f| f.to_lowercase().contains(&needle))
+                || app
+                    .library
                     .bookmarks_of(&c.path)
                     .iter()
                     .any(|b| b.name.to_lowercase().contains(&needle));
@@ -1067,8 +1071,9 @@ fn is_default_name(path: &Path) -> bool {
 }
 
 fn clip_menu(app: &mut ScApp, ui: &mut Ui, clip: &Clip) {
-    ui.set_min_width(190.0);
-    let item = |ui: &mut Ui, label: &str| ui.add(egui::Button::new(label).frame(false)).clicked();
+    ui.set_min_width(200.0);
+    widgets::menu_style(ui);
+    let item = widgets::menu_item;
 
     if item(ui, "Play") {
         play(app, &clip.path);
@@ -1091,6 +1096,7 @@ fn clip_menu(app: &mut ScApp, ui: &mut Ui, clip: &Clip) {
     }
     if !clip.is_image {
         ui.menu_button("Compress for Discord", |ui| {
+            widgets::menu_style(ui);
             for mb in [8u32, 10, 20, 25, 50, 100] {
                 if item(ui, &format!("Fit {mb} MB")) {
                     app.share = Some(super::share::ShareState::compressing(
@@ -1112,11 +1118,16 @@ fn clip_menu(app: &mut ScApp, ui: &mut Ui, clip: &Clip) {
         ui.close_menu();
     }
     ui.separator();
-    if item(ui, "Rename, notes and details\u{2026}") {
+    if item(ui, "Rename") {
+        app.sheet.start_rename(clip.path.clone());
+        ui.close_menu();
+    }
+    if item(ui, "Notes and details\u{2026}") {
         app.sheet.open_clip(clip.path.clone());
         ui.close_menu();
     }
     ui.menu_button("Bookmarks", |ui| {
+        widgets::menu_style(ui);
         let all = app.library.bookmarks.clone();
         let mine: Vec<u32> = app
             .library
@@ -1150,6 +1161,7 @@ fn clip_menu(app: &mut ScApp, ui: &mut Ui, clip: &Clip) {
         }
     });
     ui.menu_button("Move to folder", |ui| {
+        widgets::menu_style(ui);
         let root = app.cfg.save.resolve_dir();
         let here = clip
             .path
@@ -1201,7 +1213,7 @@ fn addon_items(app: &mut ScApp, ui: &mut Ui, clip: &Clip) {
             } else {
                 h.button.label.clone()
             };
-            if ui.add(egui::Button::new(label).frame(false)).clicked() {
+            if widgets::menu_item(ui, &label) {
                 if h.button.multi && h.button.ask.is_empty() {
                     send(app, &h, &clip.path, ui.ctx());
                 } else {

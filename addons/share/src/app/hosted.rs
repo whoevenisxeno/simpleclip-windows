@@ -7,7 +7,7 @@ use std::path::PathBuf;
 use std::time::{Duration, Instant};
 use windows::core::BOOL;
 use windows::Win32::Foundation::{HWND, LPARAM, RECT};
-use windows::Win32::UI::Input::KeyboardAndMouse::SetFocus;
+use windows::Win32::UI::Input::KeyboardAndMouse::{GetFocus, SetFocus};
 use windows::Win32::UI::WindowsAndMessaging::{
     EnumWindows, GetWindowLongPtrW, GetWindowRect, GetWindowTextW, GetWindowThreadProcessId,
     IsWindow, IsWindowVisible, SetParent, SetWindowLongPtrW, SetWindowPos, GWL_EXSTYLE, GWL_STYLE,
@@ -151,6 +151,11 @@ impl Host {
                 self.window = Some(window.0 as isize);
             }
         }
+    }
+
+    /// Whether typing goes to the page. None until it is in place.
+    pub fn has_keyboard(&self) -> Option<bool> {
+        self.window.map(|w| unsafe { GetFocus() } == handle(w))
     }
 
     /// Whether the person can see the page right now.

@@ -3,14 +3,17 @@
 use super::library::{self, Entry as Menu, Group, Item, Out, Setup, View};
 use super::modal::Dialog;
 use super::picker::Target;
+use super::squeeze::Squeeze;
 use super::thumbs::Source;
 use super::watch::Watch;
 use super::{background, file_label, take, App, Slot};
+use crate::data::Quality;
 use crate::data::{self, Settings, VaultAccount};
 use crate::look::theme::{self, icon, pal_ui};
 use crate::look::widgets::{self, button_if, primary_button, quiet_button, small, Tone};
 use crate::media::{self, Tag};
 use crate::safe;
+use crate::speed;
 use crate::vault::{parse_key, Client, Entry, Info, Meta};
 use eframe::egui::{self, FontId, RichText};
 use std::collections::VecDeque;
@@ -51,11 +54,17 @@ pub enum Task {
         file: PathBuf,
         folder: String,
         meta: Meta,
+        /// How to make it smaller first, if at all.
+        shrink: Option<(Quality, Option<u32>)>,
+        /// Compressing started early, while the one before it uploads.
+        ahead: Option<Squeeze>,
     },
     Download {
         path: String,
         sha: String,
         meta: Meta,
+        /// Which vault it is from and who added it.
+        from: String,
         after: After,
     },
 }
@@ -64,11 +73,20 @@ enum Done {
     Uploaded {
         name: String,
         folder: String,
+        /// Its size before and after compressing, when it was.
+        saved: Option<(u64, u64)>,
+        /// Why it went as it was, though compressing was wanted.
+        problem: Option<String>,
+        /// What was sent and how long that took, and for the compressing the
+        /// video's length and the time it took.
+        sent: (u64, f64),
+        squeezed: Option<(f64, f64)>,
     },
     Downloaded {
         path: PathBuf,
         sha: String,
         meta: Meta,
+        from: String,
         after: After,
     },
 }
@@ -78,6 +96,12 @@ struct Transfer {
     upload: bool,
     stop: Arc<AtomicBool>,
     step: Arc<Mutex<(u64, u64)>>,
+    compressing: Arc<AtomicBool>,
+    /// The file is on its way, so the next one can be got ready.
+    sending: Arc<AtomicBool>,
+    meter: speed::Meter,
+    /// Which part the meter is measuring.
+    measuring: bool,
     done: Option<Slot<Result<Done, String>>>,
 }
 
@@ -120,6 +144,9 @@ pub struct VaultState {
     waiting: VecDeque<Task>,
     active: Option<Transfer>,
     finished: usize,
+    /// What compressing saved in this run of uploads.
+    before: u64,
+    after: u64,
     refreshed: Option<Instant>,
 }
 
@@ -285,6 +312,19 @@ impl VaultState {
         };
     }
 
+    /// Where a clip came from, in words, to go with the copy on this PC.
+    pub fn origin(&self, entry: &Entry) -> String {
+        let info = self.info.as_ref();
+        let vault = info.map_or("a vault", |i| i.name.as_str());
+        if info.is_some_and(|i| i.user == entry.owner) {
+            format!("{vault}, added by you")
+        } else if entry.owner.is_empty() {
+            vault.to_string()
+        } else {
+            format!("{vault}, added by {}", entry.owner)
+        }
+    }
+
     pub fn entry(&self, inside: &str) -> Option<&Entry> {
         self.tree.iter().find(|e| e.path == inside)
     }
@@ -370,6 +410,29 @@ impl VaultState {
         });
     }
 
+    /// While a file uploads, the next one is compressed, so it is ready to go.
+    fn prepare_next(&mut self) {
+        let free = self
+            .active
+            .as_ref()
+            .is_some_and(|t| t.sending.load(Ordering::Relaxed));
+        if !free {
+            return;
+        }
+        let next = self.waiting.iter_mut().find_map(|t| match t {
+            Task::Upload {
+                file,
+                shrink: Some(how),
+                ahead,
+                ..
+            } => Some((file, *how, ahead)),
+            _ => None,
+        });
+        if let Some((file, how, ahead @ None)) = next {
+            *ahead = Some(Squeeze::start(file.clone(), how));
+        }
+    }
+
     /// One transfer at a time, in order.
     fn start_next(&mut self, ctx: &egui::Context, into: PathBuf) {
         if self.active.is_some() {
@@ -384,6 +447,10 @@ impl VaultState {
         let stop = Arc::new(AtomicBool::new(false));
         let step = Arc::new(Mutex::new((0, 0)));
         let (s, p, repaint) = (stop.clone(), step.clone(), ctx.clone());
+        let compressing = Arc::new(AtomicBool::new(false));
+        let squeezing = compressing.clone();
+        let sending = Arc::new(AtomicBool::new(false));
+        let on_its_way = sending.clone();
         let mut report = move |done: u64, size: u64| {
             if let Ok(mut g) = p.lock() {
                 *g = (done, size);
@@ -398,15 +465,57 @@ impl VaultState {
             ),
         };
         let done = background(ctx, move || match task {
-            Task::Upload { file, folder, meta } => {
-                let name = client.upload(&file, &folder, &meta, &s, &mut report)?;
+            Task::Upload {
+                file,
+                folder,
+                meta,
+                shrink,
+                ahead,
+            } => {
+                let mut problem = None;
+                let mut small = None;
+                if let Some(how) = shrink {
+                    let job = ahead.unwrap_or_else(|| Squeeze::start(file.clone(), how));
+                    squeezing.store(true, Ordering::Relaxed);
+                    let made = job.wait(&s, &mut |part| report(u64::from(part), 1000));
+                    squeezing.store(false, Ordering::Relaxed);
+                    if s.load(Ordering::Relaxed) {
+                        return Err("cancelled".into());
+                    }
+                    match made {
+                        Ok(copy) => small = copy,
+                        // Better uploaded as it is than not at all.
+                        Err(e) => problem = Some(e),
+                    }
+                    report(0, 0);
+                }
+                let sending = small.as_ref().map_or(&file, |c| &c.path);
+                let size = |p: &std::path::Path| p.metadata().map_or(0, |m| m.len());
+                let saved = small.as_ref().map(|c| (size(&file), size(&c.path)));
+                let squeezed = small.as_ref().map(|c| (c.clip_secs, c.took_secs));
+                let bytes = size(sending);
+                let began = Instant::now();
+                let name = client.upload(sending, &folder, &meta, &s, &mut |done, all| {
+                    on_its_way.store(true, Ordering::Relaxed);
+                    report(done, all)
+                })?;
+                let sent = (bytes, began.elapsed().as_secs_f64());
+                // Pictured from your clip, which SimpleClip already knows.
                 send_preview(&client, &file, &format!("{folder}/{name}"));
-                Ok(Done::Uploaded { name, folder })
+                Ok(Done::Uploaded {
+                    name,
+                    folder,
+                    saved,
+                    problem,
+                    sent,
+                    squeezed,
+                })
             }
             Task::Download {
                 path,
                 sha,
                 meta,
+                from,
                 after,
             } => client
                 .download(&path, &into, &s, &mut report)
@@ -414,6 +523,7 @@ impl VaultState {
                     path,
                     sha,
                     meta,
+                    from,
                     after,
                 }),
         });
@@ -422,6 +532,10 @@ impl VaultState {
             upload,
             stop,
             step,
+            compressing,
+            sending,
+            meter: Default::default(),
+            measuring: false,
             done: Some(done),
         });
     }
@@ -447,15 +561,18 @@ impl App {
         }
         match self.local_copy(&entry.sha, entry.size) {
             Some(path) => {
-                self.annotate(&path, &entry.meta);
+                let from = self.vault.origin(&entry);
+                self.annotate(&path, &entry.meta, &from);
                 self.use_clip(ctx, &path, after, true);
             }
             None => {
                 let path = self.vault.full(inside);
+                let from = self.vault.origin(&entry);
                 self.vault.queue(Task::Download {
                     path,
                     sha: entry.sha,
                     meta: entry.meta,
+                    from,
                     after,
                 });
             }
@@ -472,7 +589,8 @@ impl App {
         let local = self.local_copy(&entry.sha, entry.size);
         let remote = local.is_none().then(|| self.vault.client()).flatten();
         let path = self.vault.full(inside);
-        self.watch = Some(Watch::open(ctx, entry, &path, remote, local));
+        let prefs = self.settings.prefs.clone();
+        self.watch = Some(Watch::open(ctx, entry, &path, remote, local, &prefs));
     }
 
     /// A clip on this PC, handed to SimpleClip's own tools.
@@ -545,17 +663,29 @@ impl App {
             return self.note(false, "Only clips and screenshots can be uploaded");
         }
         let folder = self.vault.full(&self.vault.here);
-        self.dialog = Some(Dialog::Upload { files, folder });
+        let compress = self.settings.prefs.compress;
+        self.dialog = Some(Dialog::Upload {
+            files,
+            folder,
+            compress,
+        });
     }
 
-    pub fn upload(&mut self, files: Vec<PathBuf>, folder: &str) {
+    pub fn upload(&mut self, files: Vec<PathBuf>, folder: &str, compress: bool) {
         let library = media::Library::load();
+        let prefs = &self.settings.prefs;
+        let how = compress.then(|| (prefs.quality, prefs.fps_limit()));
         for file in files {
-            let meta = media::meta_of(&file, &library);
+            let mut meta = media::meta_of(&file, &library);
+            if !self.settings.prefs.send_details {
+                meta.keep_private();
+            }
             self.vault.queue(Task::Upload {
                 file,
                 folder: folder.to_string(),
                 meta,
+                shrink: how,
+                ahead: None,
             });
         }
     }
@@ -612,9 +742,17 @@ impl App {
                     .entry(&first)
                     .map(|e| e.name.clone())
                     .unwrap_or_default();
+                // The ending stays as it is, so only the name is edited.
+                let folder = self.vault.entry(&first).is_some_and(|e| e.dir);
+                let (name, ext) = match name.rsplit_once('.') {
+                    Some((stem, ext)) if !folder => (stem.to_string(), format!(".{ext}")),
+                    _ => (name, String::new()),
+                };
                 self.dialog = Some(Dialog::Rename {
                     path: self.vault.full(&first),
                     name,
+                    ext,
+                    started: false,
                 });
             }
             Cmd::Move(to) => self.vault_move(ctx, &ids, to),
@@ -668,7 +806,8 @@ impl App {
                 self.vault.view.search.clear();
                 self.vault.view.clear();
             }
-            Some(_) => self.watch_clip(ctx, id),
+            Some(_) if self.settings.prefs.click_watches => self.watch_clip(ctx, id),
+            Some(_) => self.vault.open_details(id),
             None => {}
         }
     }
@@ -724,12 +863,42 @@ pub fn poll(app: &mut App, ctx: &egui::Context) {
     if let Some((result, upload, label)) = finished {
         app.vault.active = None;
         match result {
-            Ok(Done::Uploaded { name, folder }) => {
+            Ok(Done::Uploaded {
+                name,
+                folder,
+                saved,
+                problem,
+                sent,
+                squeezed,
+            }) => {
                 app.vault.finished += 1;
+                app.settings.rates.learn_upload(sent.0, sent.1);
+                if let Some((clip, took)) = squeezed {
+                    app.settings.rates.learn_squeeze(clip, took);
+                }
+                app.store();
+                if let Some(why) = problem {
+                    app.note(false, format!("{name} was uploaded uncompressed: {why}"));
+                }
+                if let Some((before, after)) = saved {
+                    app.vault.before += before;
+                    app.vault.after += after;
+                }
                 if app.vault.waiting.is_empty() {
                     let n = std::mem::take(&mut app.vault.finished);
                     let what = if n == 1 { name } else { format!("{n} clips") };
-                    let text = format!("Uploaded {what} to {}", pretty(&folder));
+                    let mut text = format!("Uploaded {what} to {}", pretty(&folder));
+                    let (before, after) = (
+                        std::mem::take(&mut app.vault.before),
+                        std::mem::take(&mut app.vault.after),
+                    );
+                    if before > 0 {
+                        text += &format!(
+                            ", compressed from {} to {}",
+                            safe::size_text(before),
+                            safe::size_text(after)
+                        );
+                    }
                     app.tell(&text);
                     app.note(true, text);
                 }
@@ -738,12 +907,13 @@ pub fn poll(app: &mut App, ctx: &egui::Context) {
                 path,
                 sha,
                 meta,
+                from,
                 after,
             }) => {
                 app.settings.downloads.insert(sha, path.clone());
                 app.store();
                 // Now an ordinary clip of yours, with its notes and bookmarks.
-                app.annotate(&path, &meta);
+                app.annotate(&path, &meta, &from);
                 app.ask_host(serde_json::json!({ "do": "rescan" }));
                 if after == After::Keep {
                     app.note(true, format!("Saved {}", path.display()));
@@ -758,36 +928,80 @@ pub fn poll(app: &mut App, ctx: &egui::Context) {
     }
     let into = app.settings.download_dir();
     app.vault.start_next(ctx, into);
+    app.vault.prepare_next();
 }
 
 pub fn transfer_bar(app: &mut App, ui: &mut egui::Ui) {
-    let waiting = app.vault.waiting.len();
-    let Some(t) = &app.vault.active else {
+    // What is still queued, for a time covering the lot.
+    let (mut waiting, mut queued_bytes) = (0usize, 0u64);
+    for task in &app.vault.waiting {
+        waiting += 1;
+        if let Task::Upload { file, shrink, .. } = task {
+            let bytes = file.metadata().map_or(0, |m| m.len());
+            // Compressing a recording roughly halves it.
+            queued_bytes += if shrink.is_some() { bytes / 2 } else { bytes };
+        }
+    }
+    let upload_rate = app.settings.rates.upload;
+    let Some(t) = &mut app.vault.active else {
         return;
     };
     let (done, size) = t.step.lock().map(|g| *g).unwrap_or_default();
+    let compressing = t.compressing.load(Ordering::Relaxed);
+    if t.measuring != compressing {
+        t.measuring = compressing;
+        t.meter = Default::default();
+    }
+    if size > 0 {
+        t.meter.add(Instant::now(), done);
+    }
+    let left = t.meter.left(size);
+    let mut parts = Vec::new();
+    if compressing {
+        parts.push(format!("Compressing {}", t.label));
+        parts.push(format!("{}%", done * 100 / size.max(1)));
+    } else if size == 0 {
+        parts.push(format!("Preparing {}", t.label));
+    } else {
+        let verb = if t.upload { "Uploading" } else { "Downloading" };
+        parts.push(format!("{verb} {}", t.label));
+        parts.push(format!(
+            "{} of {}",
+            safe::size_text(done),
+            safe::size_text(size)
+        ));
+        if done >= size && t.upload {
+            parts.push("the vault is checking it".into());
+        } else if let Some(rate) = t.meter.rate() {
+            parts.push(format!("{}/s", safe::size_text(rate as u64)));
+        }
+    }
+    if let Some(left) = left.filter(|_| done < size) {
+        parts.push(format!("{} left", speed::time_text(left)));
+    }
+    if waiting > 0 {
+        let mut more = format!("{waiting} more waiting");
+        let rate = t
+            .meter
+            .rate()
+            .filter(|_| !compressing)
+            .unwrap_or(upload_rate);
+        if rate > 0.0 && queued_bytes > 0 {
+            let all = left.unwrap_or(0.0) + queued_bytes as f64 / rate;
+            more += &format!(", about {} in all", speed::time_text(all));
+        }
+        parts.push(more);
+    }
+    let text = parts.join("  \u{2022}  ");
+    let part = done as f32 / size.max(1) as f32;
     ui.horizontal(|ui| {
         if quiet_button(ui, None, "Cancel").clicked() {
             t.stop.store(true, Ordering::Relaxed);
         }
-        let verb = if t.upload { "Uploading" } else { "Downloading" };
-        let more = if waiting > 0 {
-            format!(", {waiting} more waiting")
-        } else {
-            String::new()
-        };
-        let text = if size == 0 {
-            format!("Preparing {}{more}", t.label)
-        } else {
-            format!("{verb} {} ({}){more}", t.label, safe::size_text(size))
-        };
         let accent = pal_ui(ui).accent;
-        ui.add(
-            egui::ProgressBar::new(done as f32 / size.max(1) as f32)
-                .fill(accent)
-                .text(text),
-        );
+        ui.add(egui::ProgressBar::new(part).fill(accent).text(text));
     });
+    ui.ctx().request_repaint_after(Duration::from_millis(250));
 }
 
 /// The vault's listing as library items.
@@ -872,7 +1086,10 @@ fn menu(chosen: &[&Item], folders: &[String], tags: &[Tag], mine: bool) -> Vec<M
         }
         out.push(Menu::Line);
         if one {
-            out.push(item("Rename, notes and details\u{2026}", Cmd::Details));
+            if owned {
+                out.push(item("Rename", Cmd::Rename));
+            }
+            out.push(item("Notes and details\u{2026}", Cmd::Details));
         }
         if owned && !tags.is_empty() {
             let list = tags

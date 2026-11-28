@@ -3,10 +3,11 @@
 
 use super::modal::Dialog;
 use super::{background, take, App, Slot};
+use crate::data::Quality;
 use crate::data::{self, Friend};
 use crate::look::theme::{self, icon, pal_ui};
 use crate::look::widgets::{self, button_if, quiet_button, small, Section, Tone};
-use crate::{net, notice, wire};
+use crate::{net, notice, shrink, wire};
 use eframe::egui::{self, FontId, RichText};
 use std::net::Ipv4Addr;
 
@@ -21,6 +22,111 @@ pub struct HelpState {
     pub port_text: String,
     check: Option<Slot<Result<Ipv4Addr, String>>>,
     result: Option<(bool, String)>,
+}
+
+fn switch(s: &mut Section, title: &str, hint: &str, on: &mut bool) -> bool {
+    let mut changed = false;
+    s.row(title, hint, |ui| {
+        changed = widgets::toggle(ui, on).changed()
+    });
+    changed
+}
+
+/// How sharing behaves.
+fn preferences(app: &mut App, ui: &mut egui::Ui) {
+    let before = app.settings.prefs.clone();
+    let mut prefs = before.clone();
+    widgets::section(ui, Some("Uploading to a vault"), |s| {
+        switch(
+            s,
+            "Compress clips",
+            "Saves vault space and loads much faster for others. The clips on your PC stay as they are. A compressed copy has one sound track, with all of yours mixed.",
+            &mut prefs.compress,
+        );
+        if prefs.compress {
+            let size = format!(
+                "About {} MB a minute. Clips already that small are left alone.",
+                shrink::minute_mb(prefs.quality)
+            );
+            s.row("Quality", &size, |ui| {
+                widgets::segmented(
+                    ui,
+                    &mut prefs.quality,
+                    &[
+                        (Quality::Small, "Small"),
+                        (Quality::Balanced, "Balanced"),
+                        (Quality::High, "High"),
+                    ],
+                );
+            });
+            s.row(
+                "Frame rate",
+                "A lower limit looks sharper at the same size.",
+                |ui| {
+                    widgets::segmented(
+                        ui,
+                        &mut prefs.max_fps,
+                        &[(0, "Keep"), (60, "60"), (30, "30")],
+                    );
+                },
+            );
+        }
+    });
+    widgets::section(ui, Some("What goes with your clips"), |s| {
+        switch(
+            s,
+            "Send bookmarks and descriptions",
+            "To vaults and friends. Off, only the preview, game and date go along.",
+            &mut prefs.send_details,
+        );
+    });
+    widgets::section(ui, Some("Watching vault clips"), |s| {
+        switch(
+            s,
+            "Click to watch",
+            "Off, clicking a clip opens its details, and Watch is in its menu.",
+            &mut prefs.click_watches,
+        );
+        switch(
+            s,
+            "Start playing by itself",
+            "Off, a clip loads and waits for you.",
+            &mut prefs.autoplay,
+        );
+        switch(
+            s,
+            "Load the whole clip",
+            "Keeps loading while paused, so jumping around is instant. Off saves data and loads only what is coming up. It is held in memory, never saved.",
+            &mut prefs.load_all,
+        );
+    });
+    widgets::section(ui, Some("Sharing with friends"), |s| {
+        s.row(
+            "Turn off when nobody is connected",
+            "Closes the port or tunnel for you after this long.",
+            |ui| {
+                widgets::segmented(
+                    ui,
+                    &mut prefs.close_after_min,
+                    &[
+                        (15, "15 min"),
+                        (30, "30 min"),
+                        (60, "1 hour"),
+                        (120, "2 hours"),
+                    ],
+                );
+            },
+        );
+    });
+    if prefs != before {
+        let details = prefs.send_details != before.send_details;
+        app.settings.prefs = prefs;
+        app.store();
+        // The share list was described under the old choice.
+        if details {
+            app.node.set_shares(&app.share_paths);
+        }
+    }
 }
 
 /// Laid out like SimpleClip's setup guide.
@@ -174,6 +280,7 @@ pub fn show(app: &mut App, ui: &mut egui::Ui, ctx: &egui::Context) {
             app.store();
         }
     });
+    preferences(app, ui);
     widgets::section(ui, Some("Connection"), |s| {
         let busy = app.help.check.is_some();
         s.row(

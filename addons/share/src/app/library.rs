@@ -5,6 +5,7 @@
 use super::thumbs::{Source, Thumbs};
 use crate::look::theme::{self, icon, mix, pal_ui};
 use crate::look::widgets;
+use crate::look::widgets::{menu_item, menu_style};
 use crate::media::{self, Tag};
 use eframe::egui::{
     self, pos2, text::LayoutJob, text::TextWrapping, vec2, Align2, Color32, FontFamily, FontId,
@@ -504,10 +505,9 @@ impl<'a, C: Clone> Frame<'a, '_, C> {
             let menu = self.setup.menu;
             let mut picked = None;
             resp.context_menu(|ui| {
-                ui.set_min_width(190.0);
-                let button = |ui: &mut Ui, label: &str| {
-                    ui.add(egui::Button::new(label).frame(false)).clicked()
-                };
+                ui.set_min_width(200.0);
+                menu_style(ui);
+                let button = menu_item;
                 for entry in menu(&chosen) {
                     match entry {
                         Entry::Line => {
@@ -521,6 +521,7 @@ impl<'a, C: Clone> Frame<'a, '_, C> {
                         }
                         Entry::Sub(label, list) => {
                             ui.menu_button(label, |ui| {
+                                menu_style(ui);
                                 for (label, command) in list {
                                     if button(ui, &label) {
                                         picked = Some(command);

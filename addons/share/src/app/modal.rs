@@ -5,10 +5,12 @@ use super::hosting::Way;
 use super::picker::Target;
 use super::{file_label, vaultui, App};
 use crate::look::theme::{self, icon, pal, pal_ui};
+use crate::look::widgets;
 use crate::look::widgets::{
     button_if, primary_button, quiet_button, small, warning as warn_box, Tone,
 };
 use crate::p2p::Peer;
+use crate::shrink;
 use crate::{notice, safe, tunnel, wire};
 use eframe::egui::{self, FontId, RichText};
 use std::net::SocketAddr;
@@ -51,6 +53,7 @@ pub enum Dialog {
     Upload {
         files: Vec<PathBuf>,
         folder: String,
+        compress: bool,
     },
     DeleteInVault {
         paths: Vec<String>,
@@ -60,6 +63,9 @@ pub enum Dialog {
     Rename {
         path: String,
         name: String,
+        ext: String,
+        /// The old name has been selected, ready to be typed over.
+        started: bool,
     },
     NewFolder {
         parent: String,
@@ -268,7 +274,11 @@ fn question(app: &mut App, ctx: &egui::Context) {
                 }
             });
         }),
-        Dialog::Upload { files, folder } => frame(ctx, "Upload to the vault?", 460.0, |ui| {
+        Dialog::Upload {
+            files,
+            folder,
+            compress,
+        } => frame(ctx, "Upload to the vault?", 460.0, |ui| {
             let shared = folder.starts_with("shared");
             ui.label(format!("To: {}", vaultui::pretty(folder)));
             for f in files.iter().take(8) {
@@ -276,6 +286,13 @@ fn question(app: &mut App, ctx: &egui::Context) {
             }
             if files.len() > 8 {
                 ui.weak(format!("and {} more", files.len() - 8));
+            }
+            compress_row(app, ui, compress, files);
+            if !app.settings.prefs.send_details {
+                small(
+                    ui,
+                    "Bookmarks and descriptions stay on this PC, as set in Setup.",
+                );
             }
             warn(
                 ui,
@@ -287,7 +304,7 @@ fn question(app: &mut App, ctx: &egui::Context) {
             );
             ui.horizontal(|ui| {
                 if primary_button(ui, None, "Upload").clicked() {
-                    app.upload(std::mem::take(files), folder);
+                    app.upload(std::mem::take(files), folder, *compress);
                     keep = false;
                 }
                 if quiet_button(ui, None, "Cancel").clicked() {
@@ -326,21 +343,36 @@ fn question(app: &mut App, ctx: &egui::Context) {
                 }
             });
         }),
-        Dialog::Rename { path, name } => frame(ctx, "Rename", 420.0, |ui| {
-            let edit = ui.add(
-                egui::TextEdit::singleline(name)
-                    .char_limit(120)
-                    .desired_width(f32::INFINITY),
-            );
-            let enter = edit.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
-            if !edit.has_focus() && !enter {
-                edit.request_focus();
-            }
+        Dialog::Rename {
+            path,
+            name,
+            ext,
+            started,
+        } => frame(ctx, "Rename", 420.0, |ui| {
+            let mut enter = false;
+            ui.horizontal(|ui| {
+                let mut edit = egui::TextEdit::singleline(name)
+                    .char_limit(110)
+                    .desired_width(ui.available_width() - 70.0)
+                    .show(ui);
+                if !*started {
+                    *started = true;
+                    edit.response.request_focus();
+                    let all = egui::text::CCursorRange::two(
+                        egui::text::CCursor::new(0),
+                        egui::text::CCursor::new(name.chars().count()),
+                    );
+                    edit.state.cursor.set_char_range(Some(all));
+                    edit.state.store(ui.ctx(), edit.response.id);
+                }
+                enter = edit.response.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                small(ui, ext.as_str());
+            });
             ui.horizontal(|ui| {
                 if (primary_button(ui, None, "Rename").clicked() || enter)
                     && !name.trim().is_empty()
                 {
-                    let (path, to) = (path.clone(), name.trim().to_string());
+                    let (path, to) = (path.clone(), format!("{}{ext}", name.trim()));
                     app.vault.view.clear();
                     app.vault.act(ctx, move |c| c.rename(&path, &to));
                     keep = false;
@@ -420,6 +452,27 @@ enum Pick {
     Cancel,
 }
 
+/// The switch for making this upload smaller, saying what that will do.
+fn compress_row(app: &mut App, ui: &mut egui::Ui, on: &mut bool, files: &[PathBuf]) {
+    let quality = app.settings.prefs.quality;
+    ui.horizontal(|ui| {
+        widgets::toggle(ui, on);
+        ui.label("Compress to save space");
+    });
+    small(
+        ui,
+        if *on {
+            format!(
+                "{quality:?} quality, about {} MB a minute. Your own clips don't change.",
+                shrink::minute_mb(quality)
+            )
+        } else {
+            "Uploaded as they are. Big clips take longer to load for others.".to_string()
+        },
+    );
+    super::estimate::line(app, ui, files, *on);
+}
+
 /// Opened by "Send" on clips in SimpleClip: one click picks where they go.
 fn send_sheet(app: &mut App, ctx: &egui::Context) {
     let Some(files) = app.send.clone() else {
@@ -436,6 +489,11 @@ fn send_sheet(app: &mut App, ctx: &egui::Context) {
         .map(|c| (c.peer.session, c.peer.name.clone()))
         .collect();
     let mut pick = None;
+    // Starts as set in Setup, and a change here is for this send only.
+    let id = egui::Id::new("send-compress");
+    let mut compress = ctx
+        .data(|d| d.get_temp(id))
+        .unwrap_or(app.settings.prefs.compress);
     frame(ctx, &title, 440.0, |ui| {
         for f in files.iter().take(4) {
             small(ui, file_label(f));
@@ -450,6 +508,7 @@ fn send_sheet(app: &mut App, ctx: &egui::Context) {
             }
         }
         if app.vault.connected() && app.vault.can_write() {
+            compress_row(app, ui, &mut compress, &files);
             if choice(ui, false, "Vault: Shared", notice::UPLOAD_SHARED) {
                 pick = Some(Pick::Vault("shared"));
             }
@@ -478,8 +537,10 @@ fn send_sheet(app: &mut App, ctx: &egui::Context) {
         pick = Some(Pick::Cancel);
     }
     let Some(pick) = pick else {
+        ctx.data_mut(|d| d.insert_temp(id, compress));
         return;
     };
+    ctx.data_mut(|d| d.remove::<bool>(id));
     app.send = None;
     match pick {
         Pick::Friend(session, name) => {
@@ -487,7 +548,7 @@ fn send_sheet(app: &mut App, ctx: &egui::Context) {
             app.back_to_clips();
         }
         Pick::Vault(folder) => {
-            app.upload(files, folder);
+            app.upload(files, folder, compress);
             app.back_to_clips();
         }
         // These need more from the page, so the clips wait there.
