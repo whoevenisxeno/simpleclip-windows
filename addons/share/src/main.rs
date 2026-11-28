@@ -1,0 +1,93 @@
+#![cfg_attr(windows, windows_subsystem = "windows")]
+
+use sc_share::app::{self, inbox};
+use sc_share::{data, net};
+use std::path::PathBuf;
+
+/// SimpleClip reads our output until every handle to it is closed. Without
+/// this, the window we start would keep it open and the button would hang.
+fn keep_pipes_to_ourselves() {
+    use windows::Win32::Foundation::{SetHandleInformation, HANDLE_FLAGS, HANDLE_FLAG_INHERIT};
+    use windows::Win32::System::Console::{
+        GetStdHandle, STD_ERROR_HANDLE, STD_INPUT_HANDLE, STD_OUTPUT_HANDLE,
+    };
+    for which in [STD_INPUT_HANDLE, STD_OUTPUT_HANDLE, STD_ERROR_HANDLE] {
+        unsafe {
+            if let Ok(handle) = GetStdHandle(which) {
+                let _ = SetHandleInformation(handle, HANDLE_FLAG_INHERIT.0, HANDLE_FLAGS(0));
+            }
+        }
+    }
+}
+
+fn start_window() -> std::io::Result<()> {
+    use std::process::{Command, Stdio};
+    keep_pipes_to_ourselves();
+    std::fs::create_dir_all(data::dir())?;
+    Command::new(std::env::current_exe()?)
+        .current_dir(data::dir())
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .map(|_| ())
+}
+
+fn button(request: inbox::Request) {
+    let what = if request.clip.is_some() {
+        "Your clip is ready in Clip sharing"
+    } else {
+        "Opening Clip sharing"
+    };
+    let done = inbox::post(&request).and_then(|()| {
+        if inbox::window_open() {
+            Ok(())
+        } else {
+            start_window().map_err(|e| e.to_string())
+        }
+    });
+    let answer = match done {
+        Ok(()) => serde_json::json!({ "toast": what }),
+        Err(e) => serde_json::json!({ "error": format!("Clip sharing couldn't open: {e}") }),
+    };
+    println!("{answer}");
+}
+
+/// SimpleClip calls this before deleting the add-on.
+fn uninstall() {
+    if let Some(port) = data::load().mapped_port {
+        let _ = net::close_router(port);
+    }
+    let _ = data::wipe();
+}
+
+fn main() {
+    let mut args = std::env::args_os().skip(1);
+    let mut request = inbox::Request::default();
+    while let Some(arg) = args.next() {
+        match arg.to_str() {
+            Some("--uninstall") => return uninstall(),
+            Some("--button") => {
+                request.action = args
+                    .next()
+                    .and_then(|a| a.into_string().ok())
+                    .unwrap_or_default()
+            }
+            Some("--clip") => request.clip = args.next().map(PathBuf::from),
+            Some("--clips" | "--also") => request.clips.extend(args.next().map(PathBuf::from)),
+            Some("--set") => {
+                args.next();
+            }
+            _ => {}
+        }
+    }
+    if !request.action.is_empty() {
+        return button(request);
+    }
+    if let Err(e) = app::run() {
+        rfd::MessageDialog::new()
+            .set_title("Clip sharing")
+            .set_description(format!("Clip sharing couldn't start: {e}"))
+            .show();
+    }
+}

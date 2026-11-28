@@ -1,0 +1,187 @@
+"""python -m unittest -v test_server   (from this folder)"""
+
+import contextlib
+import hashlib
+import http.client
+import io
+import json
+import tempfile
+import threading
+import unittest
+from pathlib import Path
+from urllib.parse import quote
+
+import server
+
+CLIP = b"\0\0\0\x18ftypmp42" + bytes(range(256)) * 400
+
+
+class VaultTest(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.root = Path(self.temp.name) / "v"
+        self.run_cli("init", "--quota-gb", "0.001", "--url", "http://127.0.0.1:1")
+        self.config(reserve_gb=0)
+        self.keys = {name: self.add(name, role) for name, role in
+                     [("ann", "member"), ("bob", "member"), ("root", "admin"), ("eve", "viewer")]}
+        self.vault = server.Vault(self.root)
+        self.http = server.Server(("127.0.0.1", 0), self.vault, quiet=True)
+        threading.Thread(target=self.http.serve_forever, daemon=True).start()
+
+    def tearDown(self):
+        self.http.shutdown()
+        self.http.server_close()
+        self.vault.db.close()
+        with contextlib.suppress(OSError):
+            self.temp.cleanup()
+
+    def run_cli(self, *args):
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            server.main(["--root", str(self.root), *args])
+        return out.getvalue()
+
+    def config(self, **changes):
+        path = self.root / "config.json"
+        path.write_text(json.dumps({**json.loads(path.read_text()), **changes}))
+
+    def add(self, name, role):
+        key = self.run_cli("add-user", name, "--role", role).strip().splitlines()[-1]
+        raw = key.removeprefix("SCV1-")
+        return json.loads(server.base64.urlsafe_b64decode(raw + "=" * (-len(raw) % 4)))["t"]
+
+    def call(self, who, method, path, body=None, headers=None, token=None):
+        conn = http.client.HTTPConnection(*self.http.server_address, timeout=10)
+        head = {"Authorization": f"Bearer {token or self.keys.get(who, who)}", **(headers or {})}
+        if isinstance(body, dict):
+            body = json.dumps(body).encode()
+        conn.request(method, path, body=body, headers=head)
+        res = conn.getresponse()
+        data = res.read()
+        conn.close()
+        if res.getheader("Content-Type") == "application/json":
+            data = json.loads(data)
+        return res.status, data
+
+    def upload(self, who, folder, name, data=CLIP, sha=None):
+        sha = sha or hashlib.sha256(data).hexdigest()
+        status, got = self.call(who, "POST", "/v1/upload",
+                                {"folder": folder, "name": name, "size": len(data), "sha256": sha})
+        if status != 200:
+            return status, got
+        half = len(data) // 2
+        for offset, chunk in ((0, data[:half]), (half, data[half:])):
+            status, answer = self.call(who, "PUT", f"/v1/upload/{got['id']}?offset={offset}", chunk)
+            self.assertEqual(status, 200, answer)
+        return self.call(who, "POST", f"/v1/upload/{got['id']}/finish", {})
+
+    def names(self, who, path):
+        status, got = self.call(who, "GET", f"/v1/list?path={quote(path)}")
+        self.assertEqual(status, 200, got)
+        return [e["name"] for e in got["entries"]]
+
+    def test_upload_list_download(self):
+        self.assertEqual(self.upload("ann", "shared", "ace.mp4"), (200, {"name": "ace.mp4"}))
+        self.assertEqual(self.upload("ann", "shared", "ace.mp4")[1], {"name": "ace (2).mp4"})
+        self.assertEqual(self.names("bob", "shared"), ["ace (2).mp4", "ace.mp4"])
+        status, data = self.call("bob", "GET", "/v1/file?path=shared/ace.mp4")
+        self.assertEqual((status, data), (200, CLIP))
+        self.assertEqual(self.call("ann", "GET", "/v1/info")[1]["used"], 2 * len(CLIP))
+
+    def test_wrong_keys_are_refused_and_slowed(self):
+        statuses = [self.call("nobody", "GET", "/v1/info")[0] for _ in range(server.FAIL_LIMIT + 2)]
+        self.assertEqual(statuses[0], 401)
+        self.assertEqual(statuses[-1], 429)
+
+    def test_removing_a_user_takes_effect_at_once(self):
+        self.assertEqual(self.call("bob", "GET", "/v1/info")[0], 200)
+        self.run_cli("remove-user", "bob")
+        self.assertEqual(self.call("bob", "GET", "/v1/info")[0], 401)
+
+    def test_a_reused_name_does_not_inherit_private_files(self):
+        self.upload("bob", "mine", "secret.mp4")
+        self.run_cli("remove-user", "bob")
+        with self.assertRaises(SystemExit):
+            self.add("bob", "member")
+        self.assertIn("SCV1-", self.run_cli("add-user", "bob", "--reuse-folder"))
+
+    def test_keys_are_not_stored(self):
+        stored = (self.root / "users.json").read_text()
+        for token in self.keys.values():
+            self.assertNotIn(token, stored)
+
+    def test_paths_cannot_escape(self):
+        for path in ["../", "shared/../..", "shared/..%2f..", "private/ann", "shared/.hidden",
+                     "/etc/passwd", "shared/a\\..\\..", "mine/../shared", "shared/CON", ""]:
+            status, _ = self.call("ann", "GET", f"/v1/list?path={path}")
+            self.assertIn(status, (400, 404), path)
+        for folder, name in [("shared", "../x.mp4"), ("shared/..", "x.mp4"), ("shared", "a/b.mp4")]:
+            self.assertIn(self.upload("ann", folder, name)[0], (400, 404))
+        self.assertEqual(self.call("ann", "POST", "/v1/delete", {"path": "shared"})[0], 400)
+
+    def test_private_folders_are_private(self):
+        self.assertEqual(self.upload("ann", "mine", "secret.mp4")[0], 200)
+        self.assertEqual(self.names("ann", "mine"), ["secret.mp4"])
+        self.assertEqual(self.names("bob", "mine"), [])
+        self.assertEqual(self.names("root", "mine"), [])
+        self.assertEqual(self.call("bob", "GET", "/v1/file?path=mine/secret.mp4")[0], 404)
+        self.assertEqual(self.call("eve", "GET", "/v1/list?path=mine")[0], 403)
+
+    def test_members_only_change_their_own_things(self):
+        self.upload("ann", "shared", "ann.mp4")
+        self.assertEqual(self.call("bob", "POST", "/v1/delete", {"path": "shared/ann.mp4"})[0], 403)
+        self.assertEqual(self.call("bob", "POST", "/v1/rename",
+                                   {"path": "shared/ann.mp4", "name": "x.mp4"})[0], 403)
+        self.assertEqual(self.call("root", "POST", "/v1/delete", {"path": "shared/ann.mp4"})[0], 200)
+        self.assertEqual(len(list((self.root / "trash").rglob("ann.mp4"))), 1)
+
+    def test_a_folder_with_someone_elses_clip_stays(self):
+        self.call("ann", "POST", "/v1/mkdir", {"path": "shared/ann stuff"})
+        self.upload("bob", "shared/ann stuff", "bob.mp4")
+        gone = {"path": "shared/ann stuff"}
+        self.assertEqual(self.call("ann", "POST", "/v1/delete", gone)[0], 403)
+        self.assertEqual(self.call("bob", "POST", "/v1/delete", gone)[0], 403)
+        self.assertEqual(self.call("ann", "POST", "/v1/rename", {**gone, "name": "new"})[0], 403)
+
+    def test_renaming_a_folder_keeps_its_contents(self):
+        self.call("ann", "POST", "/v1/mkdir", {"path": "shared/a"})
+        self.upload("ann", "shared/a", "one.mp4")
+        self.assertEqual(self.call("ann", "POST", "/v1/rename", {"path": "shared/a", "name": "b"})[0], 200)
+        self.assertEqual(self.names("ann", "shared/b"), ["one.mp4"])
+        self.assertEqual(self.call("ann", "POST", "/v1/rename",
+                                   {"path": "shared/b/one.mp4", "name": "one.exe"})[0], 400)
+
+    def test_viewers_cannot_write(self):
+        self.assertEqual(self.upload("eve", "shared", "a.mp4")[0], 403)
+        self.assertEqual(self.call("eve", "POST", "/v1/mkdir", {"path": "shared/a"})[0], 403)
+
+    def test_only_real_media_gets_in(self):
+        self.assertEqual(self.upload("ann", "shared", "tool.exe")[0], 415)
+        self.assertEqual(self.upload("ann", "shared", "tool.mp4", b"MZ" + bytes(100))[0], 415)
+        self.assertEqual(self.upload("ann", "shared", "bad.mp4", sha="0" * 64)[0], 422)
+        self.assertEqual(self.names("ann", "shared"), [])
+        self.assertEqual(list((self.root / "uploads").iterdir()), [])
+
+    def test_the_quota_holds_even_for_uploads_in_flight(self):
+        big = {"folder": "shared", "name": "a.mp4", "size": 700_000, "sha256": "0" * 64}
+        self.assertEqual(self.call("ann", "POST", "/v1/upload", big)[0], 200)
+        self.assertEqual(self.call("bob", "POST", "/v1/upload", big)[0], 507)
+
+    def test_a_chunk_cannot_overrun_or_be_hijacked(self):
+        body = {"folder": "shared", "name": "a.mp4", "size": 20, "sha256": "0" * 64}
+        upload_id = self.call("ann", "POST", "/v1/upload", body)[1]["id"]
+        url = f"/v1/upload/{upload_id}?offset=0"
+        self.assertEqual(self.call("ann", "PUT", url, bytes(21))[0], 413)
+        self.assertEqual(self.call("bob", "PUT", url, bytes(20))[0], 404)
+        self.assertEqual(self.call("ann", "PUT", f"/v1/upload/{upload_id}?offset=5", bytes(5))[0], 409)
+
+    def test_forwarded_address_is_trusted_only_from_loopback(self):
+        for _ in range(server.FAIL_LIMIT):
+            self.call("nobody", "GET", "/v1/info", headers={"CF-Connecting-IP": "203.0.113.5"})
+        self.assertEqual(self.call("ann", "GET", "/v1/info")[0], 200)
+        blocked = self.call("ann", "GET", "/v1/info", headers={"CF-Connecting-IP": "203.0.113.5"})
+        self.assertEqual(blocked[0], 429)
+
+
+if __name__ == "__main__":
+    unittest.main()

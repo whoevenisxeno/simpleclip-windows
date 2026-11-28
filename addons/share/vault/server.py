@@ -1,0 +1,866 @@
+#!/usr/bin/env python3
+"""SimpleClip vault: a small private clip store for you and your friends.
+
+One file, standard library only. It speaks plain HTTP and is meant to sit
+either on a home network you trust or behind something that adds HTTPS
+(for example a Cloudflare Tunnel). Read README.md and ../SECURITY.md first.
+
+    server.py --root DIR init --quota-gb 100
+    server.py --root DIR add-user alex --url https://vault.example.com
+    server.py --root DIR serve
+"""
+
+import argparse
+import base64
+import hashlib
+import hmac
+import ipaddress
+import json
+import os
+import re
+import secrets
+import shutil
+import sqlite3
+import sys
+import threading
+import time
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from urllib.parse import parse_qs, quote, urlsplit
+
+VERSION = "1.0.0"
+GB = 1_000_000_000
+MEDIA = ("mp4", "mkv", "mov", "webm", "png", "jpg", "jpeg")
+ROLES = ("viewer", "member", "admin")
+MAX_CHUNK = 32 * 1024 * 1024
+MAX_JSON = 64 * 1024
+MAX_DEPTH = 8
+MAX_ENTRIES = 5000
+MAX_FOLDERS = 5000
+MAX_UPLOADS_PER_USER = 4
+UPLOAD_TTL = 24 * 3600
+MAX_CONNECTIONS = 64
+FAIL_LIMIT = 12
+FAIL_WINDOW = 600
+USER_NAME = re.compile(r"^[a-z0-9][a-z0-9_-]{0,31}$")
+RESERVED = re.compile(r"^(con|prn|aux|nul|com[0-9]|lpt[0-9])(\..*)?$", re.I)
+SHA256 = re.compile(r"^[0-9a-f]{64}$")
+UPLOAD_ID = re.compile(r"^[0-9a-f]{32}$")
+
+DEFAULTS = {
+    "name": "SimpleClip vault",
+    "quota_gb": 100,
+    "reserve_gb": 5,
+    "max_file_gb": 8,
+    "trash_days": 7,
+}
+
+
+class Fail(Exception):
+    def __init__(self, status, message):
+        super().__init__(message)
+        self.status = status
+        self.message = message
+
+
+def check_segment(part):
+    bad = (
+        not part
+        or len(part) > 120
+        or len(part.encode("utf-8", "surrogatepass")) > 230
+        or part[0] in ". "
+        or part[-1] in ". "
+        or RESERVED.match(part)
+        or any(c in '/\\:*?"<>|' or not c.isprintable() for c in part)
+    )
+    if bad:
+        raise Fail(400, "that name is not allowed")
+    return part
+
+
+def is_media(name):
+    return "." in name and name.rsplit(".", 1)[1].lower() in MEDIA
+
+
+def looks_like_media(path, name):
+    with open(path, "rb") as handle:
+        head = handle.read(12)
+    if len(head) < 12:
+        return False
+    ext = name.rsplit(".", 1)[1].lower()
+    if ext in ("mp4", "mov"):
+        return head[4:8] in (b"ftyp", b"moov", b"mdat", b"wide", b"free")
+    if ext in ("mkv", "webm"):
+        return head[:4] == b"\x1a\x45\xdf\xa3"
+    if ext == "png":
+        return head[:8] == b"\x89PNG\r\n\x1a\n"
+    return head[:3] == b"\xff\xd8\xff"
+
+
+def token_hash(token):
+    return hashlib.sha256(token.encode()).hexdigest()
+
+
+def write_json(path, value):
+    temp = path.with_suffix(".tmp")
+    fd = os.open(temp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as handle:
+        json.dump(value, handle, indent=2)
+    os.replace(temp, path)
+
+
+class Vault:
+    """All rules about who may do what live here, apart from HTTP."""
+
+    def __init__(self, root):
+        self.root = Path(root).resolve()
+        self.config_path = self.root / "config.json"
+        self.users_path = self.root / "users.json"
+        if not self.config_path.exists():
+            raise SystemExit(f"{self.root} is not a vault. Run `init` first.")
+        self.config = {**DEFAULTS, **json.loads(self.config_path.read_text("utf-8"))}
+        self.files = self.root / "files"
+        self.uploads_dir = self.root / "uploads"
+        self.trash = self.root / "trash"
+        for folder in (self.files / "shared", self.files / "private", self.uploads_dir, self.trash):
+            folder.mkdir(parents=True, exist_ok=True)
+        self.lock = threading.RLock()
+        self.db = sqlite3.connect(self.root / "index.sqlite", check_same_thread=False)
+        self.db.execute(
+            "CREATE TABLE IF NOT EXISTS items "
+            "(path TEXT PRIMARY KEY, is_dir INTEGER, owner TEXT, size INTEGER, sha256 TEXT, added INTEGER)"
+        )
+        self.db.commit()
+        self.uploads = {}
+        for stale in self.uploads_dir.glob("*.part"):
+            stale.unlink(missing_ok=True)
+        self.clean()
+
+    # -- users -------------------------------------------------------------
+
+    def users(self):
+        # Read every time, so removing someone takes effect at once.
+        if not self.users_path.exists():
+            return []
+        return json.loads(self.users_path.read_text("utf-8")).get("users", [])
+
+    def login(self, token):
+        digest = token_hash(token)
+        found = None
+        for user in self.users():
+            if hmac.compare_digest(user["token_sha256"], digest):
+                found = user
+        return found
+
+    # -- paths -------------------------------------------------------------
+
+    def resolve(self, user, virtual, allow_top=True):
+        """Turns 'shared/a' or 'mine/a' into (key, real path)."""
+        parts = [p for p in str(virtual or "").split("/") if p]
+        if not parts or parts[0] not in ("shared", "mine"):
+            raise Fail(400, "paths start with shared or mine")
+        if len(parts) > MAX_DEPTH:
+            raise Fail(400, "folders are nested too deeply")
+        for part in parts[1:]:
+            check_segment(part)
+        if not allow_top and len(parts) == 1:
+            raise Fail(400, "the top folders cannot be changed")
+        if parts[0] == "mine":
+            if user["role"] == "viewer":
+                raise Fail(403, "viewers have no private folder")
+            base = ["private", user["name"]]
+            (self.files / "private" / user["name"]).mkdir(exist_ok=True)
+        else:
+            base = ["shared"]
+        real = self.files.joinpath(*base, *parts[1:])
+        probe = self.files
+        for part in [*base, *parts[1:]]:
+            probe = probe / part
+            if probe.is_symlink():
+                raise Fail(403, "links are not followed")
+        return "/".join([*base, *parts[1:]]), real
+
+    def row(self, key):
+        return self.db.execute(
+            "SELECT is_dir, owner, size, sha256, added FROM items WHERE path = ?", (key,)
+        ).fetchone()
+
+    def under(self, key):
+        prefix = key + "/"
+        return self.db.execute(
+            "SELECT path, is_dir, owner, size FROM items WHERE substr(path, 1, ?) = ?",
+            (len(prefix), prefix),
+        ).fetchall()
+
+    def can_change(self, user, key):
+        if user["role"] == "viewer":
+            return False
+        if key.startswith(f"private/{user['name']}/"):
+            return True
+        if not key.startswith("shared/"):
+            return False
+        if user["role"] == "admin":
+            return True
+        row = self.row(key)
+        if not row or row[1] != user["name"]:
+            return False
+        return all(child[2] == user["name"] for child in self.under(key))
+
+    def require_write(self, user):
+        if user["role"] == "viewer":
+            raise Fail(403, "your key can only look and download")
+
+    # -- space -------------------------------------------------------------
+
+    def used(self, owner=None):
+        sql = "SELECT COALESCE(SUM(size), 0) FROM items WHERE is_dir = 0"
+        args = ()
+        if owner is not None:
+            sql += " AND owner = ?"
+            args = (owner,)
+        return self.db.execute(sql, args).fetchone()[0]
+
+    def pending(self, owner=None):
+        return sum(u["size"] for u in self.uploads.values() if owner is None or u["user"] == owner)
+
+    def info(self, user):
+        with self.lock:
+            return {
+                "name": self.config["name"],
+                "user": user["name"],
+                "role": user["role"],
+                "quota": int(self.config["quota_gb"] * GB),
+                "used": self.used(),
+                "user_quota": int(user.get("quota_gb", 0) * GB),
+                "user_used": self.used(user["name"]),
+                "max_file": int(self.config["max_file_gb"] * GB),
+                "trash_days": self.config["trash_days"],
+                "version": VERSION,
+            }
+
+    # -- actions -----------------------------------------------------------
+
+    def listing(self, user, virtual):
+        with self.lock:
+            key, real = self.resolve(user, virtual)
+            if not real.is_dir():
+                raise Fail(404, "no such folder")
+            out = []
+            for child in sorted(real.iterdir(), key=lambda p: p.name.lower()):
+                child_key = f"{key}/{child.name}"
+                row = self.row(child_key)
+                if row is None or child.is_symlink():
+                    continue
+                out.append(
+                    {
+                        "name": child.name,
+                        "dir": bool(row[0]),
+                        "owner": row[1],
+                        "size": row[2],
+                        "added": row[4],
+                        "can_change": self.can_change(user, child_key),
+                    }
+                )
+                if len(out) >= MAX_ENTRIES:
+                    break
+            return out
+
+    def file_for_download(self, user, virtual):
+        with self.lock:
+            key, real = self.resolve(user, virtual, allow_top=False)
+            row = self.row(key)
+            if row is None or row[0] or not real.is_file():
+                raise Fail(404, "no such clip")
+            return real, row[2], row[3]
+
+    def make_folder(self, user, virtual):
+        with self.lock:
+            self.require_write(user)
+            key, real = self.resolve(user, virtual, allow_top=False)
+            parent = real.parent
+            if not parent.is_dir():
+                raise Fail(404, "no such folder")
+            if real.exists():
+                raise Fail(409, "that name is taken")
+            count = self.db.execute("SELECT COUNT(*) FROM items WHERE is_dir = 1").fetchone()[0]
+            if count >= MAX_FOLDERS:
+                raise Fail(409, "the vault has too many folders")
+            real.mkdir()
+            self.db.execute(
+                "INSERT OR REPLACE INTO items VALUES (?, 1, ?, 0, '', ?)",
+                (key, user["name"], int(time.time())),
+            )
+            self.db.commit()
+
+    def rename(self, user, virtual, new_name):
+        with self.lock:
+            key, real = self.resolve(user, virtual, allow_top=False)
+            if self.row(key) is None:
+                raise Fail(404, "not found")
+            if not self.can_change(user, key):
+                raise Fail(403, "that belongs to someone else")
+            check_segment(new_name)
+            is_dir = self.row(key)[0]
+            if not is_dir and (not is_media(new_name) or new_name.rsplit(".", 1)[1].lower() != real.suffix[1:].lower()):
+                raise Fail(400, "keep the same file type")
+            target = real.with_name(new_name)
+            if target.exists():
+                raise Fail(409, "that name is taken")
+            new_key = f"{key.rsplit('/', 1)[0]}/{new_name}"
+            children = self.under(key)
+            os.rename(real, target)
+            for old in [key, *[c[0] for c in children]]:
+                self.db.execute(
+                    "UPDATE items SET path = ? WHERE path = ?", (new_key + old[len(key):], old)
+                )
+            self.db.commit()
+
+    def delete(self, user, virtual):
+        with self.lock:
+            key, real = self.resolve(user, virtual, allow_top=False)
+            if self.row(key) is None:
+                raise Fail(404, "not found")
+            if not self.can_change(user, key):
+                raise Fail(403, "that belongs to someone else")
+            bin_dir = self.trash / f"{int(time.time())}-{secrets.token_hex(4)}"
+            bin_dir.mkdir()
+            write_json(bin_dir / "info.json", {"path": key, "deleted_by": user["name"]})
+            shutil.move(str(real), str(bin_dir / real.name))
+            for old in [key, *[c[0] for c in self.under(key)]]:
+                self.db.execute("DELETE FROM items WHERE path = ?", (old,))
+            self.db.commit()
+            self.clean()
+
+    def clean(self):
+        """Empties old trash and forgets abandoned uploads. Trash is kept to
+        about a tenth of the quota, oldest going first."""
+        with self.lock:
+            now = time.time()
+            for key, upload in list(self.uploads.items()):
+                if now - upload["touched"] > UPLOAD_TTL:
+                    self.drop_upload(key)
+            bins = []
+            for entry in self.trash.iterdir():
+                stamp = entry.name.split("-")[0]
+                if not entry.is_dir() or not stamp.isdigit():
+                    continue
+                size = sum(f.stat().st_size for f in entry.rglob("*") if f.is_file())
+                bins.append((int(stamp), entry.name, entry, size))
+            bins.sort(key=lambda b: (b[2].stat().st_mtime_ns, b[1]))
+            total = sum(b[3] for b in bins)
+            cap = self.config["quota_gb"] * GB / 10
+            for at, (stamp, _, entry, size) in enumerate(bins):
+                # The latest deletion survives the size cap, so a mistake can be undone.
+                over = total > cap and at < len(bins) - 1
+                if now - stamp > self.config["trash_days"] * 86400 or over:
+                    shutil.rmtree(entry, ignore_errors=True)
+                    total -= size
+
+    # -- uploads -----------------------------------------------------------
+
+    def start_upload(self, user, folder, name, size, sha256):
+        with self.lock:
+            self.require_write(user)
+            self.clean()
+            _, parent = self.resolve(user, folder)
+            if not parent.is_dir():
+                raise Fail(404, "no such folder")
+            check_segment(name)
+            if not is_media(name):
+                raise Fail(415, "only clips and screenshots are allowed")
+            if type(size) is not int or size < 12 or size > self.config["max_file_gb"] * GB:
+                raise Fail(413, "that file is too big or empty")
+            if not isinstance(sha256, str) or not SHA256.match(sha256):
+                raise Fail(400, "bad checksum")
+            mine = [u for u in self.uploads.values() if u["user"] == user["name"]]
+            if len(mine) >= MAX_UPLOADS_PER_USER:
+                oldest = min((k for k, u in self.uploads.items() if u["user"] == user["name"]),
+                             key=lambda k: self.uploads[k]["touched"])
+                self.drop_upload(oldest)
+            if self.used() + self.pending() + size > self.config["quota_gb"] * GB:
+                raise Fail(507, "the vault is full")
+            limit = user.get("quota_gb", 0) * GB
+            if limit and self.used(user["name"]) + self.pending(user["name"]) + size > limit:
+                raise Fail(507, "you have used all of your space")
+            free = shutil.disk_usage(self.root).free
+            if free - self.pending() - size < self.config["reserve_gb"] * GB:
+                raise Fail(507, "the server's disk is nearly full")
+            upload_id = secrets.token_hex(16)
+            part = self.uploads_dir / f"{upload_id}.part"
+            part.touch(mode=0o600)
+            self.uploads[upload_id] = {
+                "user": user["name"], "folder": folder, "name": name, "size": size,
+                "sha256": sha256, "part": part, "done": 0, "busy": False, "touched": time.time(),
+            }
+            return upload_id
+
+    def upload_of(self, user, upload_id):
+        upload = self.uploads.get(upload_id)
+        if upload is None or upload["user"] != user["name"]:
+            raise Fail(404, "no such upload")
+        return upload
+
+    def drop_upload(self, upload_id):
+        upload = self.uploads.pop(upload_id, None)
+        if upload:
+            upload["part"].unlink(missing_ok=True)
+
+    def claim_chunk(self, user, upload_id, offset, length):
+        with self.lock:
+            self.require_write(user)
+            upload = self.upload_of(user, upload_id)
+            if upload["busy"] or offset != upload["done"]:
+                raise Fail(409, "wrong place in the upload")
+            if length <= 0 or length > MAX_CHUNK or offset + length > upload["size"]:
+                raise Fail(413, "bad chunk size")
+            upload["busy"] = True
+            return upload
+
+    def finish_upload(self, user, upload_id):
+        with self.lock:
+            self.require_write(user)
+            upload = self.upload_of(user, upload_id)
+            if upload["busy"] or upload["done"] != upload["size"]:
+                raise Fail(409, "the upload is not complete")
+            upload["busy"] = True
+        digest = hashlib.sha256()
+        with open(upload["part"], "rb") as handle:
+            for block in iter(lambda: handle.read(1 << 20), b""):
+                digest.update(block)
+        with self.lock:
+            try:
+                if digest.hexdigest() != upload["sha256"]:
+                    raise Fail(422, "the upload arrived damaged")
+                if not looks_like_media(upload["part"], upload["name"]):
+                    raise Fail(415, "that is not really a video or picture")
+                key, parent = self.resolve(user, upload["folder"])
+                if not parent.is_dir():
+                    raise Fail(404, "the folder was removed")
+                stem, ext = upload["name"].rsplit(".", 1)
+                name, n = upload["name"], 2
+                while (parent / name).exists():
+                    name, n = f"{stem} ({n}).{ext}", n + 1
+                os.replace(upload["part"], parent / name)
+                self.db.execute(
+                    "INSERT OR REPLACE INTO items VALUES (?, 0, ?, ?, ?, ?)",
+                    (f"{key}/{name}", user["name"], upload["size"], upload["sha256"], int(time.time())),
+                )
+                self.db.commit()
+                return name
+            finally:
+                self.drop_upload(upload_id)
+
+
+class Throttle:
+    """Slows down anyone guessing keys."""
+
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.fails = {}
+
+    def blocked(self, who):
+        with self.lock:
+            recent = [t for t in self.fails.get(who, []) if time.time() - t < FAIL_WINDOW]
+            self.fails[who] = recent
+            return len(recent) >= FAIL_LIMIT
+
+    def fail(self, who):
+        with self.lock:
+            if len(self.fails) > 10000:
+                self.fails.clear()
+            self.fails.setdefault(who, []).append(time.time())
+
+
+class Server(ThreadingHTTPServer):
+    daemon_threads = True
+    allow_reuse_address = os.name != "nt"
+
+    def __init__(self, address, vault, quiet=False):
+        self.vault = vault
+        self.quiet = quiet
+        self.throttle = Throttle()
+        self.slots = threading.BoundedSemaphore(MAX_CONNECTIONS)
+        super().__init__(address, Handler)
+
+    def process_request(self, request, client_address):
+        if not self.slots.acquire(blocking=False):
+            self.shutdown_request(request)
+            return
+        super().process_request(request, client_address)
+
+    def process_request_thread(self, request, client_address):
+        try:
+            super().process_request_thread(request, client_address)
+        finally:
+            self.slots.release()
+
+    def handle_error(self, request, client_address):
+        if not self.quiet:
+            print(f"connection error: {sys.exc_info()[1]!r}", file=sys.stderr)
+
+
+class Handler(BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+    server_version = "sc-vault"
+    sys_version = ""
+    timeout = 60
+
+    def log_message(self, *args):
+        pass
+
+    def audit(self, who, text):
+        if not self.server.quiet:
+            clean = "".join(c if c.isprintable() else "?" for c in text)
+            print(f"{self.client()} {who} {clean}", flush=True)
+
+    def client(self):
+        peer = self.client_address[0]
+        # A tunnel on this machine tells us who is really calling. Anyone
+        # else could make this header up, so it is ignored from them.
+        forwarded = self.headers.get("CF-Connecting-IP") if self.headers else None
+        if forwarded and ipaddress.ip_address(peer).is_loopback:
+            try:
+                return str(ipaddress.ip_address(forwarded.strip()))
+            except ValueError:
+                pass
+        return peer
+
+    def reply(self, status, value):
+        body = json.dumps(value).encode()
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("X-Content-Type-Options", "nosniff")
+        if self.close_connection:
+            self.send_header("Connection", "close")
+        self.end_headers()
+        self.wfile.write(body)
+
+    def length(self):
+        if self.headers.get("Transfer-Encoding"):
+            raise Fail(411, "send a Content-Length")
+        raw = self.headers.get("Content-Length", "0")
+        if not raw.isdigit():
+            raise Fail(400, "bad length")
+        return int(raw)
+
+    def json_body(self):
+        length = self.length()
+        if length > MAX_JSON:
+            raise Fail(413, "request too large")
+        try:
+            value = json.loads(self.rfile.read(length) or b"{}")
+        except (ValueError, RecursionError):
+            raise Fail(400, "bad request") from None
+        if not isinstance(value, dict):
+            raise Fail(400, "bad request")
+        self.consumed = True
+        return value
+
+    def authenticate(self):
+        who = self.client()
+        if self.server.throttle.blocked(who):
+            raise Fail(429, "too many wrong keys, wait a few minutes")
+        header = self.headers.get("Authorization", "")
+        user = self.server.vault.login(header[7:]) if header.startswith("Bearer ") else None
+        if user is None:
+            self.server.throttle.fail(who)
+            self.audit("-", "refused: wrong key")
+            raise Fail(401, "wrong vault key")
+        return user
+
+    def handle_any(self):
+        self.consumed = False
+        try:
+            user = self.authenticate()
+            url = urlsplit(self.path)
+            query = {k: v[0] for k, v in parse_qs(url.query).items()}
+            self.route(user, url.path, query)
+        except Fail as fail:
+            self.refuse(fail.status, fail.message)
+        except (ConnectionError, TimeoutError):
+            self.close_connection = True
+        except Exception as error:  # never show internals to the caller
+            print(f"error: {error!r}", file=sys.stderr, flush=True)
+            self.refuse(500, "the vault hit a problem")
+
+    do_GET = do_POST = do_PUT = do_DELETE = handle_any
+
+    def refuse(self, status, message):
+        # An unread body would be taken for the next request.
+        if not self.consumed and self.headers.get("Content-Length", "0") != "0":
+            self.close_connection = True
+        try:
+            self.reply(status, {"error": message})
+        except OSError:
+            self.close_connection = True
+
+    def route(self, user, path, query):
+        vault, method, name = self.server.vault, self.command, user["name"]
+        if method == "GET" and path == "/v1/info":
+            self.reply(200, vault.info(user))
+        elif method == "GET" and path == "/v1/list":
+            self.reply(200, {"entries": vault.listing(user, query.get("path"))})
+        elif method == "GET" and path == "/v1/file":
+            self.send_clip(user, query.get("path"))
+        elif method == "POST" and path == "/v1/mkdir":
+            body = self.json_body()
+            vault.make_folder(user, body.get("path"))
+            self.audit(name, f"new folder {body.get('path')}")
+            self.reply(200, {})
+        elif method == "POST" and path == "/v1/rename":
+            body = self.json_body()
+            vault.rename(user, body.get("path"), str(body.get("name", "")))
+            self.audit(name, f"rename {body.get('path')} -> {body.get('name')}")
+            self.reply(200, {})
+        elif method == "POST" and path == "/v1/delete":
+            body = self.json_body()
+            vault.delete(user, body.get("path"))
+            self.audit(name, f"delete {body.get('path')}")
+            self.reply(200, {})
+        elif method == "POST" and path == "/v1/upload":
+            body = self.json_body()
+            upload_id = vault.start_upload(
+                user, body.get("folder"), str(body.get("name", "")), body.get("size"), body.get("sha256")
+            )
+            self.reply(200, {"id": upload_id})
+        elif path.startswith("/v1/upload/"):
+            self.route_upload(user, method, path[len("/v1/upload/"):].split("/"), query)
+        else:
+            raise Fail(404, "not found")
+
+    def route_upload(self, user, method, parts, query):
+        vault = self.server.vault
+        if not UPLOAD_ID.match(parts[0]):
+            raise Fail(404, "no such upload")
+        upload_id = parts[0]
+        if method == "PUT" and len(parts) == 1:
+            offset = query.get("offset", "")
+            if not offset.isdigit():
+                raise Fail(400, "bad offset")
+            length = self.length()
+            upload = vault.claim_chunk(user, upload_id, int(offset), length)
+            try:
+                with open(upload["part"], "r+b") as handle:
+                    handle.seek(int(offset))
+                    left = length
+                    while left:
+                        block = self.rfile.read(min(left, 1 << 16))
+                        if not block:
+                            raise ConnectionError("upload cut off")
+                        handle.write(block)
+                        left -= len(block)
+                upload["done"] += length
+                upload["touched"] = time.time()
+            finally:
+                upload["busy"] = False
+            self.consumed = True
+            self.reply(200, {"done": upload["done"]})
+        elif method == "POST" and parts[1:] == ["finish"]:
+            self.json_body()
+            saved = vault.finish_upload(user, upload_id)
+            self.audit(user["name"], f"uploaded {saved}")
+            self.reply(200, {"name": saved})
+        elif method == "DELETE" and len(parts) == 1:
+            with vault.lock:
+                vault.upload_of(user, upload_id)
+                vault.drop_upload(upload_id)
+            self.reply(200, {})
+        else:
+            raise Fail(404, "not found")
+
+    def send_clip(self, user, virtual):
+        real, size, sha256 = self.server.vault.file_for_download(user, virtual)
+        with open(real, "rb") as handle:
+            self.send_response(200)
+            self.send_header("Content-Type", "application/octet-stream")
+            self.send_header("Content-Length", str(size))
+            self.send_header("Content-Disposition", f"attachment; filename*=UTF-8''{quote(real.name)}")
+            self.send_header("X-Content-Type-Options", "nosniff")
+            self.send_header("X-SHA256", sha256)
+            self.send_header("X-Size", str(size))
+            self.send_header("Cache-Control", "no-store")
+            self.end_headers()
+            left = size
+            while left:
+                block = handle.read(min(left, 1 << 16))
+                if not block:
+                    self.close_connection = True
+                    return
+                self.wfile.write(block)
+                left -= len(block)
+        self.audit(user["name"], f"downloaded {virtual}")
+
+
+# -- command line ----------------------------------------------------------
+
+def make_key(url, token):
+    payload = json.dumps({"u": url, "t": token}, separators=(",", ":")).encode()
+    return "SCV1-" + base64.urlsafe_b64encode(payload).decode().rstrip("=")
+
+
+def save_users(vault, users):
+    write_json(vault.users_path, {"users": users})
+
+
+def hand_out(vault, args, name, token):
+    url = (args.url or vault.config.get("url", "")).rstrip("/")
+    if not url:
+        print(f"Token for {name} (shown once): {token}")
+        print("Pass --url to get a ready-to-paste vault key.")
+        return
+    print(f"Vault key for {name} (shown once, treat it like a password):\n")
+    print(make_key(url, token))
+
+
+def cmd_init(args):
+    root = Path(args.root)
+    root.mkdir(parents=True, exist_ok=True)
+    path = root / "config.json"
+    if path.exists():
+        raise SystemExit("This vault already exists. Use set-quota to change its size.")
+    os.chmod(root, 0o700)
+    config = {**DEFAULTS, "name": args.name, "quota_gb": args.quota_gb, "url": args.url or ""}
+    write_json(path, config)
+    Vault(root)
+    print(f"Vault ready in {root.resolve()} with {args.quota_gb} GB.")
+    free = shutil.disk_usage(root).free / GB
+    if args.quota_gb > free:
+        print(f"Warning: the disk only has {free:.0f} GB free.")
+
+
+def cmd_add_user(args):
+    vault = Vault(args.root)
+    if not USER_NAME.match(args.name):
+        raise SystemExit("Names use a-z, 0-9, - and _ (up to 32).")
+    users = vault.users()
+    if any(u["name"] == args.name for u in users):
+        raise SystemExit("That name exists. Use new-key to replace its key.")
+    private = vault.files / "private" / args.name
+    if private.is_dir() and any(private.iterdir()) and not args.reuse_folder:
+        raise SystemExit(
+            f"Someone called {args.name} was here before and their files are still in the vault. "
+            "Pick another name, or add --reuse-folder if this is the same person."
+        )
+    token = secrets.token_urlsafe(32)
+    users.append({"name": args.name, "role": args.role, "quota_gb": args.quota_gb,
+                  "token_sha256": token_hash(token)})
+    save_users(vault, users)
+    hand_out(vault, args, args.name, token)
+
+
+def cmd_new_key(args):
+    vault = Vault(args.root)
+    users = vault.users()
+    for user in users:
+        if user["name"] == args.name:
+            token = secrets.token_urlsafe(32)
+            user["token_sha256"] = token_hash(token)
+            save_users(vault, users)
+            hand_out(vault, args, args.name, token)
+            return
+    raise SystemExit("No such user.")
+
+
+def cmd_remove_user(args):
+    vault = Vault(args.root)
+    users = vault.users()
+    kept = [u for u in users if u["name"] != args.name]
+    if len(kept) == len(users):
+        raise SystemExit("No such user.")
+    save_users(vault, kept)
+    print(f"{args.name} can no longer connect. Their files are still in the vault.")
+
+
+def cmd_status(args):
+    vault = Vault(args.root)
+    print(f"{vault.config['name']}: {vault.used() / GB:.2f} of {vault.config['quota_gb']} GB used")
+    for user in vault.users():
+        cap = f" of {user['quota_gb']}" if user.get("quota_gb") else ""
+        print(f"  {user['name']:<20} {user['role']:<7} {vault.used(user['name']) / GB:.2f}{cap} GB")
+
+
+def cmd_set_quota(args):
+    vault = Vault(args.root)
+    config = json.loads(vault.config_path.read_text("utf-8"))
+    config["quota_gb"] = args.quota_gb
+    write_json(vault.config_path, config)
+    print(f"Vault size is now {args.quota_gb} GB. Restart the service to apply it.")
+
+
+def cmd_empty_trash(args):
+    vault = Vault(args.root)
+    for entry in vault.trash.iterdir():
+        shutil.rmtree(entry, ignore_errors=True)
+    print("Trash emptied.")
+
+
+def cmd_serve(args):
+    vault = Vault(args.root)
+    server = Server((args.bind, args.port), vault)
+    print(f"sc-vault {VERSION} on {args.bind}:{args.port}, {vault.config['quota_gb']} GB", flush=True)
+    if args.bind not in ("127.0.0.1", "::1", "localhost"):
+        print("Warning: plain HTTP. Anyone on this network can read keys and clips in transit. "
+              "Never forward this port to the internet.", flush=True)
+
+    def sweep():
+        while True:
+            time.sleep(3600)
+            vault.clean()
+
+    threading.Thread(target=sweep, daemon=True).start()
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        pass
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description="SimpleClip vault server")
+    parser.add_argument("--root", default=os.environ.get("SC_VAULT_ROOT", "./vault-data"))
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    p = sub.add_parser("init", help="create a vault")
+    p.add_argument("--quota-gb", type=float, required=True, help="total size of the vault")
+    p.add_argument("--name", default=DEFAULTS["name"])
+    p.add_argument("--url", help="the address friends will use")
+    p.set_defaults(run=cmd_init)
+
+    p = sub.add_parser("add-user", help="make a key for a friend")
+    p.add_argument("name")
+    p.add_argument("--role", choices=ROLES, default="member")
+    p.add_argument("--quota-gb", type=float, default=0, help="0 means no personal limit")
+    p.add_argument("--reuse-folder", action="store_true",
+                   help="give an old user's files back to the same person")
+    p.add_argument("--url")
+    p.set_defaults(run=cmd_add_user)
+
+    p = sub.add_parser("new-key", help="replace a friend's key")
+    p.add_argument("name")
+    p.add_argument("--url")
+    p.set_defaults(run=cmd_new_key)
+
+    p = sub.add_parser("remove-user", help="shut a friend out")
+    p.add_argument("name")
+    p.set_defaults(run=cmd_remove_user)
+
+    sub.add_parser("status", help="space and users").set_defaults(run=cmd_status)
+
+    p = sub.add_parser("set-quota", help="change the vault size")
+    p.add_argument("quota_gb", type=float)
+    p.set_defaults(run=cmd_set_quota)
+
+    sub.add_parser("empty-trash").set_defaults(run=cmd_empty_trash)
+
+    p = sub.add_parser("serve", help="run the vault")
+    p.add_argument("--bind", default="127.0.0.1")
+    p.add_argument("--port", type=int, default=8787)
+    p.set_defaults(run=cmd_serve)
+
+    args = parser.parse_args(argv)
+    args.run(args)
+
+
+if __name__ == "__main__":
+    main()
