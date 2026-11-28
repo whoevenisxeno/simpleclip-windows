@@ -46,8 +46,9 @@ or for any other damage.
   cleaned, nothing is overwritten, the first bytes must match the type, the
   size and SHA-256 must match, and files are marked as coming from the internet.
 - The port is open only after you allow it, and closes when you press Close,
-  close the window, or after 2 hours with nobody connected. Nothing listens in
-  the background.
+  close SimpleClip or its window, or after 2 hours with nobody connected.
+- On SimpleClip 7.7.0 and later the page keeps running while you use other
+  screens, **so an open port stays open**. The sidebar shows "Open" while it is.
 
 ### What does not protect you
 - **Your IP address is visible** to anyone you connect with. An invite code
@@ -100,7 +101,7 @@ Malware or another person using your Windows account can still use these.
 
 ## Removing it
 
-1. Close the Clip sharing window.
+1. On SimpleClip older than 7.7.0, close the Clip sharing window first.
 2. SimpleClip > Settings > Add-ons > Clip sharing > Remove.
 
 This deletes the add-on and the folder above, and tries to remove any router

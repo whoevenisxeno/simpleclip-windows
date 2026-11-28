@@ -89,7 +89,7 @@ if ($LASTEXITCODE -eq 0) {
     return
 }
 $names = ($fresh | ForEach-Object { "$($_.id) $($_.version)" }) -join ', '
-Exec git -C $Work -c user.name=xeno -c user.email=zenomoradeii@gmail.com commit --quiet -m "Add-ons: $names"
+Exec git -C $Work -c user.name=whoevenisxeno -c user.email=whoevenisxeno@users.noreply.github.com commit --quiet -m "Add-ons: $names"
 Step "Committed 'Add-ons: $names' in $Work"
 
 if ($Push) {

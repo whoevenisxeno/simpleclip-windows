@@ -46,7 +46,7 @@ pub fn first_run(app: &mut App, ui: &mut egui::Ui, ctx: &egui::Context) {
                         app.settings.terms = data::TERMS;
                         app.store();
                     }
-                    if quiet_button(ui, None, "Close").clicked() {
+                    if !app.is_page() && quiet_button(ui, None, "Close").clicked() {
                         ctx.send_viewport_cmd(egui::ViewportCommand::Close);
                     }
                 });
@@ -89,10 +89,11 @@ fn text_rows(s: &mut Section, title: &str, text: &str) {
 }
 
 pub fn show(app: &mut App, ui: &mut egui::Ui) {
-    widgets::page_title(
+    super::heading(
+        app,
         ui,
         "Safety",
-        Some("Who can reach you, what is stored, and what to watch out for."),
+        "Who can reach you, what is stored, and what to watch out for.",
     );
     widgets::section(ui, Some("Received clips"), |s| {
         let folder = app.settings.download_dir().display().to_string();

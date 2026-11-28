@@ -15,6 +15,7 @@ const SCREENS: &[&str] = &[
     "open-port",
     "request",
     "vault",
+    "help",
     "safety",
 ];
 const SETTLE: u32 = 8;
@@ -88,6 +89,7 @@ fn set_up(app: &mut App, name: &str) {
                 ],
             );
         }
+        "help" => app.tab = Tab::Help,
         "safety" => app.tab = Tab::Safety,
         _ => {}
     }

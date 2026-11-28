@@ -1,0 +1,12 @@
+{
+  "name": "hello",
+  "version": "1.0.0",
+  "title": "Hello",
+  "about": "A starter add-on: one button on a clip.",
+  "exe": "sc-hello.exe",
+  "min_app": "7.2.0",
+  "background": false,
+  "buttons": [
+    { "id": "greet", "label": "Say hello", "place": "clip", "icon": "text", "hint": "Shows a message about this clip" }
+  ]
+}

@@ -7,7 +7,11 @@ mod config_io;
 mod daemon;
 mod dialogs;
 mod dupes;
+#[cfg(windows)]
+mod hostapi;
 mod library;
+#[cfg(windows)]
+mod page;
 #[cfg(windows)]
 mod place;
 #[cfg(windows)]
@@ -30,6 +34,9 @@ mod update;
 mod widgets;
 
 use app::ScApp;
+
+/// The window's title.
+pub const TITLE: &str = "SimpleClip";
 
 fn window_icon() -> Option<egui::IconData> {
     let bytes = include_bytes!("../../../assets/icon-256.png");
@@ -84,7 +91,7 @@ fn main() -> eframe::Result<()> {
     let mut viewport = egui::ViewportBuilder::default()
         .with_inner_size([1080.0, 720.0])
         .with_min_inner_size([820.0, 560.0])
-        .with_title("SimpleClip");
+        .with_title(TITLE);
     if let Some(icon) = window_icon() {
         viewport = viewport.with_icon(icon);
     }
@@ -92,9 +99,5 @@ fn main() -> eframe::Result<()> {
         viewport,
         ..Default::default()
     };
-    eframe::run_native(
-        "SimpleClip",
-        options,
-        Box::new(|cc| Ok(Box::new(ScApp::new(cc)))),
-    )
+    eframe::run_native(TITLE, options, Box::new(|cc| Ok(Box::new(ScApp::new(cc)))))
 }

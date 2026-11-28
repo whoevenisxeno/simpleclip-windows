@@ -12,6 +12,8 @@ pub const PACKAGE_PREFIX: &str =
 pub const MANIFEST: &str = "manifest.json";
 pub const SETTINGS: &str = "settings.json";
 pub const ENABLED: &str = "enabled";
+/// What add-ons can rely on from this app. See docs/ADDONS.md.
+pub const ADDON_API: u32 = 2;
 
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
 #[serde(default)]
@@ -29,8 +31,20 @@ pub struct Manifest {
     pub background: bool,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub buttons: Vec<Button>,
-    #[serde(skip_serializing_if = "Vec::is_empty")]
+    #[serde(
+        skip_serializing_if = "Vec::is_empty",
+        deserialize_with = "known_settings"
+    )]
     pub settings: Vec<Setting>,
+}
+
+/// Keeps the settings this version understands. One made for a newer app must
+/// not hide the whole add-on.
+fn known_settings<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<Setting>, D::Error> {
+    Ok(Vec::<Value>::deserialize(d)?
+        .into_iter()
+        .filter_map(|v| serde_json::from_value(v).ok())
+        .collect())
 }
 
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
@@ -574,6 +588,20 @@ mod tests {
             sha256: "a".repeat(64),
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn a_setting_from_a_newer_app_is_skipped_not_fatal() {
+        let m: Manifest = serde_json::from_str(
+            r#"{"name":"x","version":"1.0.0","some_new_field":{"a":1},
+               "buttons":[{"id":"p","label":"P","place":"a-new-place"}],
+               "settings":[{"key":"a","label":"A","kind":"colour-wheel"},
+                           {"key":"b","label":"B","kind":"toggle","default":true}]}"#,
+        )
+        .unwrap();
+        assert_eq!(m.settings.len(), 1);
+        assert_eq!(m.settings[0].key, "b");
+        assert_eq!(m.buttons.len(), 1);
     }
 
     #[test]

@@ -1,5 +1,18 @@
 # Clip sharing changelog
 
+## 1.1.0
+
+### Added
+- On SimpleClip 7.7.0 and later, Clip sharing is a page of its own under Clips, with tabs for Friends, Vault, Setup & help and Safety. A label beside the sidebar entry shows when your port is open or someone is waiting.
+- Setup & help: step by step guides, which connection will work, a router check, the port number, your addresses, firewall help, running your own vault and common problems.
+
+### Fixed
+- Safety codes can no longer be forged by someone in the middle of a connection made by address. Both sides need this version.
+- A vault key holder could interfere with other members' requests through a tunnel.
+- A friend could change an offered clip after you saw it.
+- A very long name uploaded twice could not be deleted.
+- A waiting request could appear with Allow already usable.
+
 ## 1.0.0
 
 ### Added

@@ -121,6 +121,17 @@ pub fn open_router(port: u16) -> Result<RouterPort, String> {
     })
 }
 
+/// Asks the router for the outside address without opening anything.
+pub fn check_router() -> Result<Ipv4Addr, String> {
+    let gateway = search_gateway(options()).map_err(|_| {
+        "no router with UPnP answered. It may be switched off in the router".to_string()
+    })?;
+    match gateway.get_external_ip() {
+        Ok(IpAddr::V4(ip)) => Ok(ip),
+        _ => Err("the router did not say what your outside address is".into()),
+    }
+}
+
 pub fn close_router(port: u16) -> Result<(), String> {
     let gateway = search_gateway(options()).map_err(|e| e.to_string())?;
     gateway

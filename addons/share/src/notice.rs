@@ -35,8 +35,8 @@ pub const OPEN_PORT: &str =
 • Your invite code contains your IP addresses and your public sharing key. Send it privately.\n\
 • Windows Firewall may ask whether to allow sc-share (Clip sharing). Allow it on private networks only, \
 unless you know why you need more. Allowing it can need an administrator.\n\
-• The port closes when you press Close, when you close this window, or after 2 hours with nobody \
-connected.";
+• It stays open while you use other parts of SimpleClip. It closes when you press Close, when you \
+quit this window or SimpleClip, or after 2 hours with nobody connected.";
 
 pub const ROUTER: &str = "This asks your router (UPnP) to forward the port from the internet to this PC. \
 Anyone on the internet will be able to knock while it is open, and port scanners will find it. Leave it \
@@ -94,7 +94,7 @@ few settings. There is no account, no analytics and no server of ours. It talks 
 connect to, your router if you ask it to, and the vault you add. Malware or another person using your \
 Windows account could still read or use these.";
 
-pub const REMOVE: &str = "To remove it completely: close this window, then go to SimpleClip > Settings > \
-Add-ons and press Remove on Clip sharing. That deletes the add-on and its data. Clips you received stay \
+pub const REMOVE: &str = "To remove it completely: go to SimpleClip > Settings > \
+Add-ons and press Remove on Clip sharing (on older versions, close the sharing window first). That deletes the add-on and its data. Clips you received stay \
 in your clips folder. SimpleClip itself is unchanged. If Windows Firewall added a rule, you can delete \
 it in Windows Security > Firewall > Allow an app.";

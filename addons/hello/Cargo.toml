@@ -1,0 +1,10 @@
+# A starter add-on. Copy this folder, rename it, and see docs/ADDONS.md.
+[workspace]
+
+[package]
+name = "sc-hello"
+version = "1.0.0"
+edition = "2021"
+license = "MIT"
+
+[dependencies]

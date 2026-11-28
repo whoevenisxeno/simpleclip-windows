@@ -2,6 +2,16 @@
 
 Versions: a big update raises the first number, a minor update the middle one, and a bug fix the last one.
 
+## 7.7.0
+
+### Added
+- Add-ons can now have their own page, with an entry in the sidebar right under Clips. With no add-on like that installed, SimpleClip looks and works as before.
+- Add-ons can ask SimpleClip to show a message, play a clip, look for new clips or open their page, and can put a short label beside their sidebar entry. SimpleClip tells them its version, your clip folders and your theme colours. New add-ons can use all of this without a SimpleClip update. How to make one is in docs/ADDONS.md, with a starter in addons/hello.
+- Clip sharing 1.1.0 (add-on): a Sharing page for sending clips straight to friends over an encrypted connection, or keeping them in a vault on your own server, with setup help and safety notes. Read its SECURITY.md before using it.
+
+### Fixed
+- An add-on with a kind of setting this version does not know now still loads, without that one setting.
+
 ## 7.6.1
 
 ### Added

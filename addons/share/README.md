@@ -11,9 +11,14 @@ It is optional and separate. It has its own program, its own data folder and
 its own Cargo workspace. It does not change SimpleClip's code, settings or
 build.
 
+## Where it is
+
+On SimpleClip 7.7.0 and later, **Sharing** is in the sidebar under Clips. On
+older versions it opens in its own window from a button on Home.
+
 ## Friend to friend
 
-1. Both of you open **Clip sharing** from SimpleClip's Home.
+1. Both of you open **Sharing**.
 2. One presses **Open a port...** and **Allow and open**, then sends the invite
    code to the other.
 3. The other pastes it under **Or connect to a friend** and presses **Connect**.
@@ -93,6 +98,7 @@ folder and start the program. `SC_SHARE_DATA` moves its data folder.
 | `src/net.rs` | local addresses, router port |
 | `src/vault.rs` | vault client |
 | `src/app/` | the window |
+| `src/app/hosted.rs` | the page inside SimpleClip |
 | `src/look/` | theme and widgets copied from SimpleClip |
 | `src/notice.rs` | every warning text |
 | `vault/server.py` | the vault server |

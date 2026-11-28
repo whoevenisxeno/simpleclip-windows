@@ -198,8 +198,15 @@ pub fn home_buttons(
     have: &[(PathBuf, Manifest)],
     values: &HashMap<String, Map<String, Value>>,
 ) -> Vec<Home> {
-    buttons_at(have, values, "home")
+    let mut list = buttons_at(have, values, "home");
+    // An add-on with its own page is opened from the sidebar instead.
+    let paged = buttons_at(have, values, PAGE);
+    list.retain(|h| paged.iter().all(|p| p.addon != h.addon));
+    list
 }
+
+/// A button in this place is a sidebar entry with a page of its own.
+pub const PAGE: &str = "sidebar";
 
 pub fn buttons_at(
     have: &[(PathBuf, Manifest)],
@@ -253,7 +260,31 @@ pub fn path_with(dir: &Path, path: Option<OsString>) -> OsString {
         .unwrap_or_else(|_| path.unwrap_or_default())
 }
 
+/// What every add-on is told when SimpleClip starts it.
+#[derive(Debug, Clone, Default)]
+pub struct Context {
+    pub clips: Vec<PathBuf>,
+    /// The colours in use, as JSON of "#rrggbb" strings.
+    pub theme: String,
+}
+
+impl Context {
+    pub fn apply(&self, cmd: &mut Command) {
+        cmd.env("SC_ADDON_API", store::ADDON_API.to_string())
+            .env("SC_APP_VERSION", env!("CARGO_PKG_VERSION"))
+            .env("SC_THEME", &self.theme);
+        if let Ok(list) = std::env::join_paths(&self.clips) {
+            cmd.env("SC_CLIPS", list);
+        }
+    }
+}
+
+#[cfg(test)]
 pub fn run_button(exe: &Path, args: &[OsString], wait: Duration) -> Reply {
+    run_button_with(exe, args, wait, &Context::default())
+}
+
+pub fn run_button_with(exe: &Path, args: &[OsString], wait: Duration, context: &Context) -> Reply {
     let mut cmd = Command::new(exe);
     cmd.args(args)
         .stdin(Stdio::null())
@@ -269,6 +300,7 @@ pub fn run_button(exe: &Path, args: &[OsString], wait: Duration) -> Reply {
     {
         cmd.env("PATH", path_with(&dir, std::env::var_os("PATH")));
     }
+    context.apply(&mut cmd);
     let Ok(mut child) = cmd.spawn() else {
         return Reply::Error("The add-on could not start".into());
     };
@@ -360,6 +392,7 @@ pub struct Shop {
     events: Option<EventsStatus>,
     work: Option<Work>,
     press: Option<(Job, Slot<Reply>)>,
+    theme: String,
     refreshed: Option<Instant>,
     frozen: bool,
     made: HashMap<String, Arc<egui::ColorImage>>,
@@ -633,6 +666,30 @@ impl Shop {
         })
     }
 
+    /// One sidebar page for each add-on that has one.
+    pub fn pages(&self) -> Vec<Home> {
+        let mut list = buttons_at(&self.have, &self.values, PAGE);
+        list.dedup_by(|a, b| a.addon == b.addon);
+        list
+    }
+
+    /// The short label an add-on wants beside its sidebar entry.
+    pub fn badge(&self, id: &str) -> Option<String> {
+        self.status_line(id).map(|s| s.chars().take(8).collect())
+    }
+
+    /// Where each installed add-on lives.
+    pub fn folders(&self) -> Vec<(String, PathBuf)> {
+        self.have
+            .iter()
+            .map(|(d, m)| (m.name.clone(), d.clone()))
+            .collect()
+    }
+
+    pub fn set_theme_text(&mut self, theme: String) {
+        self.theme = theme;
+    }
+
     pub fn home_buttons(&self) -> Vec<Home> {
         home_buttons(&self.have, &self.values)
     }
@@ -661,7 +718,15 @@ impl Shop {
             return;
         }
         let s = slot();
-        let args = button_args(&h.button.id, clip.as_deref(), &clips, answers);
+        let mut args = button_args(&h.button.id, clip.as_deref(), &clips, answers);
+        // We show the page ourselves, so the add-on must not open a window.
+        if self.pages().iter().any(|p| p.addon == h.addon) {
+            args.push("--hosted".into());
+        }
+        let context = Context {
+            clips: clips.clone(),
+            theme: self.theme.clone(),
+        };
         let job = Job {
             addon: h.addon.clone(),
             button: h.button.id.clone(),
@@ -670,7 +735,7 @@ impl Shop {
         self.press = Some((job, s.clone()));
         let (exe, wait, ctx) = (h.exe.clone(), wait_of(&h.button), ctx.clone());
         std::thread::spawn(move || {
-            put(&s, run_button(&exe, &args, wait), &ctx);
+            put(&s, run_button_with(&exe, &args, wait, &context), &ctx);
         });
     }
 
