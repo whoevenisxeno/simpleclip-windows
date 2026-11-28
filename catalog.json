@@ -41,6 +41,16 @@
                        "sha256":  "ef3a22f9588a104667ffb5fbd66481804ea23bb35b273d348552afa8f22b7bf2"
                    },
                    {
+                       "id":  "share",
+                       "title":  "Clip sharing",
+                       "about":  "Send clips straight to a friend, peer to peer, or to a private vault server. Nothing opens until you say so.",
+                       "version":  "2.1.0",
+                       "min_app":  "7.4.0",
+                       "url":  "https://raw.githubusercontent.com/whoevenisxeno/simpleclip-windows/addons/packages/share-2.1.0.zip",
+                       "size":  4509001,
+                       "sha256":  "e66f463ebe2f11780144f8bd865aa6929db717254a96012385166ae7a1a78221"
+                   },
+                   {
                        "id":  "voice",
                        "title":  "Clip that",
                        "about":  "Say \"simple clip that\", or your own phrase, and it saves a clip. Works offline with Windows speech recognition.",
