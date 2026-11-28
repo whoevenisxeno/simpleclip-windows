@@ -56,6 +56,8 @@ pub struct Cache {
     only: Option<String>,
     folders: Vec<PathBuf>,
     spot: Option<Spot>,
+    /// Clips picked with Ctrl or Shift, for an add-on that takes several.
+    picked: std::collections::BTreeSet<PathBuf>,
 }
 
 impl Cache {
@@ -746,6 +748,8 @@ pub fn view(app: &mut ScApp, ui: &mut Ui) {
         return;
     }
     toolbar(app, ui, &dir, &in_kind);
+    #[cfg(windows)]
+    picked_bar(app, ui);
     ui.add_space(8.0);
 
     let by = app.gallery.group;
@@ -1171,11 +1175,109 @@ fn clip_menu(app: &mut ScApp, ui: &mut Ui, clip: &Clip) {
             ui.close_menu();
         }
     });
+    addon_items(app, ui, clip);
     ui.separator();
     if item(ui, "Delete") {
         sheet::delete_clip(app, clip);
         ui.close_menu();
     }
+}
+
+/// What installed add-ons can do with a clip. Nothing is added without one.
+fn addon_items(app: &mut ScApp, ui: &mut Ui, clip: &Clip) {
+    #[cfg(windows)]
+    {
+        let buttons = app.settings.addon.buttons_at("clip");
+        if buttons.is_empty() {
+            return;
+        }
+        ui.separator();
+        for h in buttons {
+            let several = h.button.multi
+                && app.gallery.picked.len() > 1
+                && app.gallery.picked.contains(&clip.path);
+            let label = if several {
+                format!("{}  ({} clips)", h.button.label, app.gallery.picked.len())
+            } else {
+                h.button.label.clone()
+            };
+            if ui.add(egui::Button::new(label).frame(false)).clicked() {
+                if h.button.multi && h.button.ask.is_empty() {
+                    send(app, &h, &clip.path, ui.ctx());
+                } else {
+                    sheet::start_addon(app, &h, Some(clip.path.clone()), ui.ctx());
+                }
+                ui.close_menu();
+            }
+        }
+    }
+    #[cfg(not(windows))]
+    let _ = (app, ui, clip);
+}
+
+#[cfg(windows)]
+fn sender(app: &ScApp) -> Option<crate::addon::Home> {
+    app.settings.addon.for_selection()
+}
+
+/// Presses a clip button on the selection if the clip is in it, else on the
+/// clip alone.
+#[cfg(windows)]
+fn send(app: &mut ScApp, h: &crate::addon::Home, clip: &Path, ctx: &egui::Context) {
+    let picked = if app.gallery.picked.contains(clip) {
+        std::mem::take(&mut app.gallery.picked)
+            .into_iter()
+            .collect()
+    } else {
+        vec![clip.to_path_buf()]
+    };
+    let dirs = library_dirs(app);
+    app.settings.addon.press_on(h, picked, dirs, ctx);
+}
+
+/// The bar over the library while clips are picked.
+#[cfg(windows)]
+fn picked_bar(app: &mut ScApp, ui: &mut Ui) {
+    let Some(h) = sender(app) else {
+        app.gallery.picked.clear();
+        return;
+    };
+    // Deleted or renamed clips drop out of the selection.
+    let clips = &app.gallery.clips;
+    app.gallery
+        .picked
+        .retain(|p| clips.iter().any(|c| &c.path == p));
+    let n = app.gallery.picked.len();
+    if n == 0 {
+        return;
+    }
+    if !ui.ctx().wants_keyboard_input() && ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+        app.gallery.picked.clear();
+        return;
+    }
+    let p = pal_ui(ui);
+    ui.add_space(10.0);
+    egui::Frame::none()
+        .fill(mix(p.card, p.accent, 0.18))
+        .rounding(Rounding::same(10.0))
+        .inner_margin(egui::Margin::symmetric(12.0, 8.0))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.horizontal(|ui| {
+                ui.label(
+                    RichText::new(format!("{n} selected"))
+                        .font(FontId::new(14.0, theme::semibold())),
+                );
+                if widgets::primary_button(ui, Some(icon::SHARE), &h.button.label).clicked() {
+                    if let Some(first) = app.gallery.picked.iter().next().cloned() {
+                        send(app, &h, &first, ui.ctx());
+                    }
+                }
+                if widgets::quiet_button(ui, None, "Clear").clicked() {
+                    app.gallery.picked.clear();
+                }
+            });
+        });
 }
 
 fn card(app: &mut ScApp, ui: &mut Ui, clip: &Clip, w: f32, by: GroupBy) {
@@ -1189,8 +1291,18 @@ fn card(app: &mut ScApp, ui: &mut Ui, clip: &Clip, w: f32, by: GroupBy) {
         spot_card(app, ui, &clip.path, rect);
         resp.context_menu(|ui| clip_menu(app, ui, clip));
         let hovered = ui.rect_contains_pointer(rect);
+        // Selecting exists only while an add-on can do something with it.
+        let sender = sender(app);
+        let selected = app.gallery.picked.contains(&clip.path);
         if resp.clicked() {
-            play(app, &clip.path);
+            let holding = ui.input(|i| i.modifiers.command || i.modifiers.shift);
+            if sender.is_some() && (holding || !app.gallery.picked.is_empty()) {
+                if !app.gallery.picked.remove(&clip.path) {
+                    app.gallery.picked.insert(clip.path.clone());
+                }
+            } else {
+                play(app, &clip.path);
+            }
         }
 
         let badge = if app.library.is_compressed(&clip.path) {
@@ -1234,6 +1346,25 @@ fn card(app: &mut ScApp, ui: &mut Ui, clip: &Clip, w: f32, by: GroupBy) {
             );
             ui.painter()
                 .galley(tag.center() - galley.size() / 2.0, galley, Color32::WHITE);
+        }
+
+        if selected {
+            ui.painter().rect_stroke(
+                rect.expand(2.0),
+                Rounding::same(12.0),
+                egui::Stroke::new(2.0_f32, p.accent),
+            );
+            let tick = rect.left_bottom() + vec2(19.0, -19.0);
+            ui.painter().circle_filled(tick, 11.0, p.accent);
+            if theme::has_icons(ui.ctx()) {
+                ui.painter().text(
+                    tick,
+                    Align2::CENTER_CENTER,
+                    "\u{E73E}",
+                    FontId::new(12.0, theme::icons()),
+                    theme::on_accent(&p),
+                );
+            }
         }
 
         if hovered {
@@ -1294,6 +1425,13 @@ fn card(app: &mut ScApp, ui: &mut Ui, clip: &Clip, w: f32, by: GroupBy) {
                         && widgets::icon_button(ui, icon::CUT, "Edit", "Edit", false).clicked()
                     {
                         app.goto(Screen::Edit(clip.path.clone()));
+                    }
+                    if let Some(h) = &sender {
+                        if widgets::icon_button(ui, icon::SHARE, "Send", &h.button.hint, false)
+                            .clicked()
+                        {
+                            send(app, h, &clip.path, ui.ctx());
+                        }
                     }
                 });
             });

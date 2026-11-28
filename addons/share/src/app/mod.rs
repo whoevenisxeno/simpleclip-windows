@@ -1,12 +1,15 @@
 //! The Clip sharing window.
 
 mod friends;
-mod help;
 mod hosted;
+mod hosting;
 pub mod inbox;
+mod library;
 mod modal;
-mod safety;
+mod picker;
+mod setup;
 mod shots;
+mod thumbs;
 mod vaultui;
 
 use crate::data::{self, Friend, Settings};
@@ -20,10 +23,6 @@ use std::sync::mpsc::Receiver;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-const IDLE_CLOSE: Duration = Duration::from_secs(2 * 3600);
-const RENEW_EVERY: Duration = Duration::from_secs((net::LEASE_SECS / 2) as u64);
-const SHIELD: &str = "\u{EA18}";
-const HELP: &str = "\u{E897}";
 /// How often to check whether SimpleClip's theme was changed.
 const THEME_CHECK: Duration = Duration::from_secs(3);
 
@@ -54,10 +53,9 @@ pub fn take<T>(slot: &mut Option<Slot<T>>) -> Option<T> {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Tab {
-    Friends,
     Vault,
-    Help,
-    Safety,
+    Friends,
+    Setup,
 }
 
 pub struct Conn {
@@ -72,15 +70,6 @@ pub struct Offer {
     pub size: u64,
 }
 
-#[derive(Default)]
-pub enum Router {
-    #[default]
-    Off,
-    Asking(Slot<Result<net::RouterPort, String>>),
-    Open(net::RouterPort, Instant),
-    Failed(String),
-}
-
 pub struct App {
     pub settings: Settings,
     pub node: Node,
@@ -92,23 +81,27 @@ pub struct App {
     pub offers: Vec<Offer>,
     pub shown: modal::Shown,
     pub dialog: Option<modal::Dialog>,
-    pub router: Router,
-    /// A router answer that will arrive after the port was already closed.
-    late: Option<Slot<Result<net::RouterPort, String>>>,
-    /// Closing the router rule in the background; true when it worked.
-    unmapping: Option<Slot<bool>>,
+    pub hosting: hosting::Hosting,
+    /// The way picked in the invite sheet.
+    pub invite_way: hosting::Way,
     pub wipe_on_exit: bool,
-    pub want_router: bool,
     pub addresses: Vec<(String, std::net::Ipv4Addr)>,
-    pub manual: String,
     pub target: String,
     pub connecting: Option<String>,
     pub share_paths: Vec<PathBuf>,
-    /// A clip handed over by a button in SimpleClip.
-    pub ready: Option<PathBuf>,
+    /// Clips from SimpleClip waiting on this page to be sent somewhere.
+    pub ready: Vec<PathBuf>,
+    /// Clips just sent over from SimpleClip: asks where they should go.
+    pub send: Option<Vec<PathBuf>>,
+    pub picker: Option<picker::Picker>,
+    pub thumbs: thumbs::Thumbs,
+    pub friend_views: std::collections::HashMap<u64, library::View>,
+    pub local_tags: Option<(Instant, crate::media::Library)>,
+    pub copied: Option<Instant>,
+    came_from_clips: bool,
     pub notes: Vec<(bool, String)>,
     pub vault: vaultui::VaultState,
-    pub help: help::HelpState,
+    pub help: setup::HelpState,
     /// Set when we are a page inside SimpleClip.
     host: Option<hosted::Host>,
     idle_since: Instant,
@@ -148,17 +141,21 @@ impl App {
             offers: Vec::new(),
             shown: Default::default(),
             dialog: None,
-            router: Router::Off,
-            late: None,
-            unmapping: None,
+            hosting: Default::default(),
+            invite_way: Default::default(),
             wipe_on_exit: false,
-            want_router: false,
             addresses: net::local_addresses(),
-            manual: String::new(),
             target: String::new(),
             connecting: None,
             share_paths: Vec::new(),
-            ready: None,
+            ready: Vec::new(),
+            send: None,
+            picker: None,
+            thumbs: thumbs::Thumbs::new(ctx.clone()),
+            friend_views: Default::default(),
+            local_tags: None,
+            copied: None,
+            came_from_clips: false,
             notes: Vec::new(),
             vault: Default::default(),
             help: Default::default(),
@@ -175,6 +172,10 @@ impl App {
             // A crash may have left a port open on the router.
             app.unmap(ctx);
             app.vault.restore(&app.settings, ctx);
+            // With a vault, that is what you came for.
+            if app.settings.vault.is_some() {
+                app.tab = Tab::Vault;
+            }
         }
         Ok(app)
     }
@@ -193,41 +194,6 @@ impl App {
         self.node.set_policy(self.settings.policy());
         if let Err(e) = data::save(&self.settings) {
             self.note(false, e);
-        }
-    }
-
-    pub fn open_port(&mut self, ctx: &egui::Context, with_router: bool) {
-        self.addresses = net::local_addresses();
-        let port = match self
-            .node
-            .open(std::net::Ipv4Addr::UNSPECIFIED, self.settings.port())
-        {
-            Ok(p) => p,
-            Err(e) => return self.note(false, e),
-        };
-        self.idle_since = Instant::now();
-        if with_router {
-            // Written down first, so it gets cleaned up whatever happens next.
-            self.settings.mapped_port = Some(port);
-            self.store();
-            self.router = Router::Asking(background(ctx, move || net::open_router(port)));
-        }
-    }
-
-    pub fn close_port(&mut self, ctx: &egui::Context) {
-        self.node.close();
-        self.requests.clear();
-        match std::mem::take(&mut self.router) {
-            Router::Asking(slot) => self.late = Some(slot),
-            _ => self.unmap(ctx),
-        }
-    }
-
-    /// Removes our router rule. It stays written down until that works, so
-    /// quitting, the next start or an uninstall can try again.
-    fn unmap(&mut self, ctx: &egui::Context) {
-        if let Some(port) = self.settings.mapped_port {
-            self.unmapping = Some(background(ctx, move || net::close_router(port).is_ok()));
         }
     }
 
@@ -274,12 +240,34 @@ impl App {
         self.node.set_shares(&self.share_paths);
     }
 
-    pub fn pick_clips(&self) -> Vec<PathBuf> {
+    pub fn browse_files(&self) -> Vec<PathBuf> {
         let mut d = rfd::FileDialog::new().add_filter("Clips and screenshots", safe::MEDIA);
         if let Some(dir) = self.settings.clips_dirs.first() {
             d = d.set_directory(dir);
         }
         d.pick_files().unwrap_or_default()
+    }
+
+    pub fn shots_off(&self) -> bool {
+        self.shots.is_none()
+    }
+
+    /// Asks SimpleClip to do something. False when we are not its page.
+    pub fn ask_host(&self, request: serde_json::Value) -> bool {
+        match &self.host {
+            Some(host) => {
+                host.ask(request);
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// Goes back to where you were choosing clips.
+    pub fn back_to_clips(&mut self) {
+        if std::mem::take(&mut self.came_from_clips) {
+            self.ask_host(serde_json::json!({ "do": "back" }));
+        }
     }
 
     fn poll_events(&mut self, ctx: &egui::Context) {
@@ -360,51 +348,13 @@ impl App {
     }
 
     /// A message in SimpleClip, for when our page is not the one on screen.
+    pub fn tell(&self, text: &str) {
+        self.tell_host(text);
+    }
+
     fn tell_host(&self, text: &str) {
         if let Some(host) = self.host.as_ref().filter(|h| !h.on_screen()) {
             host.toast(text, false);
-        }
-    }
-
-    fn poll_router(&mut self, ctx: &egui::Context) {
-        if let Some(answer) = take(&mut self.late) {
-            if answer.is_ok() {
-                self.unmap(ctx);
-            }
-        }
-        if let Some(removed) = take(&mut self.unmapping) {
-            if removed && self.node.port().is_none() {
-                self.settings.mapped_port = None;
-                self.store();
-            }
-        }
-        let port = self.node.port();
-        match &mut self.router {
-            Router::Asking(slot) => {
-                let got = slot.lock().ok().and_then(|mut g| g.take());
-                match got {
-                    Some(Ok(r)) => self.router = Router::Open(r, Instant::now()),
-                    Some(Err(e)) => self.router = Router::Failed(e),
-                    None => {}
-                }
-            }
-            Router::Open(r, since) if !r.permanent && since.elapsed() >= RENEW_EVERY => {
-                if let Some(port) = port {
-                    self.router = Router::Asking(background(ctx, move || net::open_router(port)));
-                }
-            }
-            _ => {}
-        }
-        if port.is_some() {
-            if !self.conns.is_empty() || !self.requests.is_empty() {
-                self.idle_since = Instant::now();
-            } else if self.idle_since.elapsed() >= IDLE_CLOSE {
-                self.close_port(ctx);
-                self.note(
-                    false,
-                    "The port was closed after 2 hours with nobody connected",
-                );
-            }
         }
     }
 
@@ -418,13 +368,15 @@ impl App {
                 self.settings.clips_dirs = r.clips;
                 self.store();
             }
-            if let Some(clip) = r.clip {
-                self.ready = Some(clip);
+            let files: Vec<PathBuf> = r.picked.into_iter().filter(|p| p.is_file()).collect();
+            if !files.is_empty() {
+                self.send = Some(files);
+                self.picker = None;
+                self.vault.details = None;
+                self.came_from_clips = self.is_page();
             }
-            match r.action.as_str() {
-                "vault" => self.tab = Tab::Vault,
-                "friend" => self.tab = Tab::Friends,
-                _ => {}
+            if r.action == "vault" {
+                self.tab = Tab::Vault;
             }
             ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
             ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
@@ -443,14 +395,20 @@ impl App {
             return;
         }
         match self.tab {
+            // With a friend there, a drop means send; otherwise share.
+            Tab::Friends if self.conns.iter().any(|c| c.verified) => self.send = Some(files),
             Tab::Friends => self.add_shares(files),
             Tab::Vault => self.ask_upload(files),
-            Tab::Help | Tab::Safety => {}
+            Tab::Setup => {}
         }
     }
 
     fn blocked_by_dialog(&self) -> bool {
-        self.dialog.is_some() || !self.requests.is_empty() || !self.offers.is_empty()
+        self.dialog.is_some()
+            || self.send.is_some()
+            || self.vault.details.is_some()
+            || !self.requests.is_empty()
+            || !self.offers.is_empty()
     }
 
     fn follow_theme(&mut self, ctx: &egui::Context) {
@@ -488,13 +446,13 @@ impl App {
         ui.spacing_mut().item_spacing.y = 4.0;
         let friends = (!self.conns.is_empty()).then(|| self.conns.len().to_string());
         for (tab, glyph, label, badge) in [
-            (Tab::Friends, icon::SHARE, "Friends", friends),
             (Tab::Vault, icon::FOLDER, "Vault", None),
-            (Tab::Help, HELP, "Setup & help", None),
-            (Tab::Safety, SHIELD, "Safety", None),
+            (Tab::Friends, icon::SHARE, "Friends", friends),
+            (Tab::Setup, icon::SETTINGS, "Setup", None),
         ] {
             if widgets::nav_item(ui, glyph, label, self.tab == tab, badge.as_deref()).clicked() {
                 self.tab = tab;
+                self.picker = None;
             }
         }
         const FOOT: f32 = 100.0;
@@ -546,7 +504,8 @@ impl App {
         self.host.is_some()
     }
 
-    /// The top of the page inside SimpleClip: a title, tabs and the port state.
+    /// The top of the page inside SimpleClip: title, tabs and the sharing
+    /// state on one line.
     fn page_header(&mut self, ui: &mut egui::Ui) {
         let p = pal_ui(ui);
         ui.horizontal(|ui| {
@@ -555,42 +514,43 @@ impl App {
                     .font(FontId::new(30.0, theme::semibold()))
                     .color(p.text),
             );
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if self.node.port().is_some()
-                    && widgets::quiet_button(ui, None, "Close port").clicked()
-                {
-                    let ctx = ui.ctx().clone();
-                    self.close_port(&ctx);
-                }
-                let (color, word) = match self.node.port() {
-                    Some(port) => (p.orange, format!("Port {port} is open")),
-                    None => (p.green, "Port closed".to_string()),
-                };
-                ui.label(RichText::new(word).size(13.0).color(p.text_2));
-                widgets::dot(ui, color);
-            });
+            ui.add_space(14.0);
+            let mut tab = self.tab;
+            let options = [
+                (Tab::Vault, "Vault"),
+                (Tab::Friends, "Friends"),
+                (Tab::Setup, "Setup"),
+            ];
+            if widgets::segmented(ui, &mut tab, &options) {
+                self.tab = tab;
+                self.picker = None;
+            }
+            if self.node.port().is_some() {
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if widgets::quiet_button(ui, None, "Turn off").clicked() {
+                        let ctx = ui.ctx().clone();
+                        self.stop_hosting(&ctx);
+                    }
+                    ui.label(
+                        RichText::new("Friends can connect")
+                            .size(13.0)
+                            .color(p.text_2),
+                    );
+                    widgets::dot(ui, p.orange);
+                });
+            }
         });
-        ui.label(RichText::new("Send clips to friends, or keep them in a vault.").color(p.text_2));
-        ui.add_space(8.0);
-        let mut tab = self.tab;
-        let options = [
-            (Tab::Friends, "Friends"),
-            (Tab::Vault, "Vault"),
-            (Tab::Help, "Setup & help"),
-            (Tab::Safety, "Safety"),
-        ];
-        if widgets::segmented(ui, &mut tab, &options) {
-            self.tab = tab;
-        }
         ui.add_space(14.0);
     }
 
     fn page_body(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        if self.picker.is_some() {
+            return picker::show(self, ui);
+        }
         match self.tab {
-            Tab::Friends => friends::show(self, ui, ctx),
             Tab::Vault => vaultui::show(self, ui, ctx),
-            Tab::Help => help::show(self, ui, ctx),
-            Tab::Safety => safety::show(self, ui),
+            Tab::Friends => friends::show(self, ui, ctx),
+            Tab::Setup => setup::show(self, ui, ctx),
         }
     }
 
@@ -630,11 +590,12 @@ impl App {
         if self.settings.terms < data::TERMS {
             egui::CentralPanel::default()
                 .frame(page)
-                .show(ctx, |ui| safety::first_run(self, ui, ctx));
+                .show(ctx, |ui| setup::first_run(self, ui, ctx));
             return;
         }
         let free = !self.blocked_by_dialog();
         if self.is_page() {
+            picker::footer(self, ctx, free);
             self.activity(ctx, free);
             egui::CentralPanel::default()
                 .frame(egui::Frame::none().fill(p.bg))
@@ -645,7 +606,8 @@ impl App {
                             .show(ui, |ui| {
                                 // The same column SimpleClip uses for its own pages.
                                 let avail = ui.available_width();
-                                let content = avail.min(980.0) - 56.0;
+                                // Wider than SimpleClip's column: a library wants room.
+                                let content = avail.min(1100.0) - 56.0;
                                 let side = ((avail - content) / 2.0).max(28.0);
                                 ui.horizontal_top(|ui| {
                                     ui.add_space(side);
@@ -674,6 +636,7 @@ impl App {
             .show(ctx, |ui| {
                 ui.add_enabled_ui(free, |ui| self.sidebar(ui));
             });
+        picker::footer(self, ctx, free);
         self.activity(ctx, free);
         egui::CentralPanel::default().frame(page).show(ctx, |ui| {
             ui.add_enabled_ui(free, |ui| {
@@ -726,13 +689,15 @@ impl eframe::App for App {
     fn update(&mut self, ctx: &egui::Context, _: &mut eframe::Frame) {
         if self.shots.is_none() {
             self.poll_events(ctx);
-            self.poll_router(ctx);
+            self.poll_hosting(ctx);
             self.poll_inbox(ctx);
             vaultui::poll(self, ctx);
             self.dropped(ctx);
         }
         if self.shots.is_none() {
             self.follow_theme(ctx);
+            self.thumbs.client = self.vault.client();
+            self.thumbs.poll();
         }
         if let Some(mut host) = self.host.take() {
             host.step(ctx);
@@ -756,6 +721,8 @@ impl eframe::App for App {
 
     fn on_exit(&mut self, _: Option<&eframe::glow::Context>) {
         self.vault.stop_all();
+        // Ends the tunnel's program with us.
+        self.hosting.cloud = hosting::Cloud::Off;
         self.node.close();
         self.node.disconnect_all();
         if let Some(port) = self.settings.mapped_port.take() {

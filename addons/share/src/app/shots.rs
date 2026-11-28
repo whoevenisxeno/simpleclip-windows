@@ -1,24 +1,35 @@
 //! Test mode: with SC_SHARE_SHOT=<folder>, walk the screens with made-up data,
 //! save a picture of each and quit. Nothing real is read, saved or opened.
 
+use super::hosting::Way;
+use super::library::{Group, View};
 use super::modal::Dialog;
+use super::picker::{item_of, Picker, Target};
+use super::thumbs::Source;
 use super::{App, Conn, Tab};
+use crate::media::{LocalClip, Tag};
 use crate::p2p::Peer;
-use crate::vault::{Entry, Info};
-use eframe::egui;
+use crate::vault::{Entry, Info, Meta};
+use eframe::egui::{self, Color32};
 use std::path::PathBuf;
-use std::time::Instant;
+use std::time::{Duration, Instant, SystemTime};
 
 const SCREENS: &[&str] = &[
     "welcome",
-    "friends",
-    "open-port",
-    "request",
     "vault",
-    "help",
-    "safety",
+    "vault-list",
+    "vault-selected",
+    "vault-games",
+    "vault-details",
+    "picker",
+    "send",
+    "friends",
+    "invite",
+    "connected",
+    "request",
+    "setup",
 ];
-const SETTLE: u32 = 8;
+const SETTLE: u32 = 10;
 
 pub struct Shots {
     out: PathBuf,
@@ -36,6 +47,190 @@ fn demo_peer() -> Peer {
     }
 }
 
+/// A made-up picture, so previews have something to show.
+fn gradient(a: [u8; 3], b: [u8; 3]) -> egui::ColorImage {
+    let (w, h) = (320usize, 180usize);
+    let pixels = (0..w * h)
+        .map(|i| {
+            let t = ((i % w) as f32 / w as f32 + (i / w) as f32 / h as f32) / 2.0;
+            let mix = |x: u8, y: u8| (x as f32 + (y as f32 - x as f32) * t) as u8;
+            Color32::from_rgb(mix(a[0], b[0]), mix(a[1], b[1]), mix(a[2], b[2]))
+        })
+        .collect();
+    egui::ColorImage {
+        size: [w, h],
+        pixels,
+    }
+}
+
+const LOOKS: [([u8; 3], [u8; 3]); 5] = [
+    ([66, 40, 92], [255, 74, 94]),
+    ([16, 12, 44], [36, 196, 216]),
+    ([240, 150, 70], [14, 32, 40]),
+    ([228, 96, 66], [34, 36, 38]),
+    ([36, 110, 80], [20, 22, 48]),
+];
+
+fn ago(hours: u64) -> SystemTime {
+    SystemTime::now() - Duration::from_secs(hours * 3600)
+}
+
+fn tag(name: &str, color: [u8; 3]) -> Tag {
+    Tag {
+        name: name.into(),
+        color,
+    }
+}
+
+fn demo_vault(app: &mut App) {
+    let info = Info {
+        name: "Friends vault".into(),
+        user: "player".into(),
+        role: "member".into(),
+        quota: 100_000_000_000,
+        used: 23_400_000_000,
+        user_used: 4_100_000_000,
+        trash_days: 7,
+        ..Default::default()
+    };
+    let clip = |path: &str,
+                owner: &str,
+                size: u64,
+                n: usize,
+                game: &str,
+                hours: u64,
+                tags: Vec<Tag>,
+                note: &str,
+                mine: bool| Entry {
+        name: path.rsplit('/').next().unwrap_or(path).into(),
+        path: path.into(),
+        owner: owner.into(),
+        size,
+        added: crate::media::unix_secs(ago(hours)),
+        sha: format!("{n}").repeat(64),
+        thumb: true,
+        meta: Meta {
+            game: game.into(),
+            tags,
+            note: note.into(),
+            taken: crate::media::unix_secs(ago(hours)),
+        },
+        can_change: mine,
+        dir: false,
+    };
+    let folder = |path: &str, owner: &str| Entry {
+        name: path.into(),
+        path: path.into(),
+        owner: owner.into(),
+        dir: true,
+        ..Default::default()
+    };
+    let clutch = tag("Clutch", [48, 209, 88]);
+    let funny = tag("Funny", [255, 214, 10]);
+    app.vault.demo(
+        info,
+        vec![
+            folder("Best of November", "alex"),
+            folder("Tournament", "player"),
+            clip(
+                "sc-valorant-20261127-201500.mp4",
+                "player",
+                48_000_000,
+                1,
+                "Valorant",
+                2,
+                vec![clutch.clone(), funny.clone()],
+                "1v3 on B site",
+                true,
+            ),
+            clip(
+                "sc-apex-20261127-183000.mp4",
+                "alex",
+                61_500_000,
+                2,
+                "Apex",
+                4,
+                vec![],
+                "",
+                false,
+            ),
+            clip(
+                "triple kill from the roof.mp4",
+                "sam",
+                33_000_000,
+                3,
+                "Rainbowsix",
+                27,
+                vec![funny],
+                "",
+                false,
+            ),
+            clip(
+                "sc-rainbowsix-20261125-220100.mp4",
+                "player",
+                27_400_000,
+                4,
+                "Rainbowsix",
+                70,
+                vec![clutch.clone()],
+                "",
+                true,
+            ),
+            clip(
+                "Best of November/ace.mp4",
+                "alex",
+                52_000_000,
+                5,
+                "Valorant",
+                90,
+                vec![clutch],
+                "",
+                false,
+            ),
+        ],
+    );
+    for (n, look) in LOOKS.iter().enumerate() {
+        let source = Source::Vault {
+            sha: format!("{}", n + 1).repeat(64),
+            path: String::new(),
+        };
+        app.thumbs.put(&source, gradient(look.0, look.1));
+    }
+}
+
+fn demo_local(app: &mut App) -> Vec<LocalClip> {
+    (0..5)
+        .map(|n| {
+            let path = PathBuf::from(format!("sample-{n}.mp4"));
+            app.thumbs.put(
+                &Source::Local(path.clone()),
+                gradient(LOOKS[n].1, LOOKS[n].0),
+            );
+            LocalClip {
+                path,
+                name: format!(
+                    "sc-{}-2026112{}-1{}1500.mp4",
+                    ["valorant", "apex", "rainbowsix", "valorant", "apex"][n],
+                    7 - n / 2,
+                    n
+                ),
+                game: ["Valorant", "Apex", "Rainbowsix", "Valorant", "Apex"][n].into(),
+                taken: ago(1 + n as u64 * 13),
+                bytes: 20_000_000 + n as u64 * 7_000_000,
+                is_image: false,
+                folder: String::new(),
+                tags: if n == 0 {
+                    vec![tag("Clutch", [48, 209, 88])]
+                } else {
+                    vec![]
+                },
+                note: String::new(),
+                edited: n == 3,
+            }
+        })
+        .collect()
+}
+
 fn set_up(app: &mut App, name: &str) {
     app.settings = Default::default();
     app.settings.name = "Player".into();
@@ -47,50 +242,73 @@ fn set_up(app: &mut App, name: &str) {
     };
     app.addresses = vec![("Ethernet".into(), "192.0.2.10".parse().expect("fixed"))];
     app.dialog = None;
+    app.send = None;
+    app.picker = None;
     app.requests.clear();
     app.conns.clear();
-    app.tab = Tab::Friends;
     app.notes.clear();
+    app.tab = Tab::Friends;
+    demo_vault(app);
+    // Dated in the future so it is never read again: the real library, with
+    // the person's own bookmarks, must not appear in a picture.
+    let made_up = crate::media::Library::parse(
+        r#"{"bookmarks":[{"id":1,"name":"Clutch","color":[48,209,88]},{"id":2,"name":"Funny","color":[255,214,10]},{"id":3,"name":"Fail","color":[255,69,58]}]}"#,
+    );
+    app.local_tags = Some((Instant::now() + Duration::from_secs(3600), made_up));
+    app.vault.details = None;
+    app.vault.view = View::new(Group::Folder);
+    if name.starts_with("vault") || name == "picker" || name == "send" {
+        app.tab = Tab::Vault;
+    }
     match name {
-        "friends" => app.conns.push(Conn {
+        "vault-list" => app.vault.view.list = true,
+        "vault-selected" => {
+            app.vault
+                .view
+                .selected
+                .insert("sc-valorant-20261127-201500.mp4".into());
+            app.vault
+                .view
+                .selected
+                .insert("sc-rainbowsix-20261125-220100.mp4".into());
+        }
+        "vault-games" => app.vault.view.group = Group::Game,
+        "vault-details" => app.vault.open_details("sc-valorant-20261127-201500.mp4"),
+        "picker" => {
+            let local = demo_local(app);
+            let mut view = View::new(Group::Date);
+            view.selected.extend(
+                local
+                    .iter()
+                    .take(2)
+                    .map(|c| c.path.to_string_lossy().into_owned()),
+            );
+            app.picker = Some(Picker {
+                target: Target::Vault("shared".into()),
+                items: local.iter().map(item_of).collect(),
+                view,
+            });
+        }
+        "send" => {
+            app.conns.push(Conn {
+                peer: demo_peer(),
+                verified: true,
+            });
+            app.send = Some(vec![
+                "sc-valorant-20261127-201500.mp4".into(),
+                "my ace.mp4".into(),
+            ]);
+        }
+        "invite" => {
+            app.invite_way = Way::Tunnel;
+            app.dialog = Some(Dialog::Invite);
+        }
+        "connected" => app.conns.push(Conn {
             peer: demo_peer(),
             verified: true,
         }),
-        "open-port" => {
-            app.want_router = true;
-            app.dialog = Some(Dialog::OpenPort);
-        }
         "request" => app.requests.push((demo_peer(), Instant::now())),
-        "vault" => {
-            app.tab = Tab::Vault;
-            let info = Info {
-                name: "Friends vault".into(),
-                user: "player".into(),
-                role: "member".into(),
-                quota: 100_000_000_000,
-                used: 23_400_000_000,
-                user_used: 4_100_000_000,
-                trash_days: 7,
-                ..Default::default()
-            };
-            let entry = |name: &str, dir: bool, owner: &str, size: u64, can_change: bool| Entry {
-                name: name.into(),
-                dir,
-                owner: owner.into(),
-                size,
-                can_change,
-            };
-            app.vault.demo(
-                info,
-                vec![
-                    entry("best of november", true, "alex", 0, false),
-                    entry("sample-ace.mp4", false, "player", 48_000_000, true),
-                    entry("sample-clutch.mp4", false, "alex", 61_500_000, false),
-                ],
-            );
-        }
-        "help" => app.tab = Tab::Help,
-        "safety" => app.tab = Tab::Safety,
+        "setup" => app.tab = Tab::Setup,
         _ => {}
     }
 }

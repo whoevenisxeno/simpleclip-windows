@@ -70,6 +70,22 @@ or for any other damage.
   delete it in Windows Security if you don't want it.
 - Behind carrier-grade NAT (CGNAT), friends on the internet cannot reach you.
 
+## Cloudflare quick tunnels
+- The Noise encryption runs inside the tunnel, so **Cloudflare cannot read your
+  clips or messages**. It does see that you are connected, when, how much, and
+  both IP addresses. Its terms and privacy policy apply.
+- The invite code then holds only your key and the tunnel's address, not your
+  IP addresses. Only `trycloudflare.com` addresses are accepted from a code.
+- The tunnel is public: anyone who learns its address can knock. You still
+  approve each person. Behind a tunnel every guest looks like the same address,
+  so after a "no" all new requests wait a minute.
+- Your PC listens only to itself in this mode.
+- `cloudflared` is Cloudflare's program, not ours. It is downloaded once from
+  its official GitHub release over HTTPS and checked against the SHA-256 that
+  GitHub publishes, or a copy already on your PATH is used. It runs as you. It
+  is ended when sharing is turned off, and by Windows if the app crashes.
+- Quick tunnels are offered by Cloudflare for testing, with no uptime promise.
+
 ## Vault
 
 - **The server owner can see, copy, change and delete everything**, including
@@ -90,6 +106,11 @@ or for any other damage.
 - The vault limits file types, sizes, quotas, path names and wrong-key guesses.
   It is a small server for a few friends. It is not built to survive a
   determined denial-of-service attack.
+- Clips carry their note, bookmarks, game, date and a preview picture to the
+  vault, where the same people who can see the clip can see them. **Check your
+  notes before uploading.**
+- Vault clips you play, edit, compress or copy are downloaded to your PC and
+  stay there.
 - **A vault is not a backup.** Data can be lost.
 
 ## What is stored on your PC

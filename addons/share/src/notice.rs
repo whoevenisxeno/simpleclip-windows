@@ -38,6 +38,16 @@ unless you know why you need more. Allowing it can need an administrator.\n\
 • It stays open while you use other parts of SimpleClip. It closes when you press Close, when you \
 quit this window or SimpleClip, or after 2 hours with nobody connected.";
 
+pub const TUNNEL: &str = "Your friend reaches you through Cloudflare. The connection stays end-to-end encrypted, so \
+Cloudflare can't read what you send, but it sees that you're connected, when, how much, and both IP \
+addresses. Cloudflare's terms apply. Anyone who learns the tunnel's address can knock; nobody gets in \
+until you say yes. Quick tunnels have no uptime promise. The tunnel ends when you turn sharing off or \
+close SimpleClip.";
+
+pub const GET_CLOUDFLARED: &str = "This downloads Cloudflare's own program, cloudflared (about 60 MB), once, from its official \
+GitHub release, and checks it against the checksum GitHub publishes. It is kept in this add-on's data \
+folder and removed with the add-on.";
+
 pub const ROUTER: &str = "This asks your router (UPnP) to forward the port from the internet to this PC. \
 Anyone on the internet will be able to knock while it is open, and port scanners will find it. Leave it \
 off if your friend is on your home network or on a VPN such as Tailscale or Nebula. Your invite code will \

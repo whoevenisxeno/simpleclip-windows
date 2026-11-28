@@ -10,7 +10,9 @@ pub const FOLDER: &str = "host";
 /// Requests left over from while the app was closed are dropped.
 const STALE: Duration = Duration::from_secs(30);
 const PER_LOOK: usize = 20;
-const MAX_SIZE: u64 = 4096;
+const MAX_SIZE: u64 = 16 * 1024;
+const MAX_NOTE: usize = 2000;
+const MAX_TAGS: usize = 8;
 const MAX_TEXT: usize = 200;
 
 #[derive(Debug, Clone, PartialEq, Deserialize)]
@@ -26,8 +28,30 @@ pub enum Ask {
     Play { path: PathBuf },
     /// Looks for new clips.
     Rescan,
+    /// Opens a clip in the editor.
+    Edit { path: PathBuf },
+    /// Opens a clip's details, with everything that can be done to it.
+    Details { path: PathBuf },
+    /// Opens "Compress for Discord" for a clip.
+    Compress { path: PathBuf },
+    /// Gives a clip the add-on brought in its note and bookmarks.
+    Annotate {
+        path: PathBuf,
+        #[serde(default)]
+        note: String,
+        #[serde(default)]
+        tags: Vec<Tag>,
+    },
     /// Opens the add-on's own page.
     OpenPage,
+    /// Returns to the screen the person was on before the page opened.
+    Back,
+}
+
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+pub struct Tag {
+    pub name: String,
+    pub color: [u8; 3],
 }
 
 fn media(path: &Path) -> bool {
@@ -47,8 +71,34 @@ pub fn parse(text: &str) -> Option<Ask> {
                 .collect();
             (!text.trim().is_empty()).then_some(Ask::Toast { text, warn })
         }
-        Ask::Play { path } => (media(&path) && path.is_file()).then_some(Ask::Play { path }),
-        other => Some(other),
+        Ask::Annotate {
+            path,
+            note,
+            mut tags,
+        } => {
+            tags.truncate(MAX_TAGS);
+            for tag in &mut tags {
+                tag.name = tag
+                    .name
+                    .chars()
+                    .filter(|c| !c.is_control())
+                    .take(30)
+                    .collect();
+            }
+            tags.retain(|t| !t.name.trim().is_empty());
+            let note = note.chars().take(MAX_NOTE).collect();
+            (media(&path) && path.is_file()).then_some(Ask::Annotate { path, note, tags })
+        }
+        ask => {
+            let usable = match &ask {
+                Ask::Play { path }
+                | Ask::Edit { path }
+                | Ask::Details { path }
+                | Ask::Compress { path } => media(path) && path.is_file(),
+                _ => true,
+            };
+            usable.then_some(ask)
+        }
     }
 }
 
@@ -119,5 +169,10 @@ mod tests {
         assert!(matches!(parse(&long), Some(Ask::Toast { text, .. }) if text.len() == MAX_TEXT));
         assert_eq!(parse(r#"{"do":"toast","text":"  "}"#), None);
         assert_eq!(parse(r#"{"do":"open-page"}"#), Some(Ask::OpenPage));
+        assert_eq!(parse(r#"{"do":"back"}"#), Some(Ask::Back));
+        for what in ["edit", "details", "compress", "annotate"] {
+            let program = format!(r#"{{"do":"{what}","path":"C:/Windows/System32/cmd.exe"}}"#);
+            assert_eq!(parse(&program), None, "{what}");
+        }
     }
 }

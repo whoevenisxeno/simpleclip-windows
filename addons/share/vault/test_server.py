@@ -214,6 +214,76 @@ class VaultTest(unittest.TestCase):
                     self.call("root", "POST", "/v1/delete", {"path": f"shared/{saved}"})[0], 200, saved)
         self.assertEqual(self.names("ann", "shared"), [])
 
+    def post(self, who, path, body):
+        return self.call(who, "POST", path, body)[0]
+
+    def entries(self, who, route, path):
+        status, got = self.call(who, "GET", f"/v1/{route}?path={quote(path)}")
+        self.assertEqual(status, 200, got)
+        return got["entries"]
+
+    def test_notes_bookmarks_and_game_travel_with_a_clip(self):
+        meta = {"note": "1v3 on B\nclip it", "game": "Valorant", "taken": 1700000000,
+                "tags": [{"name": "Clutch", "color": [48, 209, 88]}, {"name": "x", "color": "red"}],
+                "evil": "dropped"}
+        body = {"folder": "shared", "name": "a.mp4", "size": len(CLIP),
+                "sha256": hashlib.sha256(CLIP).hexdigest(), "meta": meta}
+        upload_id = self.call("ann", "POST", "/v1/upload", body)[1]["id"]
+        self.assertEqual(self.call("ann", "PUT", f"/v1/upload/{upload_id}?offset=0", CLIP)[0], 200)
+        self.assertEqual(self.post("ann", f"/v1/upload/{upload_id}/finish", {}), 200)
+        got = self.entries("bob", "list", "shared")[0]["meta"]
+        self.assertEqual(got["tags"], [{"name": "Clutch", "color": [48, 209, 88]}])
+        self.assertEqual((got["game"], got["taken"], "evil" in got), ("Valorant", 1700000000, False))
+        self.assertEqual(self.post("bob", "/v1/meta", {"path": "shared/a.mp4", "meta": {}}), 403)
+        self.assertEqual(self.post("ann", "/v1/meta", {"path": "shared/a.mp4", "meta": {"note": "new"}}), 200)
+        self.assertEqual(self.entries("bob", "list", "shared")[0]["meta"], {"note": "new"})
+
+    def test_previews(self):
+        self.upload("ann", "shared", "a.mp4")
+        png = b"\x89PNG\r\n\x1a\n" + bytes(50)
+        url = "/v1/thumb?path=shared/a.mp4"
+        self.assertEqual(self.call("ann", "GET", url)[0], 404)
+        self.assertEqual(self.call("bob", "PUT", url, png)[0], 403)
+        self.assertEqual(self.call("ann", "PUT", url, b"<html>")[0], 415)
+        self.assertEqual(self.call("ann", "PUT", url, png + bytes(server.MAX_THUMB))[0], 413)
+        self.assertEqual(self.call("ann", "PUT", url, png)[0], 200)
+        self.assertEqual(self.call("eve", "GET", url), (200, png))
+        self.assertTrue(self.entries("bob", "list", "shared")[0]["thumb"])
+        self.upload("ann", "mine", "secret.mp4")
+        self.assertEqual(self.call("bob", "GET", "/v1/thumb?path=mine/secret.mp4")[0], 404)
+
+    def test_the_whole_tree_in_one_go(self):
+        self.post("ann", "/v1/mkdir", {"path": "shared/a"})
+        self.upload("ann", "shared/a", "deep.mp4")
+        self.upload("ann", "mine", "secret.mp4")
+        self.assertEqual([e["path"] for e in self.entries("bob", "all", "shared")], ["a", "a/deep.mp4"])
+        self.assertEqual(self.entries("bob", "all", "mine"), [])
+
+    def test_moving_between_folders_follows_the_same_rules(self):
+        self.post("ann", "/v1/mkdir", {"path": "shared/best"})
+        self.upload("ann", "shared", "a.mp4")
+        move = lambda who, path, folder: self.post(who, "/v1/move", {"path": path, "folder": folder})
+        self.assertEqual(move("bob", "shared/a.mp4", "shared/best"), 403)
+        self.assertEqual(move("ann", "shared/a.mp4", "shared/best"), 200)
+        self.assertEqual(self.names("bob", "shared/best"), ["a.mp4"])
+        self.assertEqual(move("ann", "shared/best", "shared/best"), 409)
+        self.assertEqual(move("ann", "shared/best/a.mp4", "mine"), 200)
+        self.assertEqual(self.names("bob", "shared/best"), [])
+        self.assertEqual(self.names("ann", "mine"), ["a.mp4"])
+        for folder in ("private/bob", "shared/..", "../x"):
+            self.assertIn(move("ann", "mine/a.mp4", folder), (400, 404))
+        self.assertEqual(move("eve", "shared/best", "shared"), 403)
+
+    def test_a_copy_belongs_to_whoever_made_it_and_uses_space(self):
+        self.upload("ann", "shared", "a.mp4")
+        copy = {"path": "shared/a.mp4", "folder": "mine"}
+        self.assertEqual(self.post("bob", "/v1/copy", copy), 200)
+        self.assertEqual(self.entries("bob", "list", "mine")[0]["owner"], "bob")
+        self.assertEqual(self.call("bob", "GET", "/v1/info")[1]["user_used"], len(CLIP))
+        self.config(quota_gb=0.0000001)
+        self.vault.config["quota_gb"] = 0.0000001
+        self.assertEqual(self.post("bob", "/v1/copy", copy), 507)
+
     def test_forwarded_address_is_trusted_only_from_loopback(self):
         for _ in range(server.FAIL_LIMIT):
             self.call("nobody", "GET", "/v1/info", headers={"CF-Connecting-IP": "203.0.113.5"})

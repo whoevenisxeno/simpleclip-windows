@@ -1,6 +1,7 @@
 //! The Windows client against the real vault server. Needs Python on PATH.
 
-use sc_share::vault::{parse_key, Client};
+use sc_share::media::Tag;
+use sc_share::vault::{parse_key, Client, Meta};
 use std::net::TcpListener;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -83,15 +84,42 @@ fn upload_browse_and_download_through_the_real_server() {
     std::fs::write(&clip, &bytes).unwrap();
 
     let go = AtomicBool::new(false);
+    let meta = Meta {
+        note: "line one\nline two".into(),
+        tags: vec![Tag {
+            name: "Clutch".into(),
+            color: [48, 209, 88],
+        }],
+        game: "Valorant".into(),
+        taken: 1_700_000_000,
+    };
     client.mkdir("shared/best of").unwrap();
     let mut seen = 0;
     let saved = client
-        .upload(&clip, "shared/best of", &go, &mut |done, _| seen = done)
+        .upload(&clip, "shared/best of", &meta, &go, &mut |done, _| {
+            seen = done
+        })
         .unwrap();
     assert_eq!(seen, bytes.len() as u64);
     let list = client.list("shared/best of").unwrap();
     assert_eq!(list.len(), 1);
     assert_eq!(list[0].name, saved);
+    assert_eq!(list[0].meta, meta);
+    assert!(!list[0].thumb && list[0].sha.len() == 64);
+    let inside = format!("shared/best of/{saved}");
+    let picture = b"\x89PNG\r\n\x1a\nnot much of a picture".to_vec();
+    client.put_thumb(&inside, &picture).unwrap();
+    assert_eq!(client.thumb(&inside).unwrap(), picture);
+    let tree = client.all("shared").unwrap();
+    assert!(tree
+        .iter()
+        .any(|e| e.path == format!("best of/{saved}") && e.thumb));
+    client.move_to(&inside, "mine").unwrap();
+    assert_eq!(client.list("mine").unwrap().len(), 1);
+    client
+        .copy_to(&format!("mine/{saved}"), "shared/best of")
+        .unwrap();
+    client.delete(&format!("mine/{saved}")).unwrap();
 
     let got = client
         .download(
@@ -115,7 +143,7 @@ fn upload_browse_and_download_through_the_real_server() {
     let stop = AtomicBool::new(true);
     assert_eq!(
         client
-            .upload(&clip, "shared", &stop, &mut |_, _| {})
+            .upload(&clip, "shared", &Meta::default(), &stop, &mut |_, _| {})
             .unwrap_err(),
         "cancelled"
     );

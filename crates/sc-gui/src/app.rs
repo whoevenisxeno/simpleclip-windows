@@ -67,6 +67,8 @@ pub struct ScApp {
     #[cfg(windows)]
     pages: crate::page::Pages,
     asks_read: Option<Instant>,
+    /// Where to return to when an add-on's page is done.
+    pub back_to: Option<Screen>,
 }
 
 #[derive(Default)]
@@ -240,6 +242,7 @@ impl ScApp {
             #[cfg(windows)]
             pages: Default::default(),
             asks_read: None,
+            back_to: None,
         };
         #[cfg(windows)]
         if app.shot.is_some() {
@@ -667,6 +670,31 @@ impl ScApp {
                     }
                     Ask::Play { path } => screens::gallery::play(self, &path),
                     Ask::Rescan => self.gallery.rescan(),
+                    Ask::Edit { path } => {
+                        if self.screen != Screen::Wizard && !is_picture(&path) {
+                            self.goto(Screen::Edit(path));
+                        }
+                    }
+                    Ask::Details { path } => {
+                        if self.screen != Screen::Wizard {
+                            self.goto(Screen::Gallery);
+                            self.gallery.rescan();
+                            self.sheet.open_clip(path);
+                        }
+                    }
+                    Ask::Compress { path } => {
+                        if self.screen != Screen::Wizard && !is_picture(&path) {
+                            self.goto(Screen::Gallery);
+                            self.gallery.rescan();
+                            self.share = Some(screens::share::ShareState::choosing(path));
+                        }
+                    }
+                    Ask::Annotate { path, note, tags } => self.annotate(&path, &note, &tags),
+                    Ask::Back => {
+                        if let Some(screen) = self.back_to.take() {
+                            self.goto(screen);
+                        }
+                    }
                     Ask::OpenPage => {
                         let has_page = self.settings.addon.pages().iter().any(|p| p.addon == id);
                         if has_page && self.screen != Screen::Wizard {
@@ -674,6 +702,30 @@ impl ScApp {
                         }
                     }
                 }
+            }
+        }
+    }
+
+    /// A note and bookmarks for a clip an add-on brought in. What you have
+    /// already written on a clip is never replaced.
+    #[cfg(windows)]
+    fn annotate(&mut self, path: &std::path::Path, note: &str, tags: &[crate::hostapi::Tag]) {
+        if self.library.meta(path).is_some() {
+            return;
+        }
+        if !note.trim().is_empty() {
+            self.library.set_note(path, note);
+        }
+        for tag in tags {
+            let known = self
+                .library
+                .bookmarks
+                .iter()
+                .find(|b| b.name.eq_ignore_ascii_case(&tag.name))
+                .map(|b| b.id);
+            let id = known.unwrap_or_else(|| self.library.add_bookmark(&tag.name, tag.color));
+            if !self.library.bookmarks_of(path).iter().any(|b| b.id == id) {
+                self.library.toggle_bookmark(path, id);
             }
         }
     }
@@ -791,6 +843,15 @@ struct Shot {
 
 const TAGS_EVERY: Duration = Duration::from_secs(2);
 const ASKS_EVERY: Duration = Duration::from_millis(700);
+
+#[cfg(windows)]
+fn is_picture(path: &std::path::Path) -> bool {
+    path.extension().and_then(|e| e.to_str()).is_some_and(|e| {
+        ["png", "jpg", "jpeg"]
+            .iter()
+            .any(|p| e.eq_ignore_ascii_case(p))
+    })
+}
 
 const SHOT_PLAN: &[(&str, bool)] = &[
     ("home", true),

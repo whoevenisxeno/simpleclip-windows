@@ -1,13 +1,15 @@
-//! The questions that must be answered before anything risky happens.
+//! Sheets that open over the page: the questions that must be answered before
+//! anything risky happens, the send sheet and a vault clip's details.
 
-use super::vaultui::{self, Task};
-use super::{file_label, App};
-use crate::look::theme::{self, pal, pal_ui};
+use super::hosting::Way;
+use super::picker::Target;
+use super::{file_label, vaultui, App};
+use crate::look::theme::{self, icon, pal, pal_ui};
 use crate::look::widgets::{
     button_if, primary_button, quiet_button, small, warning as warn_box, Tone,
 };
 use crate::p2p::Peer;
-use crate::{notice, safe, wire};
+use crate::{notice, safe, tunnel, wire};
 use eframe::egui::{self, FontId, RichText};
 use std::net::SocketAddr;
 use std::path::PathBuf;
@@ -21,10 +23,10 @@ const THINK: Duration = Duration::from_millis(1500);
 /// count: a question that has just replaced another must not take the second
 /// click meant for the first one.
 #[derive(Default)]
-pub struct Shown(Option<((u64, u64), std::time::Instant)>);
+pub struct Shown(Option<((u64, u64), Instant)>);
 
 impl Shown {
-    pub fn long_enough(&mut self, question: (u64, u64), now: std::time::Instant) -> bool {
+    pub fn long_enough(&mut self, question: (u64, u64), now: Instant) -> bool {
         match self.0 {
             Some((q, since)) if q == question => now.duration_since(since) >= THINK,
             _ => {
@@ -40,7 +42,7 @@ impl Shown {
 }
 
 pub enum Dialog {
-    OpenPort,
+    Invite,
     TypedAddress(Vec<SocketAddr>),
     JoinVault {
         url: String,
@@ -51,9 +53,9 @@ pub enum Dialog {
         folder: String,
     },
     DeleteInVault {
-        path: String,
-        name: String,
-        folder: bool,
+        paths: Vec<String>,
+        folders: bool,
+        skipped: usize,
     },
     Rename {
         path: String,
@@ -63,11 +65,12 @@ pub enum Dialog {
         parent: String,
         name: String,
     },
+    ForgetVault,
     WipeData,
 }
 
 /// A dialog in the style of SimpleClip's sheets.
-fn frame(ctx: &egui::Context, title: &str, body: impl FnOnce(&mut egui::Ui)) {
+fn frame(ctx: &egui::Context, title: &str, width: f32, body: impl FnOnce(&mut egui::Ui)) {
     let p = pal(ctx);
     let screen = ctx.screen_rect();
     egui::Area::new("shade".into())
@@ -81,12 +84,13 @@ fn frame(ctx: &egui::Context, title: &str, body: impl FnOnce(&mut egui::Ui)) {
             );
             ui.allocate_rect(screen, egui::Sense::click_and_drag());
         });
-    egui::Window::new(title)
+    egui::Window::new("sheet")
         .title_bar(false)
         .collapsible(false)
         .resizable(false)
         .order(egui::Order::Foreground)
         .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+        .max_height(screen.height() - 40.0)
         .frame(
             egui::Frame::none()
                 .fill(p.card)
@@ -96,14 +100,26 @@ fn frame(ctx: &egui::Context, title: &str, body: impl FnOnce(&mut egui::Ui)) {
                 .inner_margin(egui::Margin::same(22.0)),
         )
         .show(ctx, |ui| {
-            ui.set_width(460.0);
-            ui.label(
-                RichText::new(title)
-                    .font(FontId::new(20.0, theme::semibold()))
-                    .color(p.text),
-            );
-            ui.add_space(4.0);
-            body(ui);
+            let width = width.min(screen.width() - 60.0);
+            ui.set_width(width);
+            // A sheet grows to its contents, and only scrolls once it would
+            // not fit on screen.
+            let tallest = screen.height() - 90.0;
+            egui::ScrollArea::vertical()
+                .max_height(tallest)
+                .min_scrolled_height(tallest)
+                .show(ui, |ui| {
+                    ui.set_width(width);
+                    if !title.is_empty() {
+                        ui.label(
+                            RichText::new(title)
+                                .font(FontId::new(20.0, theme::semibold()))
+                                .color(p.text),
+                        );
+                        ui.add_space(4.0);
+                    }
+                    body(ui);
+                });
         });
 }
 
@@ -113,6 +129,7 @@ fn warn(ui: &mut egui::Ui, text: &str) {
 }
 
 pub fn show(app: &mut App, ctx: &egui::Context) {
+    // Someone knocking comes before anything else.
     if let Some((peer, _)) = app.requests.first().cloned() {
         let awake = app.shown.long_enough((peer.session, 0), Instant::now());
         return request(app, ctx, &peer, awake);
@@ -122,36 +139,106 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
         return offer(app, ctx, awake);
     }
     app.shown.nothing();
+    if app.dialog.is_some() {
+        return question(app, ctx);
+    }
+    if app.send.is_some() {
+        return send_sheet(app, ctx);
+    }
+    if app.vault.details.is_some() {
+        frame(ctx, "", 720.0, |ui| vaultui::details_sheet(app, ui, ctx));
+    }
+}
+
+/// A choice in the invite sheet.
+fn choice(ui: &mut egui::Ui, on: bool, title: &str, text: &str) -> bool {
+    let p = pal_ui(ui);
+    let response = egui::Frame::none()
+        .fill(if on {
+            theme::mix(p.card, p.accent, 0.16)
+        } else {
+            p.card_hi
+        })
+        .stroke(egui::Stroke::new(
+            1.0_f32,
+            if on { p.accent } else { p.line },
+        ))
+        .rounding(egui::Rounding::same(theme::radius::TILE))
+        .inner_margin(egui::Margin::symmetric(14.0, 10.0))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.spacing_mut().item_spacing.y = 2.0;
+            ui.label(
+                RichText::new(title)
+                    .font(FontId::new(14.5, theme::semibold()))
+                    .color(p.text),
+            );
+            small(ui, text);
+        })
+        .response
+        .interact(egui::Sense::click());
+    if response.hovered() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    response.clicked()
+}
+
+fn question(app: &mut App, ctx: &egui::Context) {
     let Some(mut dialog) = app.dialog.take() else {
         return;
     };
     let mut keep = true;
     match &mut dialog {
-        Dialog::OpenPort => frame(ctx, "Allow friends to connect?", |ui| {
-            small(ui, notice::OPEN_PORT);
-            ui.separator();
-            ui.checkbox(
-                &mut app.want_router,
-                "Also open the port on my router, for friends outside my network",
-            );
-            if app.want_router {
-                warn(ui, notice::ROUTER);
+        Dialog::Invite => {
+            frame(ctx, "How will your friend reach you?", 500.0, |ui| {
+                for (way, title, text) in [
+                (Way::Local, "Same network or VPN", "At home together, or on the same Tailscale, Nebula or WireGuard."),
+                (Way::Tunnel, "Over the internet, through Cloudflare", "A quick tunnel. No router setup. Works when your router can't open a port."),
+                (Way::Router, "Over the internet, through my router", "A direct connection. Your router has to support UPnP."),
+            ] {
+                if choice(ui, app.invite_way == way, title, text) {
+                    app.invite_way = way;
+                }
             }
-            ui.horizontal(|ui| {
-                if primary_button(ui, None, "Allow and open").clicked() {
-                    app.open_port(ctx, app.want_router);
-                    keep = false;
+                let needs_download = app.invite_way == Way::Tunnel && tunnel::find().is_none();
+                let summary = match app.invite_way {
+                Way::Local => "Opens a port on this PC. Nobody gets in until you say yes.",
+                Way::Router => "Opens your router to the internet and puts your public IP address in the code.",
+                Way::Tunnel => "Cloudflare carries the connection. It can't read what you send, but sees both IP addresses.",
+            };
+                warn(ui, summary);
+                if needs_download {
+                    small(ui, notice::GET_CLOUDFLARED);
                 }
-                if quiet_button(ui, None, "Don't open").clicked() {
-                    keep = false;
-                }
-            });
-        }),
-        Dialog::TypedAddress(addrs) => frame(ctx, "Connect by address?", |ui| {
+                ui.horizontal(|ui| {
+                    let label = if needs_download {
+                        "Download and start"
+                    } else {
+                        "Start sharing"
+                    };
+                    if primary_button(ui, None, label).clicked() {
+                        app.start_hosting(ctx, app.invite_way);
+                        keep = false;
+                    }
+                    if quiet_button(ui, None, "Cancel").clicked() {
+                        keep = false;
+                    }
+                });
+                let full = match app.invite_way {
+                    Way::Local => notice::OPEN_PORT,
+                    Way::Router => notice::ROUTER,
+                    Way::Tunnel => notice::TUNNEL,
+                };
+                egui::CollapsingHeader::new("What this means")
+                    .id_salt("invite-details")
+                    .show(ui, |ui| small(ui, full));
+            })
+        }
+        Dialog::TypedAddress(addrs) => frame(ctx, "Connect by address?", 460.0, |ui| {
             warn(ui, notice::TYPED_ADDRESS);
             ui.horizontal(|ui| {
                 if primary_button(ui, None, "Connect").clicked() {
-                    app.connecting = Some("Connecting…".into());
+                    app.connecting = Some("Connecting\u{2026}".into());
                     app.node.connect(addrs.clone(), None);
                     keep = false;
                 }
@@ -160,7 +247,7 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
                 }
             });
         }),
-        Dialog::JoinVault { url, token } => frame(ctx, "Add this vault?", |ui| {
+        Dialog::JoinVault { url, token } => frame(ctx, "Add this vault?", 480.0, |ui| {
             ui.monospace(url.as_str());
             small(ui, notice::VAULT_JOIN);
             if url.starts_with("http://") {
@@ -176,11 +263,11 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
                 }
             });
         }),
-        Dialog::Upload { files, folder } => frame(ctx, "Upload to the vault?", |ui| {
+        Dialog::Upload { files, folder } => frame(ctx, "Upload to the vault?", 460.0, |ui| {
             let shared = folder.starts_with("shared");
             ui.label(format!("To: {}", vaultui::pretty(folder)));
             for f in files.iter().take(8) {
-                ui.label(format!("• {}", file_label(f)));
+                ui.label(format!("\u{2022} {}", file_label(f)));
             }
             if files.len() > 8 {
                 ui.weak(format!("and {} more", files.len() - 8));
@@ -195,13 +282,7 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
             );
             ui.horizontal(|ui| {
                 if primary_button(ui, None, "Upload").clicked() {
-                    for file in files.drain(..) {
-                        app.vault.queue(Task::Upload {
-                            file,
-                            folder: folder.clone(),
-                        });
-                    }
-                    app.ready = None;
+                    app.upload(std::mem::take(files), folder);
                     keep = false;
                 }
                 if quiet_button(ui, None, "Cancel").clicked() {
@@ -209,56 +290,54 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
                 }
             });
         }),
-        Dialog::DeleteInVault { path, name, folder } => {
-            frame(ctx, "Delete from the vault?", |ui| {
-                let what = if *folder {
-                    "folder and everything in it"
-                } else {
-                    "clip"
-                };
-                ui.label(format!("Delete the {what}: {name}"));
-                let days = app.vault.info.as_ref().map_or(0, |i| i.trash_days);
-                ui.weak(format!(
-                "The server owner may be able to restore it from the vault's trash, for up to {days} days. Don't count on it."
-            ));
-                ui.horizontal(|ui| {
-                    if quiet_button(ui, None, "Delete").clicked() {
-                        app.vault.delete(path.clone(), ctx);
-                        keep = false;
-                    }
-                    if primary_button(ui, None, "Keep it").clicked() {
-                        keep = false;
-                    }
-                });
-            })
-        }
-        Dialog::Rename { path, name } => frame(ctx, "Rename", |ui| {
-            ui.add(
-                egui::TextEdit::singleline(name)
-                    .char_limit(120)
-                    .desired_width(f32::INFINITY),
-            );
+        Dialog::DeleteInVault {
+            paths,
+            folders,
+            skipped,
+        } => frame(ctx, "Delete from the vault?", 460.0, |ui| {
+            let what = match paths.as_slice() {
+                [one] => one.rsplit('/').next().unwrap_or_default().to_string(),
+                many => format!("{} items", many.len()),
+            };
+            ui.label(format!("Delete {what}?"));
+            if *folders {
+                small(ui, "Folders go with everything in them.");
+            }
+            if *skipped > 0 {
+                small(ui, format!("{skipped} belonging to others will stay."));
+            }
+            let days = app.vault.info.as_ref().map_or(0, |i| i.trash_days);
+            small(ui, format!("The server owner may be able to restore from the trash for up to {days} days. Don't count on it."));
             ui.horizontal(|ui| {
-                if primary_button(ui, None, "Rename").clicked() && !name.trim().is_empty() {
-                    app.vault.rename(path.clone(), name.trim().to_string(), ctx);
-                    keep = false;
-                }
-                if quiet_button(ui, None, "Cancel").clicked() {
-                    keep = false;
-                }
-            });
-        }),
-        Dialog::NewFolder { parent, name } => frame(ctx, "New folder", |ui| {
-            ui.add(
-                egui::TextEdit::singleline(name)
-                    .hint_text(crate::look::widgets::hint(ui, "Folder name"))
-                    .char_limit(120)
-                    .desired_width(f32::INFINITY),
-            );
-            ui.horizontal(|ui| {
-                if primary_button(ui, None, "Create").clicked() && !name.trim().is_empty() {
+                if quiet_button(ui, Some(icon::DELETE), "Delete").clicked() {
+                    let paths = std::mem::take(paths);
+                    app.vault.view.clear();
                     app.vault
-                        .mkdir(format!("{parent}/{}", name.trim().replace('/', "-")), ctx);
+                        .act(ctx, move |c| paths.iter().try_for_each(|p| c.delete(p)));
+                    keep = false;
+                }
+                if primary_button(ui, None, "Keep").clicked() {
+                    keep = false;
+                }
+            });
+        }),
+        Dialog::Rename { path, name } => frame(ctx, "Rename", 420.0, |ui| {
+            let edit = ui.add(
+                egui::TextEdit::singleline(name)
+                    .char_limit(120)
+                    .desired_width(f32::INFINITY),
+            );
+            let enter = edit.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+            if !edit.has_focus() && !enter {
+                edit.request_focus();
+            }
+            ui.horizontal(|ui| {
+                if (primary_button(ui, None, "Rename").clicked() || enter)
+                    && !name.trim().is_empty()
+                {
+                    let (path, to) = (path.clone(), name.trim().to_string());
+                    app.vault.view.clear();
+                    app.vault.act(ctx, move |c| c.rename(&path, &to));
                     keep = false;
                 }
                 if quiet_button(ui, None, "Cancel").clicked() {
@@ -266,7 +345,46 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
                 }
             });
         }),
-        Dialog::WipeData => frame(ctx, "Delete all sharing data?", |ui| {
+        Dialog::NewFolder { parent, name } => frame(ctx, "New folder", 420.0, |ui| {
+            let hint = crate::look::widgets::hint(ui, "Folder name");
+            let edit = ui.add(
+                egui::TextEdit::singleline(name)
+                    .hint_text(hint)
+                    .char_limit(120)
+                    .desired_width(f32::INFINITY),
+            );
+            let enter = edit.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+            if !edit.has_focus() && !enter {
+                edit.request_focus();
+            }
+            ui.horizontal(|ui| {
+                if (primary_button(ui, None, "Create").clicked() || enter)
+                    && !name.trim().is_empty()
+                {
+                    let path = format!("{parent}/{}", name.trim().replace('/', "-"));
+                    app.vault.act(ctx, move |c| c.mkdir(&path));
+                    keep = false;
+                }
+                if quiet_button(ui, None, "Cancel").clicked() {
+                    keep = false;
+                }
+            });
+        }),
+        Dialog::ForgetVault => frame(ctx, "Forget this vault?", 440.0, |ui| {
+            small(ui, "This PC forgets your vault key. You'll need the key again to come back. Nothing on the vault changes.");
+            ui.horizontal(|ui| {
+                if quiet_button(ui, None, "Forget it").clicked() {
+                    app.settings.vault = None;
+                    app.store();
+                    app.vault.forget();
+                    keep = false;
+                }
+                if primary_button(ui, None, "Keep it").clicked() {
+                    keep = false;
+                }
+            });
+        }),
+        Dialog::WipeData => frame(ctx, "Delete all sharing data?", 460.0, |ui| {
             ui.label("This forgets your sharing identity, your always-allowed and blocked friends and your vault key, then closes this window. Your clips stay.");
             ui.horizontal(|ui| {
                 if quiet_button(ui, None, "Delete and close").clicked() {
@@ -280,8 +398,103 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
             });
         }),
     }
+    if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+        keep = false;
+    }
     if keep && app.dialog.is_none() {
         app.dialog = Some(dialog);
+    }
+}
+
+enum Pick {
+    Friend(u64, String),
+    Vault(&'static str),
+    Folder,
+    Invite,
+    AddVault,
+    Cancel,
+}
+
+/// Opened by "Send" on clips in SimpleClip: one click picks where they go.
+fn send_sheet(app: &mut App, ctx: &egui::Context) {
+    let Some(files) = app.send.clone() else {
+        return;
+    };
+    let title = match files.as_slice() {
+        [_] => "Send this clip".to_string(),
+        many => format!("Send {} clips", many.len()),
+    };
+    let friends: Vec<(u64, String)> = app
+        .conns
+        .iter()
+        .filter(|c| c.verified)
+        .map(|c| (c.peer.session, c.peer.name.clone()))
+        .collect();
+    let mut pick = None;
+    frame(ctx, &title, 440.0, |ui| {
+        for f in files.iter().take(4) {
+            small(ui, file_label(f));
+        }
+        if files.len() > 4 {
+            small(ui, format!("and {} more", files.len() - 4));
+        }
+        ui.add_space(4.0);
+        for (session, name) in &friends {
+            if primary_button(ui, Some(icon::SHARE), &format!("Send to {name}")).clicked() {
+                pick = Some(Pick::Friend(*session, name.clone()));
+            }
+        }
+        if app.vault.connected() && app.vault.can_write() {
+            if choice(ui, false, "Vault: Shared", notice::UPLOAD_SHARED) {
+                pick = Some(Pick::Vault("shared"));
+            }
+            if choice(ui, false, "Vault: My folder", notice::UPLOAD_MINE) {
+                pick = Some(Pick::Vault("mine"));
+            }
+            if quiet_button(ui, Some(icon::FOLDER), "Choose another vault folder").clicked() {
+                pick = Some(Pick::Folder);
+            }
+        } else if !app.vault.connected()
+            && quiet_button(ui, Some(icon::FOLDER), "Add a vault").clicked()
+        {
+            pick = Some(Pick::AddVault);
+        }
+        if friends.is_empty()
+            && quiet_button(ui, Some(icon::SHARE), "Connect to a friend").clicked()
+        {
+            pick = Some(Pick::Invite);
+        }
+        ui.add_space(4.0);
+        if quiet_button(ui, None, "Cancel").clicked() {
+            pick = Some(Pick::Cancel);
+        }
+    });
+    if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+        pick = Some(Pick::Cancel);
+    }
+    let Some(pick) = pick else {
+        return;
+    };
+    app.send = None;
+    match pick {
+        Pick::Friend(session, name) => {
+            app.picked(&Target::Friend { session, name }, files);
+            app.back_to_clips();
+        }
+        Pick::Vault(folder) => {
+            app.upload(files, folder);
+            app.back_to_clips();
+        }
+        // These need more from the page, so the clips wait there.
+        Pick::Folder | Pick::AddVault => {
+            app.ready = files;
+            app.tab = super::Tab::Vault;
+        }
+        Pick::Invite => {
+            app.ready = files;
+            app.tab = super::Tab::Friends;
+        }
+        Pick::Cancel => app.back_to_clips(),
     }
 }
 
@@ -289,14 +502,15 @@ fn request(app: &mut App, ctx: &egui::Context, peer: &Peer, awake: bool) {
     if !awake {
         ctx.request_repaint_after(Duration::from_millis(100));
     }
+    let from = if peer.addr == "127.0.0.1" {
+        "through your tunnel".to_string()
+    } else {
+        format!("from {}", peer.addr)
+    };
     let mut answer = None;
-    frame(ctx, "Someone wants to connect", |ui| {
+    frame(ctx, "Someone wants to connect", 460.0, |ui| {
         ui.label(RichText::new(&peer.name).size(20.0).strong());
-        ui.weak(format!(
-            "ID {}   from {}",
-            wire::fingerprint(&peer.key),
-            peer.addr
-        ));
+        ui.weak(format!("ID {}   {from}", wire::fingerprint(&peer.key)));
         ui.label("Safety code:");
         ui.label(RichText::new(&peer.safety).monospace().size(24.0).strong());
         warn(ui, notice::REQUEST);
@@ -338,16 +552,20 @@ fn offer(app: &mut App, ctx: &egui::Context, awake: bool) {
         .find(|c| c.peer.session == o.session)
         .map_or_else(|| "A friend".to_string(), |c| c.peer.name.clone());
     let (session, xfer, name, size) = (o.session, o.xfer, o.name.clone(), o.size);
+    let waiting = app.offers.iter().filter(|o| o.session == session).count();
     let folder = app.settings.download_dir();
     if !awake {
         ctx.request_repaint_after(Duration::from_millis(100));
     }
     let mut answer = None;
     let mut leave = false;
-    frame(ctx, "Accept this clip?", |ui| {
+    frame(ctx, "Accept this clip?", 460.0, |ui| {
         ui.label(format!("{from} wants to send you:"));
         ui.label(RichText::new(&name).strong());
         ui.label(safe::size_text(size));
+        if waiting > 1 {
+            small(ui, format!("{} more from them are waiting.", waiting - 1));
+        }
         ui.weak(format!("It would be saved in {}", folder.display()));
         warn(ui, notice::OFFER);
         ui.horizontal(|ui| {

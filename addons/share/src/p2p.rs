@@ -347,6 +347,24 @@ impl Node {
         }
     }
 
+    /// Connects through a friend's Cloudflare quick tunnel.
+    pub fn connect_through(&self, direct: Vec<SocketAddr>, host: String, pin: [u8; 32]) {
+        let inner = self.inner.clone();
+        std::thread::spawn(move || {
+            // The same network or VPN is faster, so that is tried first.
+            if !direct.is_empty() && dial(&inner, &direct, Some(pin)).is_ok() {
+                return;
+            }
+            let result = crate::tunnel::dial(&host).and_then(|port| {
+                let local = SocketAddr::from((Ipv4Addr::LOCALHOST, port));
+                dial(&inner, &[local], Some(pin))
+            });
+            if let Err(why) = result {
+                inner.emit(Event::ConnectFailed(why));
+            }
+        });
+    }
+
     /// Tries each address in turn. `pin` comes from an invite code.
     pub fn connect(&self, addrs: Vec<SocketAddr>, pin: Option<[u8; 32]>) {
         let inner = self.inner.clone();

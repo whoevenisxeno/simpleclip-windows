@@ -207,6 +207,8 @@ pub fn home_buttons(
 
 /// A button in this place is a sidebar entry with a page of its own.
 pub const PAGE: &str = "sidebar";
+/// Windows limits how long a command can be.
+pub const MOST_PICKED: usize = 80;
 
 pub fn buttons_at(
     have: &[(PathBuf, Manifest)],
@@ -393,6 +395,8 @@ pub struct Shop {
     work: Option<Work>,
     press: Option<(Job, Slot<Reply>)>,
     theme: String,
+    /// More clips for the next press, beyond the first.
+    more: Vec<PathBuf>,
     refreshed: Option<Instant>,
     frozen: bool,
     made: HashMap<String, Arc<egui::ColorImage>>,
@@ -686,6 +690,31 @@ impl Shop {
             .collect()
     }
 
+    /// The clip button that can act on a selection, if any add-on has one.
+    pub fn for_selection(&self) -> Option<Home> {
+        self.buttons_at("clip")
+            .into_iter()
+            .find(|h| h.button.multi && h.button.ask.is_empty())
+    }
+
+    /// Presses a button on several clips.
+    pub fn press_on(
+        &mut self,
+        h: &Home,
+        picked: Vec<PathBuf>,
+        clips: Vec<PathBuf>,
+        ctx: &egui::Context,
+    ) {
+        if self.press.is_some() {
+            return;
+        }
+        let mut picked = picked.into_iter().take(MOST_PICKED);
+        let first = picked.next();
+        self.more = picked.collect();
+        self.press(h, first, &[], clips, ctx);
+        self.more.clear();
+    }
+
     pub fn set_theme_text(&mut self, theme: String) {
         self.theme = theme;
     }
@@ -719,6 +748,10 @@ impl Shop {
         }
         let s = slot();
         let mut args = button_args(&h.button.id, clip.as_deref(), &clips, answers);
+        for clip in std::mem::take(&mut self.more) {
+            args.push("--clip".into());
+            args.push(clip.into());
+        }
         // We show the page ourselves, so the add-on must not open a window.
         if self.pages().iter().any(|p| p.addon == h.addon) {
             args.push("--hosted".into());
@@ -971,6 +1004,7 @@ pub fn meme_button() -> Button {
         ask: vec![ask("top", "Top text"), ask("bottom", "Bottom text")],
         wait: 600,
         busy: "Making your meme".into(),
+        multi: false,
     }
 }
 
