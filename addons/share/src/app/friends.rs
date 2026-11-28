@@ -201,23 +201,29 @@ fn connected(app: &mut App, ui: &mut egui::Ui, ctx: &egui::Context) {
 
 /// What a friend is sharing, as a library of its own.
 fn their_clips(app: &mut App, ui: &mut egui::Ui, _ctx: &egui::Context, session: u64, name: &str) {
-    let items: Vec<Item> = app
-        .node
-        .remote_list(session)
+    let listed = app.node.remote_list(session);
+    for item in &listed {
+        fetch_preview(app, session, item.id);
+    }
+    let items: Vec<Item> = listed
         .into_iter()
         .map(|i| Item {
             id: i.id.to_string(),
-            game: media::game_of(&i.name),
+            game: if i.meta.game.is_empty() {
+                media::game_of(&i.name)
+            } else {
+                i.meta.game.clone()
+            },
+            taken: media::from_unix(i.meta.taken),
             name: i.name,
-            taken: std::time::UNIX_EPOCH,
             bytes: i.size,
             folder: String::new(),
-            tags: Vec::new(),
-            note: String::new(),
+            tags: i.meta.tags,
+            note: i.meta.note,
             owner: String::new(),
             dir: false,
             count: 0,
-            preview: Source::None,
+            preview: Source::Friend { session, id: i.id },
             can_change: false,
             badge: None,
         })
@@ -269,6 +275,38 @@ fn their_clips(app: &mut App, ui: &mut egui::Ui, _ctx: &egui::Context, session: 
         }
     }
     ui.add_space(10.0);
+}
+
+/// Asks for a friend's preview and shows it once it is here.
+fn fetch_preview(app: &mut App, session: u64, id: u64) {
+    let source = Source::Friend { session, id };
+    if app.thumbs.has(&source) {
+        return;
+    }
+    match app.node.preview(session, id) {
+        Some(bytes) => {
+            if let Some(image) = super::thumbs::decode(&bytes) {
+                app.thumbs.put(&source, image);
+            }
+        }
+        None => app.node.want_preview(session, id),
+    }
+}
+
+/// What is offered: its picture, bookmarks and description, before the answer.
+pub fn offer_preview(
+    app: &mut App,
+    ui: &mut egui::Ui,
+    session: u64,
+    xfer: u64,
+    meta: &crate::vault::Meta,
+) {
+    fetch_preview(app, session, xfer);
+    if let Some(texture) = app.thumbs.get(&Source::Friend { session, id: xfer }) {
+        let size = egui::vec2(256.0, 144.0);
+        ui.add(egui::Image::new(egui::load::SizedTexture::new(texture.id(), size)).rounding(10.0));
+    }
+    super::watch::tags_and_note(ui, &meta.tags, &meta.note);
 }
 
 fn hosting_card(app: &mut App, ui: &mut egui::Ui, ctx: &egui::Context) {

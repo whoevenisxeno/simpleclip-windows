@@ -3,6 +3,7 @@
 //! keys. Every message on the wire is a 2-byte length and one Noise message.
 
 use crate::safe::hex;
+use crate::vault::Meta;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use snow::{Builder, HandshakeState, StatelessTransportState};
@@ -12,7 +13,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 const PATTERN: &str = "Noise_XX_25519_ChaChaPoly_BLAKE2s";
-const PROLOGUE: &[u8] = b"SimpleClip-Share/2";
+const PROLOGUE: &[u8] = b"SimpleClip-Share/3";
 const MAX_WIRE: usize = 65535;
 pub const CHUNK: usize = 60_000;
 pub const HANDSHAKE_TIME: Duration = Duration::from_secs(10);
@@ -22,22 +23,67 @@ pub struct Item {
     pub id: u64,
     pub name: String,
     pub size: u64,
+    /// Bookmarks, description, game and date.
+    #[serde(default)]
+    pub meta: Meta,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "t", rename_all = "kebab-case")]
 pub enum Msg {
-    Hello { name: String },
-    Welcome { name: String },
-    Denied { reason: String },
-    List { first: bool, items: Vec<Item> },
-    Get { id: u64, xfer: u64 },
-    Offer { xfer: u64, name: String, size: u64 },
-    Accept { xfer: u64 },
-    Decline { xfer: u64, reason: String },
-    Start { xfer: u64, size: u64 },
-    End { xfer: u64, sha256: String },
-    Cancel { xfer: u64 },
+    Hello {
+        name: String,
+    },
+    Welcome {
+        name: String,
+    },
+    Denied {
+        reason: String,
+    },
+    List {
+        first: bool,
+        items: Vec<Item>,
+    },
+    Get {
+        id: u64,
+        xfer: u64,
+    },
+    Offer {
+        xfer: u64,
+        name: String,
+        size: u64,
+        #[serde(default)]
+        meta: Meta,
+    },
+    Accept {
+        xfer: u64,
+    },
+    Decline {
+        xfer: u64,
+        reason: String,
+    },
+    Start {
+        xfer: u64,
+        size: u64,
+    },
+    End {
+        xfer: u64,
+        sha256: String,
+    },
+    Cancel {
+        xfer: u64,
+    },
+    /// Asks for the preview picture of a shared or offered clip.
+    GetPreview {
+        id: u64,
+    },
+    /// One piece of a preview picture, as base64.
+    Preview {
+        id: u64,
+        part: u8,
+        parts: u8,
+        data: String,
+    },
     Ping,
 }
 

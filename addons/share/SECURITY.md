@@ -41,6 +41,11 @@ or for any other damage.
 - The host approves each new person. "Always allow" remembers that key.
 - A friend can fetch only files on your share list, chosen by number. They
   cannot browse your PC. The list starts empty every time.
+- For a clip on your share list, or one you offer, a friend also gets its
+  **preview picture, bookmarks, description, game and date**, before they
+  download it. **Check your descriptions before you share.**
+- A friend's preview is a small PNG that must be asked for first. Its size and
+  number are limited, and their text is cleaned before it is shown.
 - Nothing is saved unless you asked for it or accepted it.
 - Only `.mp4 .mkv .mov .webm .png .jpg .jpeg` are accepted. File names are
   cleaned, nothing is overwritten, the first bytes must match the type, the
@@ -109,8 +114,21 @@ or for any other damage.
 - Clips carry their note, bookmarks, game, date and a preview picture to the
   vault, where the same people who can see the clip can see them. **Check your
   notes before uploading.**
-- Vault clips you play, edit, compress or copy are downloaded to your PC and
-  stay there.
+- **Watching** a vault clip streams it without saving a file. The server's
+  owner can still see what you watch. The player reads it through a relay that
+  answers only on your own PC, at a random address, while you watch. The vault
+  key is not given to the video decoder.
+- Editing, compressing or copying a vault clip downloads it to your PC, where it
+  stays.
+- Watching a clip runs it through FFmpeg, as playing a downloaded one does. A
+  stream is checked to start like the kind of file it claims to be, but it
+  cannot be checksummed before you see it. Use vaults you trust.
+- **The server also runs FFmpeg** on uploads, to make missing previews. A
+  specially made file could attack a bug in it, and members choose what is
+  uploaded. It runs one at a time, with limits on time, memory and output, at low
+  priority, and is told to read only local files in the format the name claims,
+  but it is **not sandboxed**. The owner should keep FFmpeg updated, or set
+  `"make_previews": false` in `config.json`.
 - **A vault is not a backup.** Data can be lost.
 
 ## What is stored on your PC

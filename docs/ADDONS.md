@@ -95,7 +95,7 @@ never read.
 | `{"do":"edit","path":"..."}` | opens a clip in the editor |
 | `{"do":"details","path":"..."}` | opens a clip's details |
 | `{"do":"compress","path":"..."}` | opens Compress for Discord |
-| `{"do":"annotate","path":"...","note":"...","tags":[{"name":"Clutch","color":[48,209,88]}]}` | gives a clip a note and bookmarks, only if it has none yet |
+| `{"do":"annotate","path":"...","note":"...","tags":[{"name":"Clutch","color":[48,209,88]}],"game":"Valorant"}` | gives a clip a note, bookmarks and a game, only where it has none yet |
 | `{"do":"open-page"}` | opens your sidebar page |
 | `{"do":"back"}` | returns to the screen the person was on before your page opened |
 

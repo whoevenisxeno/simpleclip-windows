@@ -4,7 +4,7 @@
 
 [package]
 name = "sc-share"
-version = "2.0.0"
+version = "2.1.0"
 edition = "2021"
 rust-version = "1.95"
 license = "MIT"
@@ -38,7 +38,14 @@ sc-core = { path = "../../crates/sc-core" }
 interprocess = "2"
 time = { version = "0.3", features = ["local-offset"] }
 clipboard-win = "5"
-windows = { version = "0.62.2", features = ["Win32_Foundation", "Win32_Security_Cryptography", "Win32_System_Console", "Win32_Storage_FileSystem", "Win32_UI_WindowsAndMessaging", "Win32_UI_Input_KeyboardAndMouse", "Win32_System_JobObjects", "Win32_System_Threading", "Win32_Security"] }
+# SimpleClip's decoder and its sound output, for watching clips.
+sc-ffmpeg = { path = "../../crates/sc-ffmpeg" }
+rodio = { version = "0.20", default-features = false }
+crossbeam-channel = "0.5"
+windows = { version = "0.62.2", features = ["Win32_Foundation", "Win32_Security_Cryptography", "Win32_System_Console", "Win32_Storage_FileSystem", "Win32_UI_WindowsAndMessaging", "Win32_UI_Input_KeyboardAndMouse", "Win32_System_JobObjects", "Win32_System_Threading", "Win32_Security", "Win32_System_LibraryLoader"] }
+
+[dev-dependencies]
+sc-ffmpeg = { path = "../../crates/sc-ffmpeg", features = ["sample"] }
 
 [profile.release]
 lto = "thin"

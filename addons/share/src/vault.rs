@@ -144,21 +144,27 @@ fn usable(e: &Entry) -> bool {
     plain(&e.name) && !e.name.contains('/') && (e.path.is_empty() || e.path.split('/').all(plain))
 }
 
+/// Notes and bookmarks are written by other people, so they are cleaned
+/// before they reach the screen or SimpleClip.
+pub fn tidy_meta(meta: &mut Meta) {
+    meta.game = safe::clean_text(&meta.game, 60);
+    meta.note = meta
+        .note
+        .chars()
+        .filter(|c| *c == '\n' || *c == ' ' || !safe::clean_text(&c.to_string(), 1).is_empty())
+        .take(2000)
+        .collect();
+    meta.tags.truncate(8);
+    for t in &mut meta.tags {
+        t.name = safe::clean_text(&t.name, 30);
+    }
+    meta.tags.retain(|t| !t.name.is_empty());
+}
+
 /// Everything shown on screen that someone else wrote.
 fn tidy(e: &mut Entry) {
     e.owner = safe::clean_text(&e.owner, 40);
-    e.meta.game = safe::clean_text(&e.meta.game, 60);
-    e.meta.note = e
-        .meta
-        .note
-        .chars()
-        .filter(|c| *c == '\n' || !safe::clean_text(&c.to_string(), 1).is_empty() || *c == ' ')
-        .take(2000)
-        .collect();
-    e.meta.tags.truncate(8);
-    for t in &mut e.meta.tags {
-        t.name = safe::clean_text(&t.name, 30);
-    }
+    tidy_meta(&mut e.meta);
     if !(e.sha.len() == 64 && e.sha.bytes().all(|b| b.is_ascii_hexdigit())) {
         e.sha.clear();
         e.thumb = false;
@@ -299,6 +305,24 @@ impl Client {
             serde_json::json!({ "path": path, "folder": folder }),
         )
         .map(|_| ())
+    }
+
+    /// Part of a clip, for watching it without downloading it all.
+    pub fn part(&self, path: &str, start: u64, end: Option<u64>) -> Result<ureq::Response, String> {
+        let range = match end {
+            Some(end) => format!("bytes={start}-{end}"),
+            None => format!("bytes={start}-"),
+        };
+        let res = self
+            .request("GET", &format!("/v1/file?path={}", encode(path)))
+            .set("Range", &range)
+            .call()
+            .map_err(explain)?;
+        if res.status() == 206 {
+            Ok(res)
+        } else {
+            Err("this vault can't stream yet. Its server needs updating".into())
+        }
     }
 
     pub fn thumb(&self, path: &str) -> Result<Vec<u8>, String> {

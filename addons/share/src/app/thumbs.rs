@@ -18,6 +18,11 @@ const WIDTH: usize = 480;
 pub enum Source {
     None,
     Local(PathBuf),
+    /// A friend's clip. Its picture comes over the connection with them.
+    Friend {
+        session: u64,
+        id: u64,
+    },
     /// A vault clip that has a preview, named by its checksum.
     Vault {
         sha: String,
@@ -29,6 +34,7 @@ impl Source {
     fn key(&self) -> Option<String> {
         match self {
             Source::None => None,
+            Source::Friend { session, id } => Some(format!("f:{session}:{id}")),
             Source::Local(p) => Some(format!("l:{}", p.display())),
             Source::Vault { sha, .. } => Some(format!("v:{sha}")),
         }
@@ -57,36 +63,8 @@ fn cache_file(sha: &str) -> PathBuf {
 
 /// Reads a PNG, shrinking big ones such as full screenshots.
 pub fn decode(bytes: &[u8]) -> Option<egui::ColorImage> {
-    let mut decoder = png::Decoder::new(std::io::Cursor::new(bytes));
-    decoder.set_transformations(png::Transformations::normalize_to_color8());
-    let mut reader = decoder.read_info().ok()?;
-    let (w, h) = (reader.info().width as usize, reader.info().height as usize);
-    // A picture from someone else must not be able to ask for all the memory.
-    if w == 0 || h == 0 || w > 8192 || h > 8192 {
-        return None;
-    }
-    let mut buf = vec![0u8; reader.output_buffer_size()?];
-    let info = reader.next_frame(&mut buf).ok()?;
-    let channels = info.color_type.samples();
-    let step = (w / WIDTH).max(1);
-    let (tw, th) = (w / step, h / step);
-    let mut pixels = Vec::with_capacity(tw * th);
-    for y in 0..th {
-        for x in 0..tw {
-            let at = (y * step * w + x * step) * channels;
-            let px = &buf[at..at + channels];
-            pixels.push(match channels {
-                1 => egui::Color32::from_gray(px[0]),
-                2 => egui::Color32::from_gray(px[0]),
-                3 => egui::Color32::from_rgb(px[0], px[1], px[2]),
-                _ => egui::Color32::from_rgba_unmultiplied(px[0], px[1], px[2], px[3]),
-            });
-        }
-    }
-    Some(egui::ColorImage {
-        size: [tw, th],
-        pixels,
-    })
+    let (w, h, pixels) = media::read_png(bytes, WIDTH)?;
+    Some(egui::ColorImage::from_rgba_unmultiplied([w, h], &pixels))
 }
 
 fn local(path: &Path) -> Option<egui::ColorImage> {
@@ -149,7 +127,7 @@ impl Thumbs {
             let (tx, ctx, client) = (self.tx.clone(), self.ctx.clone(), self.client.clone());
             std::thread::spawn(move || {
                 let image = match source {
-                    Source::None => None,
+                    Source::None | Source::Friend { .. } => None,
                     Source::Local(p) => local(&p),
                     Source::Vault { sha, path } => client.and_then(|c| remote(&c, &sha, &path)),
                 };
@@ -169,8 +147,20 @@ impl Thumbs {
         }
     }
 
+    pub fn has(&self, source: &Source) -> bool {
+        source
+            .key()
+            .is_some_and(|k| matches!(self.slots.get(&k), Some(Slot::Ready(_))))
+    }
+
     pub fn get(&mut self, source: &Source) -> Option<&egui::TextureHandle> {
         let key = source.key()?;
+        if matches!(source, Source::Friend { .. }) {
+            return match self.slots.get(&key) {
+                Some(Slot::Ready(t)) => Some(t),
+                _ => None,
+            };
+        }
         let wanted = match self.slots.get(&key) {
             None => true,
             Some(Slot::Failed(at)) => at.elapsed() > RETRY,

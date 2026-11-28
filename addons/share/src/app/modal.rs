@@ -145,6 +145,10 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
     if app.send.is_some() {
         return send_sheet(app, ctx);
     }
+    if app.watch.is_some() {
+        let width = (ctx.screen_rect().width() - 100.0).min(900.0);
+        return frame(ctx, "", width, |ui| super::watch::sheet(app, ui, ctx));
+    }
     if app.vault.details.is_some() {
         frame(ctx, "", 720.0, |ui| vaultui::details_sheet(app, ui, ctx));
     }
@@ -240,6 +244,7 @@ fn question(app: &mut App, ctx: &egui::Context) {
                 if primary_button(ui, None, "Connect").clicked() {
                     app.connecting = Some("Connecting\u{2026}".into());
                     app.node.connect(addrs.clone(), None);
+                    app.target.clear();
                     keep = false;
                 }
                 if quiet_button(ui, None, "Cancel").clicked() {
@@ -567,6 +572,9 @@ fn offer(app: &mut App, ctx: &egui::Context, awake: bool) {
             small(ui, format!("{} more from them are waiting.", waiting - 1));
         }
         ui.weak(format!("It would be saved in {}", folder.display()));
+        if let Some(meta) = app.node.offer_meta(session, xfer) {
+            super::friends::offer_preview(app, ui, session, xfer, &meta);
+        }
         warn(ui, notice::OFFER);
         ui.horizontal(|ui| {
             if button_if(ui, awake, Tone::Primary, None, "Accept") {

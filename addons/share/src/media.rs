@@ -2,6 +2,7 @@
 //! folders, game names, bookmarks, notes and previews. Nothing here writes to
 //! SimpleClip's files.
 
+use crate::vault::Meta;
 use sc_core::ipc::{self, Envelope, Request, Response, IPC_VERSION};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -252,6 +253,115 @@ pub fn preview_file(clip: &Path) -> Option<PathBuf> {
     }
 }
 
+/// The description, bookmarks, game and date of one of your clips.
+pub fn meta_of(file: &Path, library: &Library) -> Meta {
+    let name = file
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let found = library.clips.get(file.to_string_lossy().as_ref());
+    let tags = found
+        .map(|m| {
+            m.bookmarks
+                .iter()
+                .filter_map(|id| library.bookmarks.iter().find(|b| b.id == *id))
+                .map(|b| Tag {
+                    name: b.name.clone(),
+                    color: b.color,
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    Meta {
+        note: found.map(|m| m.note.clone()).unwrap_or_default(),
+        tags,
+        game: found
+            .and_then(|m| m.game.clone())
+            .unwrap_or_else(|| game_of(&name)),
+        taken: file
+            .metadata()
+            .and_then(|m| m.modified())
+            .map_or(0, unix_secs),
+    }
+}
+
+pub fn describe(file: &Path) -> Meta {
+    meta_of(file, &Library::load())
+}
+
+/// A PNG preview of a clip or screenshot, no bigger than `limit` bytes.
+pub fn small_preview(file: &Path, limit: usize) -> Option<Vec<u8>> {
+    let picture = if file
+        .extension()
+        .is_some_and(|e| e.eq_ignore_ascii_case("png"))
+    {
+        file.to_path_buf()
+    } else {
+        preview_file(file)?
+    };
+    fit_png(&std::fs::read(picture).ok()?, limit)
+}
+
+/// Pixels as RGBA, shrunk by whole steps to about `width` wide.
+pub fn read_png(bytes: &[u8], width: usize) -> Option<(usize, usize, Vec<u8>)> {
+    let mut decoder = png::Decoder::new(std::io::Cursor::new(bytes));
+    decoder.set_transformations(png::Transformations::normalize_to_color8());
+    let mut reader = decoder.read_info().ok()?;
+    let (w, h) = (reader.info().width as usize, reader.info().height as usize);
+    // A picture from someone else must not be able to ask for all the memory.
+    if w == 0 || h == 0 || w > 8192 || h > 8192 {
+        return None;
+    }
+    let mut buf = vec![0u8; reader.output_buffer_size()?];
+    let info = reader.next_frame(&mut buf).ok()?;
+    let channels = info.color_type.samples();
+    let step = w.div_ceil(width.max(1)).max(1);
+    let (tw, th) = ((w / step).max(1), (h / step).max(1));
+    let mut out = Vec::with_capacity(tw * th * 4);
+    for y in 0..th {
+        for x in 0..tw {
+            let at = (y * step * w + x * step) * channels;
+            let px = &buf[at..at + channels];
+            out.extend_from_slice(&match channels {
+                1 => [px[0], px[0], px[0], 255],
+                2 => [px[0], px[0], px[0], px[1]],
+                3 => [px[0], px[1], px[2], 255],
+                _ => [px[0], px[1], px[2], px[3]],
+            });
+        }
+    }
+    Some((tw, th, out))
+}
+
+fn write_png(w: usize, h: usize, rgba: &[u8]) -> Option<Vec<u8>> {
+    let mut out = Vec::new();
+    let mut encoder = png::Encoder::new(&mut out, w as u32, h as u32);
+    encoder.set_color(png::ColorType::Rgb);
+    encoder.set_depth(png::BitDepth::Eight);
+    let rgb: Vec<u8> = rgba
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .flat_map(|p| [p[0], p[1], p[2]])
+        .collect();
+    let mut writer = encoder.write_header().ok()?;
+    writer.write_image_data(&rgb).ok()?;
+    drop(writer);
+    Some(out)
+}
+
+/// The picture as it is if it is small enough, otherwise smaller copies until
+/// one is.
+pub fn fit_png(bytes: &[u8], limit: usize) -> Option<Vec<u8>> {
+    if bytes.len() <= limit && bytes.starts_with(b"\x89PNG") {
+        return Some(bytes.to_vec());
+    }
+    [480, 400, 320, 240, 160, 96].into_iter().find_map(|width| {
+        let (w, h, pixels) = read_png(bytes, width)?;
+        write_png(w, h, &pixels).filter(|out| out.len() <= limit)
+    })
+}
+
 pub fn unix_secs(t: SystemTime) -> u64 {
     t.duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs())
 }
@@ -308,6 +418,25 @@ mod tests {
         assert_eq!(game_of("sc-20261027-211500.mp4"), "Desktop");
         assert_eq!(game_of("my ace.mp4"), "Other");
         assert!(is_default_name("sc-apex-1.mp4") && !is_default_name("my ace.mp4"));
+    }
+
+    #[test]
+    fn a_big_preview_is_shrunk_until_it_fits() {
+        let (w, h) = (1920usize, 1080usize);
+        // Noise, which hardly compresses.
+        let mut seed = 7u32;
+        let pixels: Vec<u8> = (0..w * h * 4)
+            .map(|_| {
+                seed = seed.wrapping_mul(1_103_515_245).wrapping_add(12_345);
+                (seed >> 16) as u8
+            })
+            .collect();
+        let big = write_png(w, h, &pixels).unwrap();
+        let small = fit_png(&big, 200 * 1024).unwrap();
+        assert!(small.len() <= 200 * 1024);
+        assert!(read_png(&small, 4000).unwrap().0 >= 96);
+        assert_eq!(fit_png(&small, 200 * 1024).unwrap(), small);
+        assert_eq!(fit_png(b"not a picture", 100), None);
     }
 
     #[test]

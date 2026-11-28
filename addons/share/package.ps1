@@ -9,6 +9,11 @@ $utf8 = New-Object Text.UTF8Encoding($false)
 $cargoBin = Join-Path $env:USERPROFILE '.cargo\bin'
 if (Test-Path $cargoBin) { $env:Path += ";$cargoBin" }
 
+# Link libraries that let the add-on load FFmpeg only when something plays.
+if (-not $env:FFMPEG_DIR) { throw 'Set FFMPEG_DIR to the FFmpeg development folder.' }
+$oldFfmpeg = $env:FFMPEG_DIR
+$env:FFMPEG_DIR = (& "$here\ffmpeg-delay.ps1" -From $oldFfmpeg -To (Join-Path $here 'target\ffmpeg-delay') | Select-Object -Last 1)
+
 # Keeps the builder's user folder out of the program.
 $oldFlags = $env:RUSTFLAGS
 $env:RUSTFLAGS = "--remap-path-prefix=$env:USERPROFILE=~ --remap-path-prefix=$root=simpleclip"
@@ -23,6 +28,7 @@ try {
 finally {
     Pop-Location
     $env:RUSTFLAGS = $oldFlags
+    $env:FFMPEG_DIR = $oldFfmpeg
 }
 
 $manifest = [IO.File]::ReadAllText("$here\manifest.json")

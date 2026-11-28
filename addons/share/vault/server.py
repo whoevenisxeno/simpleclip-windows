@@ -21,6 +21,7 @@ import re
 import secrets
 import shutil
 import sqlite3
+import subprocess
 import sys
 import threading
 import time
@@ -28,7 +29,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, quote, urlsplit
 
-VERSION = "1.1.0"
+VERSION = "1.2.0"
 GB = 1_000_000_000
 MEDIA = ("mp4", "mkv", "mov", "webm", "png", "jpg", "jpeg")
 ROLES = ("viewer", "member", "admin")
@@ -57,7 +58,13 @@ DEFAULTS = {
     "reserve_gb": 5,
     "max_file_gb": 8,
     "trash_days": 7,
+    "make_previews": True,
 }
+PREVIEW_SECONDS = 30
+# The reader to use is fixed by the file's type, so a file cannot pick a more
+# dangerous one for itself, such as a playlist that opens other files.
+DEMUXERS = {"mp4": "mov", "mov": "mov", "mkv": "matroska", "webm": "matroska",
+            "png": "png_pipe", "jpg": "jpeg_pipe", "jpeg": "jpeg_pipe"}
 
 
 class Fail(Exception):
@@ -157,6 +164,34 @@ def clean_meta(value):
     return out
 
 
+def parse_range(header, size):
+    """(start, end) for one "bytes=a-b" range, None for the whole file."""
+    if not header:
+        return None
+    found = re.fullmatch(r"bytes=([0-9]{0,15})-([0-9]{0,15})", header.strip())
+    if not found or found.group(1) == found.group(2) == "":
+        return None
+    first, last = found.group(1), found.group(2)
+    if first == "":
+        start, end = max(size - int(last), 0), size - 1
+    else:
+        start, end = int(first), min(int(last), size - 1) if last else size - 1
+    if start >= size or end < start:
+        raise Fail(416, "that part of the clip does not exist")
+    return start, end
+
+
+def small_process():
+    """Limits for the preview maker, which reads files other people sent."""
+    import resource
+
+    os.nice(10)
+    resource.setrlimit(resource.RLIMIT_CPU, (PREVIEW_SECONDS, PREVIEW_SECONDS))
+    resource.setrlimit(resource.RLIMIT_AS, (1536 * 1024 * 1024, 1536 * 1024 * 1024))
+    resource.setrlimit(resource.RLIMIT_FSIZE, (MAX_THUMB * 4, MAX_THUMB * 4))
+    resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
+
+
 class Vault:
     """All rules about who may do what live here, apart from HTTP."""
 
@@ -184,6 +219,9 @@ class Vault:
             self.db.execute("ALTER TABLE items ADD COLUMN meta TEXT NOT NULL DEFAULT ''")
         self.db.commit()
         self.uploads = {}
+        self.ffmpeg = shutil.which("ffmpeg") if self.config["make_previews"] else None
+        self.no_preview = set()
+        self.preview_turn = threading.Lock()
         for stale in self.uploads_dir.glob("*.part"):
             stale.unlink(missing_ok=True)
         self.clean()
@@ -319,7 +357,8 @@ class Vault:
             "size": row[2],
             "added": row[4],
             "sha": sha,
-            "thumb": bool(sha) and (self.thumbs / sha).is_file(),
+            "thumb": bool(sha) and ((self.thumbs / sha).is_file()
+                                    or (bool(self.ffmpeg) and sha not in self.no_preview)),
             "meta": json.loads(meta) if meta else {},
             "can_change": self.can_change(user, key),
         }
@@ -444,10 +483,11 @@ class Vault:
     def thumb(self, user, virtual):
         with self.lock:
             _, _, sha = self.file_for_download(user, virtual)
-            target = self.thumbs / sha
-            if not target.is_file():
-                raise Fail(404, "no preview")
-            return target.read_bytes()
+            key, _ = self.resolve(user, virtual, allow_top=False)
+        target = self.thumbs / sha
+        if not target.is_file() and not self.make_preview(key):
+            raise Fail(404, "no preview")
+        return target.read_bytes()
 
     def file_for_download(self, user, virtual):
         with self.lock:
@@ -544,6 +584,72 @@ class Vault:
                 if now - stamp > self.config["trash_days"] * 86400 or over:
                     shutil.rmtree(entry, ignore_errors=True)
                     total -= size
+
+    # -- previews ----------------------------------------------------------
+
+    def picture_of(self, source, ext):
+        """One small PNG taken from a clip, or None."""
+        for seek in ("1", "0"):
+            command = [
+                self.ffmpeg, "-nostdin", "-v", "error", "-protocol_whitelist", "file",
+                "-f", DEMUXERS[ext],
+                *(["-ss", seek] if DEMUXERS[ext] in ("mov", "matroska") else []),
+                "-i", "file:" + str(source), "-frames:v", "1", "-an", "-sn",
+                "-vf", "scale='min(480,iw)':-2", "-threads", "2",
+                "-f", "image2pipe", "-c:v", "png", "pipe:1",
+            ]
+            try:
+                done = subprocess.run(
+                    command, capture_output=True, timeout=PREVIEW_SECONDS + 5,
+                    preexec_fn=small_process if os.name == "posix" else None,
+                    env={"PATH": os.environ.get("PATH", "")}, check=False,
+                )
+            except (OSError, subprocess.SubprocessError):
+                return None
+            data = done.stdout
+            if done.returncode == 0 and data.startswith(b"\x89PNG") and len(data) <= MAX_THUMB:
+                return data
+        return None
+
+    def make_preview(self, key):
+        """Makes the preview of one clip if it has none. True if it now has one."""
+        if not self.ffmpeg:
+            return False
+        with self.lock:
+            row = self.row(key)
+            if row is None or row[0]:
+                return False
+            sha = row[3]
+            if (self.thumbs / sha).is_file():
+                return True
+            if sha in self.no_preview:
+                return False
+            source = self.files.joinpath(*key.split("/"))
+        # One at a time, and outside the main lock so the vault keeps working.
+        with self.preview_turn:
+            if (self.thumbs / sha).is_file():
+                return True
+            data = self.picture_of(source, key.rsplit(".", 1)[1].lower())
+        if data is None:
+            self.no_preview.add(sha)
+            return False
+        with self.lock:
+            if not (self.thumbs / sha).exists():
+                temp = self.thumbs / f"{secrets.token_hex(8)}.tmp"
+                temp.write_bytes(data)
+                os.replace(temp, self.thumbs / sha)
+        return True
+
+    def missing_previews(self):
+        with self.lock:
+            rows = self.db.execute("SELECT path, sha256 FROM items WHERE is_dir = 0").fetchall()
+        return [p for p, sha in rows if not (self.thumbs / sha).is_file() and sha not in self.no_preview]
+
+    def make_missing_previews(self):
+        made = 0
+        for key in self.missing_previews():
+            made += self.make_preview(key)
+        return made
 
     # -- uploads -----------------------------------------------------------
 
@@ -916,18 +1022,27 @@ class Handler(BaseHTTPRequestHandler):
         self.wfile.write(body)
 
     def send_clip(self, user, virtual):
+        """A whole clip, or the part asked for, so it can be watched without
+        downloading it all."""
         real, size, sha256 = self.server.vault.file_for_download(user, virtual)
+        part = parse_range(self.headers.get("Range"), size)
+        start, end = part if part else (0, size - 1)
         with open(real, "rb") as handle:
-            self.send_response(200)
+            self.send_response(206 if part else 200)
             self.send_header("Content-Type", "application/octet-stream")
-            self.send_header("Content-Length", str(size))
+            self.send_header("Content-Length", str(end - start + 1))
+            self.send_header("Accept-Ranges", "bytes")
+            if part:
+                self.send_header("Content-Range", f"bytes {start}-{end}/{size}")
+            else:
+                self.send_header("X-SHA256", sha256)
+                self.send_header("X-Size", str(size))
             self.send_header("Content-Disposition", f"attachment; filename*=UTF-8''{quote(real.name)}")
             self.send_header("X-Content-Type-Options", "nosniff")
-            self.send_header("X-SHA256", sha256)
-            self.send_header("X-Size", str(size))
             self.send_header("Cache-Control", "no-store")
             self.end_headers()
-            left = size
+            handle.seek(start)
+            left = end - start + 1
             while left:
                 block = handle.read(min(left, 1 << 16))
                 if not block:
@@ -935,7 +1050,11 @@ class Handler(BaseHTTPRequestHandler):
                     return
                 self.wfile.write(block)
                 left -= len(block)
-        self.audit(user["name"], f"downloaded {virtual}")
+        # Watching asks for many parts, so only the first is worth noting.
+        if not part:
+            self.audit(user["name"], f"downloaded {virtual}")
+        elif start == 0:
+            self.audit(user["name"], f"opened {virtual}")
 
 
 # -- command line ----------------------------------------------------------
@@ -1053,6 +1172,22 @@ def cmd_serve(args):
         while True:
             time.sleep(3600)
             vault.clean()
+
+    def previews():
+        # Fills in clips that arrived without a preview, now and from now on.
+        time.sleep(5)
+        while True:
+            try:
+                made = vault.make_missing_previews()
+                if made:
+                    print(f"made {made} preview(s)", flush=True)
+            except Exception as error:  # a bad clip must not end the worker
+                print(f"preview error: {error!r}", file=sys.stderr, flush=True)
+            time.sleep(60)
+
+    threading.Thread(target=previews, daemon=True).start()
+    if not vault.ffmpeg:
+        print("ffmpeg not found or previews are off: only uploaded previews are shown", flush=True)
 
     threading.Thread(target=sweep, daemon=True).start()
     try:

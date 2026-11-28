@@ -7,10 +7,12 @@ pub mod inbox;
 mod library;
 mod modal;
 mod picker;
+mod player;
 mod setup;
 mod shots;
 mod thumbs;
 mod vaultui;
+mod watch;
 
 use crate::data::{self, Friend, Settings};
 use crate::look::theme::{self, icon, pal, pal_ui};
@@ -98,6 +100,7 @@ pub struct App {
     pub friend_views: std::collections::HashMap<u64, library::View>,
     pub local_tags: Option<(Instant, crate::media::Library)>,
     pub copied: Option<Instant>,
+    pub watch: Option<watch::Watch>,
     came_from_clips: bool,
     pub notes: Vec<(bool, String)>,
     pub vault: vaultui::VaultState,
@@ -130,6 +133,10 @@ impl App {
         };
         let waker = ctx.clone();
         let (node, events) = Node::new(keys, settings.policy(), move || waker.request_repaint());
+        node.set_describer(crate::p2p::Describer {
+            meta: crate::media::describe,
+            preview: |file| crate::media::small_preview(file, crate::p2p::MAX_PREVIEW),
+        });
         let mut app = Self {
             agree: vec![false; crate::notice::AGREE.len()],
             settings,
@@ -155,6 +162,7 @@ impl App {
             friend_views: Default::default(),
             local_tags: None,
             copied: None,
+            watch: None,
             came_from_clips: false,
             notes: Vec::new(),
             vault: Default::default(),
@@ -252,6 +260,14 @@ impl App {
         self.shots.is_none()
     }
 
+    /// Gives a clip that arrived its description and bookmarks in SimpleClip.
+    pub fn annotate(&self, path: &std::path::Path, meta: &crate::vault::Meta) {
+        self.ask_host(serde_json::json!({
+            "do": "annotate", "path": path,
+            "note": meta.note, "tags": meta.tags, "game": meta.game,
+        }));
+    }
+
     /// Asks SimpleClip to do something. False when we are not its page.
     pub fn ask_host(&self, request: serde_json::Value) -> bool {
         match &self.host {
@@ -307,6 +323,7 @@ impl App {
                     self.offers.retain(|o| o.session != session);
                 }
                 Event::RemoteList { .. } => {}
+                Event::Received { path, meta } => self.annotate(&path, &meta),
                 Event::OfferGone { session, xfer } => self
                     .offers
                     .retain(|o| o.session != session || o.xfer != xfer),
@@ -405,6 +422,7 @@ impl App {
 
     fn blocked_by_dialog(&self) -> bool {
         self.dialog.is_some()
+            || self.watch.is_some()
             || self.send.is_some()
             || self.vault.details.is_some()
             || !self.requests.is_empty()
@@ -711,6 +729,14 @@ impl eframe::App for App {
             host.report(badge);
             self.host = Some(host);
         }
+        // Sound must not carry on from a page that is out of sight, or behind
+        // a question.
+        let hidden = self.host.as_ref().is_some_and(|h| !h.on_screen());
+        if hidden || !self.requests.is_empty() || !self.offers.is_empty() {
+            if let Some(w) = &mut self.watch {
+                w.pause();
+            }
+        }
         self.screen(ctx);
         if let Some(mut shots) = self.shots.take() {
             shots.step(self, ctx);
@@ -720,6 +746,7 @@ impl eframe::App for App {
     }
 
     fn on_exit(&mut self, _: Option<&eframe::glow::Context>) {
+        self.watch = None;
         self.vault.stop_all();
         // Ends the tunnel's program with us.
         self.hosting.cloud = hosting::Cloud::Off;
