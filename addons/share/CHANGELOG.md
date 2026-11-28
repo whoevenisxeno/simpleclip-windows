@@ -1,5 +1,10 @@
 # Clip sharing changelog
 
+## 2.3.0
+
+### Added
+- Notifications when a friend wants to connect or to send you a clip and you aren't looking at Sharing, also when SimpleClip is minimised: SimpleClip's popup card, which shows over most games, the Windows notification sound and a flashing taskbar button. You are also told when someone on your Always allow list connects. The popup needs SimpleClip's recorder running. Switch the popup or the sound off in Setup, where you can also send a test.
+
 ## 2.2.0
 
 ### Added

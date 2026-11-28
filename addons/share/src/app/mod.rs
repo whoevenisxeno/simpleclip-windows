@@ -1,5 +1,6 @@
 //! The Clip sharing window.
 
+mod alert;
 mod estimate;
 mod friends;
 mod hosted;
@@ -78,6 +79,7 @@ pub struct App {
     pub settings: Settings,
     pub node: Node,
     events: Receiver<Event>,
+    pub alerts: std::sync::Arc<alert::Switches>,
     pub tab: Tab,
     pub agree: Vec<bool>,
     pub conns: Vec<Conn>,
@@ -137,7 +139,11 @@ impl App {
         let waker = ctx.clone();
         // Copies a crash may have left. Only one window runs at a time.
         crate::shrink::tidy();
-        let (node, events) = Node::new(keys, settings.policy(), move || waker.request_repaint());
+        // Events pass through the notifier, which wakes the window after.
+        let (node, events) = Node::new(keys, settings.policy(), || {});
+        let alerts = std::sync::Arc::new(alert::Switches::default());
+        alerts.set(&settings.prefs);
+        let events = alert::watch(events, alerts.clone(), move || waker.request_repaint());
         node.set_describer(crate::p2p::Describer {
             meta: crate::media::describe,
             preview: |file| crate::media::small_preview(file, crate::p2p::MAX_PREVIEW),
@@ -147,6 +153,7 @@ impl App {
             settings,
             node,
             events,
+            alerts,
             tab: Tab::Friends,
             conns: Vec::new(),
             requests: Vec::new(),
@@ -206,6 +213,7 @@ impl App {
             return;
         }
         self.node.set_policy(self.settings.policy());
+        self.alerts.set(&self.settings.prefs);
         if let Err(e) = data::save(&self.settings) {
             self.note(false, e);
         }
@@ -292,7 +300,7 @@ impl App {
         }
     }
 
-    fn poll_events(&mut self, ctx: &egui::Context) {
+    fn poll_events(&mut self, _ctx: &egui::Context) {
         while let Ok(e) = self.events.try_recv() {
             match e {
                 Event::Request { peer } => {
@@ -301,7 +309,6 @@ impl App {
                         peer.name
                     ));
                     self.requests.push((peer, Instant::now()));
-                    attention(ctx);
                 }
                 Event::RequestGone { session } => {
                     self.requests.retain(|(p, _)| p.session != session)
@@ -346,7 +353,6 @@ impl App {
                         name,
                         size,
                     });
-                    attention(ctx);
                 }
                 Event::Done {
                     name,
@@ -691,12 +697,6 @@ fn decode_png(bytes: &[u8]) -> Option<egui::ColorImage> {
     ))
 }
 
-fn attention(ctx: &egui::Context) {
-    ctx.send_viewport_cmd(egui::ViewportCommand::RequestUserAttention(
-        egui::UserAttentionType::Critical,
-    ));
-}
-
 /// The title of a screen. Inside SimpleClip the page header already has one.
 pub fn heading(app: &App, ui: &mut egui::Ui, title: &str, subtitle: &str) {
     if !app.is_page() {
@@ -752,6 +752,7 @@ impl eframe::App for App {
                 w.pause();
             }
         }
+        self.alerts.find_windows(self.host.as_ref());
         self.screen(ctx);
         if let Some(mut shots) = self.shots.take() {
             shots.step(self, ctx);

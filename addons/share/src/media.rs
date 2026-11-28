@@ -253,6 +253,31 @@ pub fn preview_file(clip: &Path) -> Option<PathBuf> {
     }
 }
 
+/// Asks SimpleClip's recorder for its popup card, the one that says a clip was
+/// saved. False when it isn't running.
+pub fn popup(title: &str, line: &str) -> bool {
+    use interprocess::local_socket::{prelude::*, GenericNamespaced, Stream};
+    let socket =
+        std::env::var("SC_SOCKET").unwrap_or_else(|_| ipc::DEFAULT_SOCKET_NAME.to_string());
+    let Ok(name) = socket.to_ns_name::<GenericNamespaced>() else {
+        return false;
+    };
+    let Ok(stream) = Stream::connect(name) else {
+        return false;
+    };
+    let mut writer = &stream;
+    let mut reader = BufReader::new(&stream);
+    let request = Request::Popup {
+        title: title.to_string(),
+        line: line.to_string(),
+    };
+    if ipc::write_message(&mut writer, &Envelope::new(1, request)).is_err() {
+        return false;
+    }
+    let answer: Result<Option<Envelope<Response>>, _> = ipc::read_message(&mut reader, IPC_VERSION);
+    matches!(answer, Ok(Some(a)) if matches!(a.payload, Response::Ok))
+}
+
 /// The description, bookmarks, game and date of one of your clips.
 pub fn meta_of(file: &Path, library: &Library) -> Meta {
     let name = file
