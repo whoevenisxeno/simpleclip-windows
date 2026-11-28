@@ -39,6 +39,10 @@ or for any other damage.
   channel you already trust** (a voice call with someone you recognise). If the
   codes differ, disconnect.
 - The host approves each new person. "Always allow" remembers that key.
+- Notifications show the other person's name, which they typed themselves, on
+  your screen, and it may appear on a stream or screen share. Anyone with your
+  invite code can cause one. They are limited to a few a minute, and you can
+  switch them off in Setup.
 - A friend can fetch only files on your share list, chosen by number. They
   cannot browse your PC. The list starts empty every time.
 - For a clip on your share list, or one you offer, a friend also gets its

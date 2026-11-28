@@ -53,6 +53,10 @@ pub struct Prefs {
     /// Load the whole clip while watching, not only what is coming up.
     pub load_all: bool,
     pub volume: f32,
+    /// Say when a friend wants to connect or to send a clip and you aren't
+    /// looking: a popup over whatever you're doing, and a sound.
+    pub notify_popup: bool,
+    pub notify_sound: bool,
     /// Sharing turns off after this long with nobody connected.
     pub close_after_min: u32,
 }
@@ -68,6 +72,8 @@ impl Default for Prefs {
             autoplay: true,
             load_all: true,
             volume: 1.0,
+            notify_popup: true,
+            notify_sound: true,
             close_after_min: 120,
         }
     }

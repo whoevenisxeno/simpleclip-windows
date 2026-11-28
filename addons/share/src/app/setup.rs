@@ -22,6 +22,7 @@ pub struct HelpState {
     pub port_text: String,
     check: Option<Slot<Result<Ipv4Addr, String>>>,
     result: Option<(bool, String)>,
+    pub test: Option<Slot<bool>>,
 }
 
 fn switch(s: &mut Section, title: &str, hint: &str, on: &mut bool) -> bool {
@@ -100,6 +101,31 @@ fn preferences(app: &mut App, ui: &mut egui::Ui) {
             &mut prefs.load_all,
         );
     });
+    let mut test = false;
+    widgets::section(ui, Some("Notifications"), |s| {
+        switch(
+            s,
+            "Show a popup",
+            "When a friend wants to connect or to send you a clip and you aren't looking at Sharing. It is SimpleClip's clip saved card, so it shows over most games and needs the recorder running.",
+            &mut prefs.notify_popup,
+        );
+        switch(
+            s,
+            "Play a sound",
+            "The Windows notification sound.",
+            &mut prefs.notify_sound,
+        );
+        s.row(
+            "Try it",
+            "The taskbar button flashes too. Sharing has to stay open in SimpleClip, which may be minimised.",
+            |ui| {
+                test = quiet_button(ui, None, "Send a test").clicked();
+            },
+        );
+    });
+    if test {
+        app.test_notification(ui.ctx());
+    }
     widgets::section(ui, Some("Sharing with friends"), |s| {
         s.row(
             "Turn off when nobody is connected",
@@ -126,6 +152,19 @@ fn preferences(app: &mut App, ui: &mut egui::Ui) {
         if details {
             app.node.set_shares(&app.share_paths);
         }
+    }
+}
+
+impl App {
+    fn test_notification(&mut self, ctx: &egui::Context) {
+        let switches = self.alerts.clone();
+        self.help.test = Some(background(ctx, move || {
+            super::alert::show(
+                &switches,
+                "Marco wants to connect",
+                "This is a test from Sharing",
+            )
+        }));
     }
 }
 
@@ -280,6 +319,9 @@ pub fn show(app: &mut App, ui: &mut egui::Ui, ctx: &egui::Context) {
             app.store();
         }
     });
+    if take(&mut app.help.test) == Some(false) {
+        app.note(false, "No popup: SimpleClip's recorder isn't answering");
+    }
     preferences(app, ui);
     widgets::section(ui, Some("Connection"), |s| {
         let busy = app.help.check.is_some();

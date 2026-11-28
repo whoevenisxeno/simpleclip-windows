@@ -84,6 +84,11 @@ fn watch(parent: isize) {
     });
 }
 
+/// Our own window, when we aren't a page inside SimpleClip. 0 if not found.
+pub fn standalone_window() -> isize {
+    own_window().map_or(0, |w| w.0 as isize)
+}
+
 pub struct Host {
     parent: isize,
     window: Option<isize>,
@@ -151,6 +156,12 @@ impl Host {
                 self.window = Some(window.0 as isize);
             }
         }
+    }
+
+    /// SimpleClip's window and our page in it, as window numbers. The page is
+    /// 0 until it is in place.
+    pub fn windows(&self) -> (isize, isize) {
+        (self.parent, self.window.unwrap_or(0))
     }
 
     /// Whether typing goes to the page. None until it is in place.

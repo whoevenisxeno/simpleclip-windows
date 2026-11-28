@@ -47,6 +47,10 @@ To run a vault, see [vault/README.md](vault/README.md).
 2. The other pastes it under **Join a friend**.
 3. The host sees who is asking, with a safety code, and chooses.
 
+If you aren't looking at Sharing when someone asks to connect or to send you a
+clip, you get a popup, a sound and a flashing taskbar button, even with
+SimpleClip minimised. Sharing has to be running, so don't quit SimpleClip.
+
 | How | When |
 |---|---|
 | Same network or VPN | Together at home, or on Tailscale, Nebula or WireGuard. |
