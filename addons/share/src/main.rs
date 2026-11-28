@@ -33,14 +33,15 @@ fn start_window() -> std::io::Result<()> {
         .map(|_| ())
 }
 
-fn button(request: inbox::Request) {
+/// With `hosted`, SimpleClip shows the page itself, so no window is started.
+fn button(request: inbox::Request, hosted: bool) {
     let what = if request.clip.is_some() {
         "Your clip is ready in Clip sharing"
     } else {
         "Opening Clip sharing"
     };
     let done = inbox::post(&request).and_then(|()| {
-        if inbox::window_open() {
+        if hosted || inbox::window_open() {
             Ok(())
         } else {
             start_window().map_err(|e| e.to_string())
@@ -64,6 +65,7 @@ fn uninstall() {
 fn main() {
     let mut args = std::env::args_os().skip(1);
     let mut request = inbox::Request::default();
+    let (mut parent, mut hosted) = (None, false);
     while let Some(arg) = args.next() {
         match arg.to_str() {
             Some("--uninstall") => return uninstall(),
@@ -75,16 +77,23 @@ fn main() {
             }
             Some("--clip") => request.clip = args.next().map(PathBuf::from),
             Some("--clips" | "--also") => request.clips.extend(args.next().map(PathBuf::from)),
+            // SimpleClip 7.7.0 and later: show ourselves inside its window.
+            Some("--host") => parent = args.next().and_then(|a| a.to_str()?.parse::<isize>().ok()),
+            Some("--hosted") => hosted = true,
             Some("--set") => {
                 args.next();
             }
             _ => {}
         }
     }
-    if !request.action.is_empty() {
-        return button(request);
+    if parent.is_none() && !request.action.is_empty() {
+        return button(request, hosted);
     }
-    if let Err(e) = app::run() {
+    if let Err(e) = app::run(parent) {
+        // A page reports a failure by stopping; SimpleClip says so.
+        if parent.is_some() {
+            std::process::exit(1);
+        }
         rfd::MessageDialog::new()
             .set_title("Clip sharing")
             .set_description(format!("Clip sharing couldn't start: {e}"))

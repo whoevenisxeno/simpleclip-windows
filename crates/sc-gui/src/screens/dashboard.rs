@@ -693,6 +693,17 @@ pub fn addon_replies(app: &mut ScApp) {
     let Some((reply, job)) = app.settings.addon.answer() else {
         return;
     };
+    // A button that feeds an add-on's page takes you to the page.
+    let paged = app
+        .settings
+        .addon
+        .pages()
+        .iter()
+        .any(|p| p.addon == job.addon);
+    if paged && !matches!(reply, Reply::Error(_)) {
+        app.sheet.open = None;
+        app.goto(crate::app::Screen::Addon(job.addon.clone()));
+    }
     match reply {
         Reply::Open(path)
             if path.is_file()

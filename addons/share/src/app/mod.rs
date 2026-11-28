@@ -1,6 +1,8 @@
 //! The Clip sharing window.
 
 mod friends;
+mod help;
+mod hosted;
 pub mod inbox;
 mod modal;
 mod safety;
@@ -21,6 +23,7 @@ use std::time::{Duration, Instant};
 const IDLE_CLOSE: Duration = Duration::from_secs(2 * 3600);
 const RENEW_EVERY: Duration = Duration::from_secs((net::LEASE_SECS / 2) as u64);
 const SHIELD: &str = "\u{EA18}";
+const HELP: &str = "\u{E897}";
 /// How often to check whether SimpleClip's theme was changed.
 const THEME_CHECK: Duration = Duration::from_secs(3);
 
@@ -53,6 +56,7 @@ pub fn take<T>(slot: &mut Option<Slot<T>>) -> Option<T> {
 pub enum Tab {
     Friends,
     Vault,
+    Help,
     Safety,
 }
 
@@ -104,6 +108,9 @@ pub struct App {
     pub ready: Option<PathBuf>,
     pub notes: Vec<(bool, String)>,
     pub vault: vaultui::VaultState,
+    pub help: help::HelpState,
+    /// Set when we are a page inside SimpleClip.
+    host: Option<hosted::Host>,
     idle_since: Instant,
     theme: (String, Option<String>),
     next_theme: Instant,
@@ -118,6 +125,7 @@ impl App {
         ctx: &egui::Context,
         lock: Option<std::fs::File>,
         shots: Option<shots::Shots>,
+        host: Option<hosted::Host>,
     ) -> Result<Self, String> {
         theme::install_fonts(ctx);
         let theme = look::app_choice();
@@ -153,6 +161,8 @@ impl App {
             ready: None,
             notes: Vec::new(),
             vault: Default::default(),
+            help: Default::default(),
+            host,
             idle_since: Instant::now(),
             theme,
             next_theme: Instant::now() + THEME_CHECK,
@@ -276,6 +286,10 @@ impl App {
         while let Ok(e) = self.events.try_recv() {
             match e {
                 Event::Request { peer } => {
+                    self.tell_host(&format!(
+                        "{} wants to connect. Open Sharing to answer",
+                        peer.name
+                    ));
                     self.requests.push((peer, Instant::now()));
                     attention(ctx);
                 }
@@ -314,6 +328,7 @@ impl App {
                     name,
                     size,
                 } => {
+                    self.tell_host("A friend wants to send you a clip. Open Sharing to answer");
                     self.offers.push(Offer {
                         session,
                         xfer,
@@ -328,6 +343,10 @@ impl App {
                     result,
                 } => match result {
                     Ok(Some(path)) => {
+                        if let Some(host) = &self.host {
+                            host.ask(serde_json::json!({ "do": "rescan" }));
+                        }
+                        self.tell_host(&format!("Received {name}"));
                         self.note(true, format!("Saved {}", path.display()));
                     }
                     Ok(None) => self.note(true, format!("Sent {name}")),
@@ -337,6 +356,13 @@ impl App {
                     }
                 },
             }
+        }
+    }
+
+    /// A message in SimpleClip, for when our page is not the one on screen.
+    fn tell_host(&self, text: &str) {
+        if let Some(host) = self.host.as_ref().filter(|h| !h.on_screen()) {
+            host.toast(text, false);
         }
     }
 
@@ -419,7 +445,7 @@ impl App {
         match self.tab {
             Tab::Friends => self.add_shares(files),
             Tab::Vault => self.ask_upload(files),
-            Tab::Safety => {}
+            Tab::Help | Tab::Safety => {}
         }
     }
 
@@ -464,6 +490,7 @@ impl App {
         for (tab, glyph, label, badge) in [
             (Tab::Friends, icon::SHARE, "Friends", friends),
             (Tab::Vault, icon::FOLDER, "Vault", None),
+            (Tab::Help, HELP, "Setup & help", None),
             (Tab::Safety, SHIELD, "Safety", None),
         ] {
             if widgets::nav_item(ui, glyph, label, self.tab == tab, badge.as_deref()).clicked() {
@@ -515,6 +542,58 @@ impl App {
             });
     }
 
+    pub fn is_page(&self) -> bool {
+        self.host.is_some()
+    }
+
+    /// The top of the page inside SimpleClip: a title, tabs and the port state.
+    fn page_header(&mut self, ui: &mut egui::Ui) {
+        let p = pal_ui(ui);
+        ui.horizontal(|ui| {
+            ui.label(
+                RichText::new("Sharing")
+                    .font(FontId::new(30.0, theme::semibold()))
+                    .color(p.text),
+            );
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if self.node.port().is_some()
+                    && widgets::quiet_button(ui, None, "Close port").clicked()
+                {
+                    let ctx = ui.ctx().clone();
+                    self.close_port(&ctx);
+                }
+                let (color, word) = match self.node.port() {
+                    Some(port) => (p.orange, format!("Port {port} is open")),
+                    None => (p.green, "Port closed".to_string()),
+                };
+                ui.label(RichText::new(word).size(13.0).color(p.text_2));
+                widgets::dot(ui, color);
+            });
+        });
+        ui.label(RichText::new("Send clips to friends, or keep them in a vault.").color(p.text_2));
+        ui.add_space(8.0);
+        let mut tab = self.tab;
+        let options = [
+            (Tab::Friends, "Friends"),
+            (Tab::Vault, "Vault"),
+            (Tab::Help, "Setup & help"),
+            (Tab::Safety, "Safety"),
+        ];
+        if widgets::segmented(ui, &mut tab, &options) {
+            self.tab = tab;
+        }
+        ui.add_space(14.0);
+    }
+
+    fn page_body(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        match self.tab {
+            Tab::Friends => friends::show(self, ui, ctx),
+            Tab::Vault => vaultui::show(self, ui, ctx),
+            Tab::Help => help::show(self, ui, ctx),
+            Tab::Safety => safety::show(self, ui),
+        }
+    }
+
     /// Transfers and the latest news, along the bottom.
     fn activity(&mut self, ctx: &egui::Context, free: bool) {
         let busy = !self.node.progress().is_empty() || self.vault.transferring();
@@ -555,6 +634,35 @@ impl App {
             return;
         }
         let free = !self.blocked_by_dialog();
+        if self.is_page() {
+            self.activity(ctx, free);
+            egui::CentralPanel::default()
+                .frame(egui::Frame::none().fill(p.bg))
+                .show(ctx, |ui| {
+                    ui.add_enabled_ui(free, |ui| {
+                        egui::ScrollArea::vertical()
+                            .auto_shrink([false, false])
+                            .show(ui, |ui| {
+                                // The same column SimpleClip uses for its own pages.
+                                let avail = ui.available_width();
+                                let content = avail.min(980.0) - 56.0;
+                                let side = ((avail - content) / 2.0).max(28.0);
+                                ui.horizontal_top(|ui| {
+                                    ui.add_space(side);
+                                    ui.vertical(|ui| {
+                                        ui.set_width(content.max(320.0));
+                                        ui.add_space(26.0);
+                                        self.page_header(ui);
+                                        self.page_body(ui, ctx);
+                                        ui.add_space(32.0);
+                                    });
+                                });
+                            });
+                    });
+                });
+            modal::show(self, ctx);
+            return;
+        }
         egui::SidePanel::left("sidebar")
             .exact_width(215.0)
             .resizable(false)
@@ -571,11 +679,7 @@ impl App {
             ui.add_enabled_ui(free, |ui| {
                 egui::ScrollArea::vertical()
                     .auto_shrink([false, false])
-                    .show(ui, |ui| match self.tab {
-                        Tab::Friends => friends::show(self, ui, ctx),
-                        Tab::Vault => vaultui::show(self, ui, ctx),
-                        Tab::Safety => safety::show(self, ui),
-                    });
+                    .show(ui, |ui| self.page_body(ui, ctx));
             });
         });
         modal::show(self, ctx);
@@ -606,6 +710,13 @@ fn attention(ctx: &egui::Context) {
     ));
 }
 
+/// The title of a screen. Inside SimpleClip the page header already has one.
+pub fn heading(app: &App, ui: &mut egui::Ui, title: &str, subtitle: &str) {
+    if !app.is_page() {
+        widgets::page_title(ui, title, Some(subtitle));
+    }
+}
+
 pub fn file_label(path: &std::path::Path) -> String {
     let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("clip");
     safe::clean_text(name, 120)
@@ -622,6 +733,18 @@ impl eframe::App for App {
         }
         if self.shots.is_none() {
             self.follow_theme(ctx);
+        }
+        if let Some(mut host) = self.host.take() {
+            host.step(ctx);
+            let badge = if !self.requests.is_empty() || !self.offers.is_empty() {
+                "!"
+            } else if self.node.port().is_some() {
+                "Open"
+            } else {
+                ""
+            };
+            host.report(badge);
+            self.host = Some(host);
         }
         self.screen(ctx);
         if let Some(mut shots) = self.shots.take() {
@@ -649,7 +772,8 @@ impl eframe::App for App {
     }
 }
 
-pub fn run() -> Result<(), String> {
+/// `parent` is SimpleClip's window when we are shown as a page inside it.
+pub fn run(parent: Option<isize>) -> Result<(), String> {
     let shots = shots::Shots::from_env();
     let lock = if shots.is_some() {
         None
@@ -662,7 +786,15 @@ pub fn run() -> Result<(), String> {
     let mut viewport = egui::ViewportBuilder::default()
         .with_inner_size([1080.0, 760.0])
         .with_min_inner_size([820.0, 560.0])
-        .with_title("SimpleClip - Clip sharing");
+        .with_title(hosted::TITLE);
+    if parent.is_some() {
+        // Starts off screen and without a frame, until SimpleClip places it.
+        viewport = viewport
+            .with_decorations(false)
+            .with_taskbar(false)
+            .with_min_inner_size([1.0, 1.0])
+            .with_position([hosted::AWAY as f32, hosted::AWAY as f32]);
+    }
     if let Some(i) = decode_png(LOGO) {
         viewport = viewport.with_icon(egui::IconData {
             width: i.size[0] as u32,
@@ -682,7 +814,10 @@ pub fn run() -> Result<(), String> {
     eframe::run_native(
         "SimpleClip - Clip sharing",
         options,
-        Box::new(move |cc| Ok(Box::new(App::new(&cc.egui_ctx, lock, shots)?))),
+        Box::new(move |cc| {
+            let host = parent.map(hosted::Host::new);
+            Ok(Box::new(App::new(&cc.egui_ctx, lock, shots, host)?))
+        }),
     )
     .map_err(|e| e.to_string())
 }

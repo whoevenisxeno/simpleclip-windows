@@ -10,7 +10,7 @@ use eframe::egui::{self, FontId, RichText};
 use std::net::{SocketAddr, SocketAddrV4};
 
 pub fn show(app: &mut App, ui: &mut egui::Ui, ctx: &egui::Context) {
-    widgets::page_title(ui, "Friends", Some("Send clips straight from your PC to theirs. Encrypted, and nothing opens until you say so."));
+    super::heading(app, ui, "Friends", "Send clips straight from your PC to theirs. Encrypted, and nothing opens until you say so.");
     ready_banner(app, ui);
     connected(app, ui);
     widgets::section(ui, Some("Connect"), |s| {

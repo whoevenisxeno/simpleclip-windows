@@ -13,6 +13,8 @@ pub enum Screen {
     Gallery,
     Edit(PathBuf),
     Settings,
+    /// An add-on's own page, by add-on id.
+    Addon(String),
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -62,6 +64,9 @@ pub struct ScApp {
     pub updater: crate::update::Updater,
     shot: Option<Shot>,
     tags_read: Option<Instant>,
+    #[cfg(windows)]
+    pages: crate::page::Pages,
+    asks_read: Option<Instant>,
 }
 
 #[derive(Default)]
@@ -232,6 +237,9 @@ impl ScApp {
             updater: Default::default(),
             shot,
             tags_read: None,
+            #[cfg(windows)]
+            pages: Default::default(),
+            asks_read: None,
         };
         #[cfg(windows)]
         if app.shot.is_some() {
@@ -334,6 +342,9 @@ impl eframe::App for ScApp {
         }
         self.autosave(ctx);
 
+        #[cfg(windows)]
+        self.addon_pages_tick(ctx);
+
         if self.screen == Screen::Wizard {
             egui::CentralPanel::default().show(ctx, |ui| screens::wizard::view(self, ui));
         } else {
@@ -351,6 +362,11 @@ impl eframe::App for ScApp {
             egui::CentralPanel::default()
                 .frame(egui::Frame::none().fill(p.bg))
                 .show(ctx, |ui| {
+                    #[cfg(windows)]
+                    if let Screen::Addon(id) = self.screen.clone() {
+                        self.addon_page(ui, &id);
+                        return;
+                    }
                     if self.screen == Screen::Settings {
                         let avail = ui.available_width();
                         let content = avail.min(1040.0) - 56.0;
@@ -382,7 +398,7 @@ impl eframe::App for ScApp {
                                         Screen::Edit(path) => {
                                             screens::editor::view(self, ui, &path)
                                         }
-                                        Screen::Settings | Screen::Wizard => {}
+                                        Screen::Settings | Screen::Wizard | Screen::Addon(_) => {}
                                     }
                                     ui.add_space(32.0);
                                 });
@@ -423,6 +439,8 @@ impl eframe::App for ScApp {
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        #[cfg(windows)]
+        self.pages.close();
         let _ = self.library.save();
         self.flush_config();
     }
@@ -463,9 +481,16 @@ impl ScApp {
                 || matches!((&self.screen, &screen), (Screen::Edit(_), Screen::Gallery));
             let badge =
                 (screen == Screen::Gallery && clip_count > 0).then(|| clip_count.to_string());
+            let after_clips = screen == Screen::Gallery;
             if widgets::nav_item(ui, glyph, label, selected, badge.as_deref()).clicked() {
                 self.goto(screen);
             }
+            #[cfg(windows)]
+            if after_clips {
+                self.addon_nav(ui);
+            }
+            #[cfg(not(windows))]
+            let _ = after_clips;
         }
 
         const FOOT: f32 = 116.0;
@@ -501,6 +526,156 @@ impl ScApp {
                 }
             });
         });
+    }
+
+    /// Add-ons with a page of their own go right under Clips. With none
+    /// installed, nothing is drawn here.
+    #[cfg(windows)]
+    fn addon_nav(&mut self, ui: &mut egui::Ui) {
+        if self.shot.is_none() {
+            self.settings.addon.refresh();
+        }
+        for page in self.settings.addon.pages() {
+            let selected = matches!(&self.screen, Screen::Addon(id) if id == &page.addon);
+            let badge = self.settings.addon.badge(&page.addon);
+            let glyph = crate::addon::glyph(&page.button.icon);
+            let label = &page.button.label;
+            if widgets::nav_item(ui, glyph, label, selected, badge.as_deref()).clicked() {
+                self.pages.retry();
+                self.goto(Screen::Addon(page.addon.clone()));
+            }
+        }
+    }
+
+    #[cfg(windows)]
+    fn addon_context(&mut self, ctx: &egui::Context) -> crate::addon::Context {
+        let p = theme::pal(ctx);
+        let hex = |c: Color32| format!("#{:02x}{:02x}{:02x}", c.r(), c.g(), c.b());
+        let theme = serde_json::json!({
+            "dark": p.dark, "bg": hex(p.bg), "sidebar": hex(p.sidebar), "card": hex(p.card),
+            "card_hi": hex(p.card_hi), "line": hex(p.line), "text": hex(p.text),
+            "text_2": hex(p.text_2), "text_3": hex(p.text_3), "accent": hex(p.accent),
+            "green": hex(p.green), "red": hex(p.red), "orange": hex(p.orange),
+        })
+        .to_string();
+        self.settings.addon.set_theme_text(theme.clone());
+        crate::addon::Context {
+            clips: screens::gallery::library_dirs(self),
+            theme,
+        }
+    }
+
+    /// Whether something of ours has to be drawn over the page. The page is a
+    /// window of its own and would cover it.
+    #[cfg(windows)]
+    fn covers_page(&self) -> bool {
+        self.sheet.open.is_some()
+            || self.sheet.manage
+            || self.sheet.ask.is_some()
+            || self.sheet.folder_dialog.is_some()
+            || self.share.is_some()
+            || self.updater.open
+            || self.star.is_showing()
+    }
+
+    #[cfg(windows)]
+    fn addon_page(&mut self, ui: &mut egui::Ui, id: &str) {
+        let Some(home) = self
+            .settings
+            .addon
+            .pages()
+            .into_iter()
+            .find(|h| h.addon == id)
+        else {
+            self.pages.close();
+            self.goto(Screen::Dashboard);
+            return;
+        };
+        if self.covers_page() || self.settings.addon.busy_for(id).is_some() {
+            self.pages.hide();
+            return;
+        }
+        let mut area = ui.max_rect();
+        // Leaves room for a message at the bottom.
+        if self.toast.is_some() {
+            area.max.y -= 80.0;
+        }
+        let k = ui.ctx().pixels_per_point();
+        let spot =
+            [area.min.x, area.min.y, area.width(), area.height()].map(|v| (v * k).round() as i32);
+        let context = self.addon_context(ui.ctx());
+        let p = theme::pal_ui(ui);
+        match self.pages.show(&home, spot, &context) {
+            crate::page::PageState::Ready => {}
+            crate::page::PageState::Starting => {
+                ui.centered_and_justified(|ui| {
+                    ui.add(egui::Spinner::new().color(p.accent).size(28.0));
+                });
+                ui.ctx().request_repaint_after(Duration::from_millis(50));
+            }
+            crate::page::PageState::Failed(why) => {
+                ui.vertical_centered(|ui| {
+                    ui.add_space(area.height() * 0.35);
+                    ui.label(RichText::new(why).color(p.text_2));
+                    ui.add_space(10.0);
+                    if widgets::primary_button(ui, Some(icon::REFRESH), "Try again").clicked() {
+                        self.pages.retry();
+                    }
+                });
+            }
+        }
+    }
+
+    /// Keeps add-on pages in step with the rest of the app and does what
+    /// add-ons asked for.
+    #[cfg(windows)]
+    fn addon_pages_tick(&mut self, ctx: &egui::Context) {
+        if self.shot.is_some() {
+            return;
+        }
+        if ctx.input(|i| i.viewport().close_requested()) {
+            self.pages.close();
+        }
+        if let Some(id) = self.pages.running().map(str::to_string) {
+            let on_screen = matches!(&self.screen, Screen::Addon(s) if s == &id);
+            let shop = &self.settings.addon;
+            // Removing or updating needs the add-on's program to be free.
+            if shop.busy_for(&id).is_some() || (!on_screen && shop.staged(&id)) {
+                self.pages.close();
+            } else if !on_screen {
+                self.pages.hide();
+            }
+        }
+        if self.asks_read.is_some_and(|t| t.elapsed() < ASKS_EVERY) {
+            return;
+        }
+        self.asks_read = Some(Instant::now());
+        self.settings.addon.refresh();
+        let folders = self.settings.addon.folders();
+        if folders.is_empty() {
+            return;
+        }
+        // Badges and requests have to arrive while the app is sitting idle.
+        ctx.request_repaint_after(ASKS_EVERY);
+        for (id, dir) in folders {
+            for ask in crate::hostapi::take(&dir) {
+                use crate::hostapi::Ask;
+                match ask {
+                    Ask::Toast { text, warn } => {
+                        let kind = if warn { ToastKind::Warn } else { ToastKind::Ok };
+                        self.toast(text, kind);
+                    }
+                    Ask::Play { path } => screens::gallery::play(self, &path),
+                    Ask::Rescan => self.gallery.rescan(),
+                    Ask::OpenPage => {
+                        let has_page = self.settings.addon.pages().iter().any(|p| p.addon == id);
+                        if has_page && self.screen != Screen::Wizard {
+                            self.goto(Screen::Addon(id.clone()));
+                        }
+                    }
+                }
+            }
+        }
     }
 
     fn status_block(&mut self, ui: &mut egui::Ui) {
@@ -615,6 +790,7 @@ struct Shot {
 }
 
 const TAGS_EVERY: Duration = Duration::from_secs(2);
+const ASKS_EVERY: Duration = Duration::from_millis(700);
 
 const SHOT_PLAN: &[(&str, bool)] = &[
     ("home", true),

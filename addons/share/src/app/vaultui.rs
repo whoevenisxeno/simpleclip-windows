@@ -326,7 +326,12 @@ pub fn show(app: &mut App, ui: &mut egui::Ui, ctx: &egui::Context) {
         .as_ref()
         .filter(|_| app.vault.connected())
         .map_or("Vault".to_string(), |i| i.name.clone());
-    widgets::page_title(ui, &title, Some("A clip folder on a server that you or a friend runs. Use it like a folder of your own."));
+    super::heading(
+        app,
+        ui,
+        &title,
+        "A clip folder on a server that you or a friend runs. Use it like a folder of your own.",
+    );
     if !app.vault.connected() {
         return join_card(app, ui);
     }
