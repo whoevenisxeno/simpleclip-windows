@@ -14,31 +14,7 @@ env:
   RUSTFLAGS: "-D warnings"
 
 jobs:
-  build-test:
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
-      - name: Install FFmpeg and PipeWire dev libs
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends \
-            libavcodec-dev libavformat-dev libavutil-dev libavfilter-dev \
-            libavdevice-dev libswscale-dev libswresample-dev libva-dev \
-            libpipewire-0.3-dev libclang-dev pkg-config clang
-      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca
-        with:
-          toolchain: stable
-          components: rustfmt, clippy
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
-      - name: Format
-        run: cargo fmt --all --check
-      - name: Clippy
-        run: cargo clippy --all-targets --all-features -- -D warnings
-      - name: Build
-        run: cargo build --workspace
-      - name: Test
-        run: cargo test --workspace
-
+  # SimpleClip is a Windows app. Its Linux version has its own repository.
   windows:
     runs-on: windows-latest
     env:
@@ -62,6 +38,8 @@ jobs:
           toolchain: stable
           components: clippy
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+      - name: Format
+        run: cargo fmt --all --check
       - name: Clippy
         run: cargo clippy --workspace --all-targets -- -D warnings
       - name: Test
@@ -70,6 +48,14 @@ jobs:
       - name: Find the failing window test
         if: failure()
         run: cargo test -p sc-gui -- --test-threads=1
+      - name: Does it crash with the encoder it picks?
+        if: failure()
+        run: cargo test -p sc-gui saving_a_plain_cut_exactly -- --test-threads=1 --nocapture
+      - name: Does it crash with software encoding only?
+        if: failure()
+        env:
+          SC_ENCODER: libx264
+        run: cargo test -p sc-gui saving_a_plain_cut_exactly -- --test-threads=1 --nocapture
       - name: Build release
         run: cargo build --release --workspace
 
