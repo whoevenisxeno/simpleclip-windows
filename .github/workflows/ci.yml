@@ -66,6 +66,10 @@ jobs:
         run: cargo clippy --workspace --all-targets -- -D warnings
       - name: Test
         run: cargo test --workspace
+      # One at a time, so the last name printed is the test that went wrong.
+      - name: Find the failing window test
+        if: failure()
+        run: cargo test -p sc-gui -- --test-threads=1
       - name: Build release
         run: cargo build --release --workspace
 
