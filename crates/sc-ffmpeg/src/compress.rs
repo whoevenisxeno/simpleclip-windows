@@ -48,7 +48,7 @@ fn err(e: ff::Error) -> Error {
 
 pub fn source_fps(path: &Path) -> Result<u32> {
     crate::init()?;
-    let ictx = ff::format::input(&path).map_err(err)?;
+    let ictx = crate::input::open_input(path).map_err(err)?;
     let s = ictx
         .streams()
         .best(ff::media::Type::Video)
@@ -276,7 +276,7 @@ fn read_frames(
     min_gap: f64,
     send: &SyncSender<(f64, Vec<u8>)>,
 ) -> Result<()> {
-    let mut ictx = ff::format::input(&src).map_err(err)?;
+    let mut ictx = crate::input::open_input(src).map_err(err)?;
     let (index, params, tb) = {
         let s = ictx
             .streams()

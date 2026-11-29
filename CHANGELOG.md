@@ -2,6 +2,15 @@
 
 Versions: a big update raises the first number, a minor update the middle one, and a bug fix the last one.
 
+## 7.8.1
+
+### Fixed
+- Security: SimpleClip now opens only MP4, MOV, MKV, WebM and picture files, judged by what is really inside, and a clip can no longer make it read another file or the network.
+- Security: an update without a checksum, or with a version number that makes no sense, is not installed.
+- Security: the recorder refuses an endlessly long command.
+- Game events 1.0.1 (add-on): reports sent by a web page are ignored.
+- Updated libraries with published security notices.
+
 ## 7.8.0
 
 ### Added

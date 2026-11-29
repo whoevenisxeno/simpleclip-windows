@@ -44,6 +44,9 @@ pub struct Hosting {
     pub cloud: Cloud,
     /// A router answer that will arrive after the port was already closed.
     late: Option<Slot<Result<net::RouterPort, String>>>,
+    /// Looked up when sharing starts: is this a Public network?
+    looking: Option<Slot<bool>>,
+    pub on_public: bool,
     /// Removing the router rule in the background; true when it worked.
     unmapping: Option<Slot<bool>>,
 }
@@ -69,6 +72,10 @@ impl App {
             self.store();
         }
         self.idle_since = Instant::now();
+        // Through a tunnel nothing on the network can reach the port.
+        self.hosting.on_public = false;
+        self.hosting.looking =
+            (way != Way::Tunnel).then(|| background(ctx, net::on_public_network));
         match way {
             Way::Local => {}
             Way::Router => {
@@ -165,6 +172,9 @@ impl App {
     }
 
     pub fn poll_hosting(&mut self, ctx: &egui::Context) {
+        if let Some(public) = take(&mut self.hosting.looking) {
+            self.hosting.on_public = public;
+        }
         if let Some(answer) = take(&mut self.hosting.late) {
             if answer.is_ok() {
                 self.unmap(ctx);

@@ -9,6 +9,9 @@ use std::path::PathBuf;
 pub const IPC_VERSION: u32 = 1;
 
 pub const DEFAULT_SOCKET_NAME: &str = "simpleclip.sock";
+/// One message is one line. A longer one is refused instead of being read into
+/// memory without end.
+const MAX_LINE: u64 = 32 * 1024 * 1024;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "cmd", rename_all = "snake_case")]
@@ -153,9 +156,14 @@ pub fn read_message<R: BufRead, T: for<'de> Deserialize<'de>>(
     expected_version: u32,
 ) -> Result<Option<Envelope<T>>> {
     let mut line = String::new();
-    let n = r.read_line(&mut line)?;
+    let n = std::io::Read::take(&mut *r, MAX_LINE).read_line(&mut line)?;
     if n == 0 {
         return Ok(None);
+    }
+    if n as u64 >= MAX_LINE && !line.ends_with('\n') {
+        return Err(
+            std::io::Error::new(std::io::ErrorKind::InvalidData, "message too long").into(),
+        );
     }
     let env: Envelope<T> = serde_json::from_str(line.trim_end())?;
     if env.version != expected_version {
@@ -178,6 +186,13 @@ mod tests {
             Response::Region { tint, .. } => assert!(tint.is_none()),
             other => panic!("{other:?}"),
         }
+    }
+
+    #[test]
+    fn an_endless_message_is_refused() {
+        let endless = std::io::BufReader::new(std::io::repeat(b'a'));
+        let mut reader = endless;
+        assert!(read_message::<_, Request>(&mut reader, IPC_VERSION).is_err());
     }
 
     #[test]

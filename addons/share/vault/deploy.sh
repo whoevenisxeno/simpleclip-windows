@@ -53,7 +53,32 @@ run 'tr -d "\r" > ~/sc-vault/server.py' < "$here/server.py"
 
 run "test -f ~/sc-vault/data/config.json || python3 ~/sc-vault/server.py --root ~/sc-vault/data init --quota-gb $quota"
 
-run 'cat > ~/.config/systemd/user/sc-vault.service' <<EOF
+# The vault opens files other people send, so it is shut in: it sees nothing of
+# your home folder but its own, cannot use sudo or Docker even if your account
+# can, and cannot see or touch your other programs. This needs no
+# administrator. Some systems don't allow it, which is checked below.
+sandbox='PrivateUsers=yes
+PrivatePIDs=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectSystem=strict
+ProtectHome=tmpfs
+BindReadOnlyPaths=%h/sc-vault
+BindPaths=%h/sc-vault/data
+InaccessiblePaths=-/run/docker.sock -/run/docker -/run/containerd -/run/dbus -/run/user
+ProtectProc=invisible
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictAddressFamilies=AF_INET AF_INET6
+RestrictNamespaces=user net
+RestrictSUIDSGID=yes
+LockPersonality=yes
+SystemCallArchitectures=native
+CapabilityBoundingSet='
+
+write_unit() {
+  run 'cat > ~/.config/systemd/user/sc-vault.service' <<EOF
 [Unit]
 Description=SimpleClip vault
 After=network-online.target
@@ -65,12 +90,35 @@ RestartSec=5
 UMask=0077
 NoNewPrivileges=yes
 MemoryMax=768M
+$1
 
 [Install]
 WantedBy=default.target
 EOF
+  run 'systemctl --user daemon-reload && systemctl --user enable sc-vault.service && systemctl --user restart sc-vault.service'
+}
 
-run 'systemctl --user daemon-reload && systemctl --user enable sc-vault.service && systemctl --user restart sc-vault.service'
+# Running, and answering on its port, from inside the sandbox.
+answers() {
+  sleep 3
+  run "systemctl --user is-active --quiet sc-vault.service && python3 -c 'import socket; socket.create_connection((\"127.0.0.1\", $port), 5)'" 2>/dev/null
+}
+
+# PrivatePIDs needs systemd 257, and an older one would skip it without a word.
+shut_in=0
+if run 'test "$(systemctl --version | awk "NR==1{print \$2}")" -ge 257'; then
+  write_unit "$sandbox"
+  if answers; then shut_in=1; fi
+fi
+if [ $shut_in -eq 1 ]; then
+  echo "The vault is sandboxed."
+else
+  write_unit ""
+  echo "WARNING: this server can't sandbox the vault. Making previews on the server is" >&2
+  echo "turned off, because it would open uploaded files with all your account's rights." >&2
+  run 'python3 -c "import json, pathlib; p = pathlib.Path.home() / \"sc-vault/data/config.json\"; c = json.loads(p.read_text()); c[\"make_previews\"] = False; p.write_text(json.dumps(c))" && systemctl --user restart sc-vault.service'
+fi
+
 # Lets the service run while you are logged out and after a reboot.
 run 'loginctl enable-linger "$USER"' \
   || echo "Could not enable lingering: the vault will stop when you log out." >&2

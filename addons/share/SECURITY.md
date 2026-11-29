@@ -146,9 +146,15 @@ or for any other damage.
 - **The server also runs FFmpeg** on uploads, to make missing previews. A
   specially made file could attack a bug in it, and members choose what is
   uploaded. It runs one at a time, with limits on time, memory and output, at low
-  priority, and is told to read only local files in the format the name claims,
-  but it is **not sandboxed**. The owner should keep FFmpeg updated, or set
-  `"make_previews": false` in `config.json`.
+  priority, without network, and is told to read only that file in the format
+  the name claims.
+- `deploy.sh` shuts the whole vault in (systemd 257 or newer, no administrator
+  needed): it sees only its own folder, cannot use `sudo` or Docker even if the
+  account running it can, and cannot see other programs. It can still use the
+  network, and a flaw in FFmpeg could still reach the vault's own clips. Where
+  this isn't available, `deploy.sh` switches server previews off. If you run
+  `server.py` some other way, you get none of this: use a separate account with
+  no `sudo` or Docker, or set `"make_previews": false`. Keep FFmpeg updated.
 - **A vault is not a backup.** Data can be lost.
 
 ## What is stored on your PC

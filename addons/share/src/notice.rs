@@ -73,6 +73,11 @@ pub const ON_VAULT: &str =
     "While you share, other people with a key to your vault see that you are, and get your invite code, \
 which holds your network address (or tunnel address). You still approve anyone not on your Always allow list.";
 
+pub const PUBLIC_NETWORK: &str =
+    "Windows counts this network as Public. Anyone on it can try to reach you while you share. In a cafe, hotel or \
+school, use a Cloudflare tunnel. At home, set the network to Private in Windows settings and, in Windows Security \
+under Allow an app through firewall, untick Public for sc-share.";
+
 pub const SHARE_LIST: &str =
     "Every friend connected to you can see and download everything on this \
 list, with each clip's preview, bookmarks and description. It is empty again the next time you start.";

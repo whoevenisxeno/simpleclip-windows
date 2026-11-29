@@ -29,7 +29,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, quote, urlsplit
 
-VERSION = "1.4.0"
+VERSION = "1.5.0"
 GB = 1_000_000_000
 MEDIA = ("mp4", "mkv", "mov", "webm", "png", "jpg", "jpeg")
 ROLES = ("viewer", "member", "admin")
@@ -198,6 +198,20 @@ def small_process():
     resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
 
 
+def cut_off_prefix():
+    """How to start a program with no network at all, where the system allows
+    it without extra rights. The preview maker needs only the one file."""
+    unshare = shutil.which("unshare") if os.name == "posix" else None
+    if unshare:
+        prefix = [unshare, "--user", "--net"]
+        try:
+            if subprocess.run([*prefix, "true"], capture_output=True, timeout=10, check=False).returncode == 0:
+                return prefix
+        except (OSError, subprocess.SubprocessError):
+            pass
+    return []
+
+
 class Vault:
     """All rules about who may do what live here, apart from HTTP."""
 
@@ -229,6 +243,7 @@ class Vault:
         # never written to disk or the log.
         self.sharing = {}
         self.ffmpeg = shutil.which("ffmpeg") if self.config["make_previews"] else None
+        self.cut_off = cut_off_prefix() if self.ffmpeg else []
         self.no_preview = set()
         self.preview_turn = threading.Lock()
         for stale in self.uploads_dir.glob("*.part"):
@@ -600,7 +615,7 @@ class Vault:
         """One small PNG taken from a clip, or None."""
         for seek in ("1", "0"):
             command = [
-                self.ffmpeg, "-nostdin", "-v", "error", "-protocol_whitelist", "file",
+                *self.cut_off, self.ffmpeg, "-nostdin", "-v", "error", "-protocol_whitelist", "file",
                 "-f", DEMUXERS[ext],
                 *(["-ss", seek] if DEMUXERS[ext] in ("mov", "matroska") else []),
                 "-i", "file:" + str(source), "-frames:v", "1", "-an", "-sn",
@@ -850,6 +865,12 @@ class Handler(BaseHTTPRequestHandler):
     def log_message(self, *args):
         pass
 
+    def end_headers(self):
+        # Browsers and well behaved clients keep to HTTPS from then on. Over
+        # plain HTTP, as on a home network, the header is ignored.
+        self.send_header("Strict-Transport-Security", "max-age=31536000")
+        super().end_headers()
+
     def audit(self, who, text):
         if not self.server.quiet:
             clean = "".join(c if c.isprintable() else "?" for c in text)
@@ -922,6 +943,13 @@ class Handler(BaseHTTPRequestHandler):
         self.consumed = True
         return value
 
+    def check_scheme(self):
+        """A tunnel says how the caller reached it. Over plain HTTP the key has
+        already crossed the internet readable, so say so and do nothing, which
+        gets a wrongly set up app noticed."""
+        if self.headers.get("X-Forwarded-Proto", "").strip().lower() == "http":
+            raise Fail(403, "use the https address. Ask the owner for a new key, this one travelled unprotected")
+
     def authenticate(self):
         who = self.client()
         if self.server.throttle.blocked(who):
@@ -938,6 +966,7 @@ class Handler(BaseHTTPRequestHandler):
         self.consumed = False
         try:
             self.check_framing()
+            self.check_scheme()
             user = self.authenticate()
             url = urlsplit(self.path)
             query = {k: v[0] for k, v in parse_qs(url.query).items()}
@@ -1242,6 +1271,9 @@ def cmd_serve(args):
             time.sleep(60)
 
     threading.Thread(target=previews, daemon=True).start()
+    if vault.ffmpeg and not vault.cut_off:
+        print("Warning: this system can't cut FFmpeg off from the network while it makes previews.",
+              flush=True)
     if not vault.ffmpeg:
         print("ffmpeg not found or previews are off: only uploaded previews are shown", flush=True)
 

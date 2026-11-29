@@ -232,6 +232,20 @@ class VaultTest(unittest.TestCase):
         self.vault.sharing["ann"] = (kept, at - server.SHARING_SECONDS - 1)
         self.assertEqual(self.call("bob", "GET", "/v1/sharing")[1], {"friends": []})
 
+    def test_a_tunnel_that_was_reached_over_plain_http_is_refused(self):
+        def ask(proto):
+            auth = f"Host: v\r\nAuthorization: Bearer {self.keys['ann']}\r\nConnection: close\r\n"
+            extra = f"X-Forwarded-Proto: {proto}\r\n" if proto else ""
+            return self.raw(f"GET /v1/info HTTP/1.1\r\n{auth}{extra}\r\n")
+
+        for fine in (None, "https"):
+            got = ask(fine)
+            self.assertTrue(got.startswith(b"HTTP/1.1 200"), got[:80])
+            self.assertIn(b"Strict-Transport-Security: max-age=31536000", got)
+        got = ask("HTTP")
+        self.assertTrue(got.startswith(b"HTTP/1.1 403"), got[:80])
+        self.assertIn(b"https address", got)
+
     def raw(self, text):
         """Everything the server sends back on one connection."""
         with socket.create_connection(self.http.server_address, timeout=5) as conn:

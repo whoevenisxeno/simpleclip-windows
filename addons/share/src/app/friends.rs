@@ -428,6 +428,10 @@ fn hosting_card(app: &mut App, ui: &mut egui::Ui, ctx: &egui::Context) {
     if stop {
         app.stop_hosting(ctx);
     }
+    if app.hosting.on_public && app.node.port().is_some() {
+        widgets::warning(ui, pal_ui(ui).orange, notice::PUBLIC_NETWORK);
+        ui.add_space(8.0);
+    }
     super::reconnect::visibility(app, ui);
 }
 

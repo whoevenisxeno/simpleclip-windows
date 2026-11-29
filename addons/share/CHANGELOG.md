@@ -1,5 +1,16 @@
 # Clip sharing changelog
 
+## 2.4.1
+
+### Fixed
+- Security: addresses in the vault's "sharing now" list that can't be a friend's PC are ignored, and joining someone new that way asks you to compare the safety code.
+- A warning appears while sharing on your network or through your router if Windows counts the network as Public.
+- Updated libraries with published security notices.
+
+### Vault server 1.5.0
+- Run deploy.sh again. The server now runs shut in: it sees only its own folder, cannot use sudo or Docker, and FFmpeg gets no network while it makes previews. On a system that can't do this, server previews are switched off.
+- Requests that came through a tunnel over plain HTTP are refused.
+
 ## 2.4.0
 
 ### Added

@@ -5,6 +5,10 @@ use it like a folder of their own: make folders, upload, download, rename and
 delete.
 
 It is one Python file with no packages to install (Python 3.9 or newer, Linux).
+`deploy.sh` runs the vault shut in, seeing only its own folder, where the
+system supports it (systemd 257 or newer); see [SECURITY.md](../SECURITY.md).
+If you use Cloudflare, also turn on "Always Use HTTPS" for the name.
+
 An upload may arrive as up to four pieces at once, in any order. Members who
 choose to can show the others that they are sharing. That is kept in memory
 only.
