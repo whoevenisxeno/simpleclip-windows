@@ -89,8 +89,10 @@ fn on_process(stream: &pw::stream::Stream, cap: &mut Cap) {
     let start = offset.min(end);
     let valid = (end - start) / stride * stride;
     let samples: Vec<f32> = bytes[start..start + valid]
-        .chunks_exact(4)
-        .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|c| f32::from_le_bytes(*c))
         .collect();
     if samples.is_empty() {
         return;

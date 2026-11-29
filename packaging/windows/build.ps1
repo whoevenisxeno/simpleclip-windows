@@ -57,8 +57,16 @@ if (-not $FfmpegDir -or -not (Test-Path "$FfmpegDir\lib\avcodec.lib")) {
         Step "Downloading FFmpeg 8.1 ($Variant, shared)"
         New-Item -ItemType Directory -Force $depsDir | Out-Null
         $zip = Join-Path $depsDir "ffmpeg-$Variant.zip"
-        $url = "https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/ffmpeg-n8.1-latest-win64-$Variant-shared-8.1.zip"
+        # A fixed build with a known checksum: these libraries ship to users.
+        # To move to a newer one, change the address and both checksums here and
+        # in .github\workflows\ci.yml. BtbN keeps the last build of each month.
+        $url = "https://github.com/BtbN/FFmpeg-Builds/releases/download/autobuild-2026-10-31-12-59/ffmpeg-n8.1.3-27-g8dca1586f4-win64-$Variant-shared-8.1.zip"
+        $known = @{ gpl = '3adc00b67118a8c4bdd6624a000e139df283b1eeb8b126fcec4849bd5b778dd4'; lgpl = '5cef7bc48e513f3cee7c881e8b2999d835541edb1846c3e89443a67f8f8556ab' }
         Invoke-WebRequest $url -OutFile $zip
+        if ((Get-FileHash $zip -Algorithm SHA256).Hash -ne $known[$Variant]) {
+            Remove-Item $zip -Force
+            throw "The FFmpeg download does not match its checksum, so it was not used."
+        }
         $tmp = Join-Path $depsDir "extract-$Variant"
         Remove-Item $tmp -Recurse -Force -ErrorAction SilentlyContinue
         Expand-Archive $zip $tmp -Force

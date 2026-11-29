@@ -29,7 +29,7 @@ enum Target {
 
 fn decode(path: &Path, max_width: u32, target: Target) -> Result<(u32, u32, Vec<u8>)> {
     crate::init()?;
-    let mut ictx = ff::format::input(&path).map_err(err)?;
+    let mut ictx = crate::input::open_input(path).map_err(err)?;
     let (index, params, tb) = {
         let stream = ictx
             .streams()

@@ -636,15 +636,16 @@ pub(crate) fn download_file(
         if got == 0 || (asset.size > 0 && got != asset.size) {
             return Err("the download was incomplete".to_string());
         }
-        if let Some(want) = asset.sha256.as_deref() {
-            match sha256_of(dest) {
-                Some(have) if have.eq_ignore_ascii_case(want) => {}
-                _ => {
-                    return Err(
-                        "the download did not match its checksum, so it was not installed"
-                            .to_string(),
-                    );
-                }
+        // No checksum means no install: the size alone proves nothing.
+        let Some(want) = asset.sha256.as_deref() else {
+            return Err("the release has no checksum, so it was not installed".to_string());
+        };
+        match sha256_of(dest) {
+            Some(have) if have.eq_ignore_ascii_case(want) => {}
+            _ => {
+                return Err(
+                    "the download did not match its checksum, so it was not installed".to_string(),
+                );
             }
         }
         progress.store(got, Ordering::Relaxed);

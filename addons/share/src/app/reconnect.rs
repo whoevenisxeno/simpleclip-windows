@@ -154,7 +154,7 @@ impl App {
                 .unwrap_or_default()
                 .into_iter()
                 .filter_map(|(user, code)| {
-                    let invite = invite::decode(&code)?;
+                    let invite = known::from_vault(invite::decode(&code)?)?;
                     (invite.key != self.node.public_key()).then_some(Here { user, invite })
                 })
                 .collect();
@@ -272,7 +272,7 @@ pub fn show(app: &mut App, ui: &mut egui::Ui, ctx: &egui::Context) {
     let mut act = None;
     widgets::section(ui, Some("Your friends"), |s| {
         for h in &new {
-            let hint = "Sharing now on your vault. You haven't connected before.";
+            let hint = "Sharing now on your vault. You haven't connected before, so compare the safety code with them.";
             s.row(&h.user, hint, |ui| {
                 if button_if(ui, idle, Tone::Primary, None, "Join") {
                     act = Some(Act::Join(h.user.clone(), h.invite.clone()));

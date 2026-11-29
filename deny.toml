@@ -18,6 +18,12 @@ allow = [
     "Unicode-3.0",
     "MPL-2.0",
     "WTFPL",
+    "0BSD",
+    "BSL-1.0",
+    "CC0-1.0",
+    # The fonts built into egui's default set.
+    "OFL-1.1",
+    "LicenseRef-UFL-1.0",
 ]
 confidence-threshold = 0.9
 

@@ -22,7 +22,16 @@ impl Input {
         let p = cpath(path)?;
         let mut ic: *mut ffi::AVFormatContext = ptr::null_mut();
         unsafe {
-            let rc = ffi::avformat_open_input(&mut ic, p.as_ptr(), ptr::null(), ptr::null_mut());
+            // The same rules as every other open: only the kinds of file
+            // SimpleClip uses, only from this PC.
+            let mut options: *mut ffi::AVDictionary = ptr::null_mut();
+            for (key, value) in crate::input::rules(path) {
+                if let (Ok(key), Ok(value)) = (CString::new(key), CString::new(value)) {
+                    ffi::av_dict_set(&mut options, key.as_ptr(), value.as_ptr(), 0);
+                }
+            }
+            let rc = ffi::avformat_open_input(&mut ic, p.as_ptr(), ptr::null(), &mut options);
+            ffi::av_dict_free(&mut options);
             if rc < 0 {
                 return Err(Error::Av {
                     code: rc,

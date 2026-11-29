@@ -41,7 +41,7 @@ pub struct MediaInfo {
 
 pub fn media_info(path: &Path) -> Result<MediaInfo> {
     crate::init()?;
-    let ictx = ff::format::input(&path).map_err(err)?;
+    let ictx = crate::input::open_input(path).map_err(err)?;
     let v = ictx
         .streams()
         .best(ff::media::Type::Video)
@@ -86,7 +86,7 @@ fn run_video(
     stop: &AtomicBool,
 ) -> Result<()> {
     crate::init()?;
-    let mut ictx = ff::format::input(path).map_err(err)?;
+    let mut ictx = crate::input::open_input(path.as_ref()).map_err(err)?;
     let (index, params, tb, offset) = {
         let s = ictx
             .streams()
@@ -210,7 +210,7 @@ fn run_audio(
     stop: &AtomicBool,
 ) -> Result<()> {
     crate::init()?;
-    let mut ictx = ff::format::input(path).map_err(err)?;
+    let mut ictx = crate::input::open_input(path.as_ref()).map_err(err)?;
     let (index, params, tb, offset) = {
         let Some(s) = ictx
             .streams()
@@ -310,7 +310,7 @@ fn run_audio(
 
 pub fn first_pts(path: &Path) -> Result<(Option<f64>, Option<f64>)> {
     crate::init()?;
-    let mut ictx = ff::format::input(&path).map_err(err)?;
+    let mut ictx = crate::input::open_input(path).map_err(err)?;
     let video = ictx
         .streams()
         .best(ff::media::Type::Video)

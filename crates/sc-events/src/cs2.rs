@@ -79,6 +79,25 @@ pub fn bind(port: u16) -> std::io::Result<TcpListener> {
     TcpListener::bind(("127.0.0.1", port))
 }
 
+/// The games post straight to this PC. A web page can post here too, but a
+/// browser names the page in `Origin`, and one that reached us under another
+/// name (DNS rebinding) shows it in `Host`.
+fn from_a_game(head: &str) -> bool {
+    head.lines().skip(1).all(|line| {
+        let Some((name, value)) = line.split_once(':') else {
+            return true;
+        };
+        let value = value.trim();
+        match name {
+            "origin" | "referer" => false,
+            "host" => ["127.0.0.1", "localhost"]
+                .iter()
+                .any(|own| value == *own || value.starts_with(&format!("{own}:"))),
+            _ => true,
+        }
+    })
+}
+
 fn read_body(stream: &mut TcpStream) -> Option<Vec<u8>> {
     stream.set_read_timeout(Some(Duration::from_secs(3))).ok()?;
     let mut data = Vec::new();
@@ -97,6 +116,9 @@ fn read_body(stream: &mut TcpStream) -> Option<Vec<u8>> {
         data.extend_from_slice(&chunk[..n]);
     };
     let head = String::from_utf8_lossy(&data[..head_end]).to_ascii_lowercase();
+    if !from_a_game(&head) {
+        return None;
+    }
     let wanted: usize = head
         .lines()
         .find_map(|l| l.strip_prefix("content-length:"))
@@ -230,6 +252,27 @@ mod tests {
     }
 
     const ME: &str = "76561198000000001";
+
+    #[test]
+    fn reports_from_a_web_page_are_not_believed() {
+        let head = |lines: &str| format!("post / http/1.1\r\n{lines}\r\n\r\n");
+        for game in [
+            "host: 127.0.0.1:38517\r\nuser-agent: valve/steam httpclient",
+            "host: localhost",
+            "content-length: 2",
+        ] {
+            assert!(from_a_game(&head(game)), "{game}");
+        }
+        for page in [
+            "host: 127.0.0.1:38517\r\norigin: https://example.com",
+            "origin: null",
+            "referer: https://example.com/x",
+            "host: rebound.example.com:38517",
+            "host: 127.0.0.1.example.com",
+        ] {
+            assert!(!from_a_game(&head(page)), "{page}");
+        }
+    }
 
     #[test]
     fn a_rising_kill_count_is_reported_with_the_new_total() {

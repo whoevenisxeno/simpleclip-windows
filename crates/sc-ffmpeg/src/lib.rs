@@ -7,6 +7,7 @@ mod edit;
 mod encoder;
 #[cfg(target_os = "linux")]
 mod hw;
+mod input;
 mod mux;
 mod player;
 mod recorder;

@@ -103,6 +103,23 @@ pub fn remember(list: &mut Vec<Known>, key: &str, name: &str, reach: Reach, now:
     list.truncate(MOST);
 }
 
+/// A code from the vault's list was written by another member, so it may point
+/// anywhere. Addresses that can't be a friend's PC are dropped: this PC, and
+/// ones that mean "everyone" or only "this cable". None if nothing is left.
+pub fn from_vault(mut invite: Invite) -> Option<Invite> {
+    invite.addrs.retain(|a| {
+        let ip = a.ip();
+        !(ip.is_loopback()
+            || ip.is_unspecified()
+            || ip.is_broadcast()
+            || ip.is_multicast()
+            || ip.is_link_local()
+            || ip.octets()[0] == 0
+            || a.port() < 1024)
+    });
+    (!invite.addrs.is_empty() || invite.tunnel.is_some()).then_some(invite)
+}
+
 /// "just now", "3 h ago", "2 days ago".
 pub fn ago(then: u64, now: u64) -> String {
     let s = now.saturating_sub(then);
@@ -169,6 +186,35 @@ mod tests {
         let mut list = Vec::new();
         remember(&mut list, "a", "x", Reach::came_from("127.0.0.1"), 1);
         assert!(!list[0].can_be_tried());
+    }
+
+    #[test]
+    fn a_code_from_the_vault_cannot_point_just_anywhere() {
+        let invite = |addrs: &[&str], tunnel: Option<&str>| Invite {
+            key: [1; 32],
+            addrs: addrs.iter().map(|a| at(a)).collect(),
+            tunnel: tunnel.map(str::to_string),
+        };
+        let mixed = invite(
+            &[
+                "127.0.0.1:47813",
+                "0.0.0.0:47813",
+                "255.255.255.255:47813",
+                "224.0.0.1:47813",
+                "169.254.1.1:47813",
+                "192.168.1.9:22",
+                "192.168.1.9:47813",
+                "203.0.113.5:5000",
+            ],
+            None,
+        );
+        assert_eq!(
+            from_vault(mixed).unwrap().addrs,
+            [at("192.168.1.9:47813"), at("203.0.113.5:5000")]
+        );
+        assert_eq!(from_vault(invite(&["127.0.0.1:47813"], None)), None);
+        let tunnel = from_vault(invite(&[], Some("a-b.trycloudflare.com"))).unwrap();
+        assert!(tunnel.tunnel.is_some());
     }
 
     #[test]

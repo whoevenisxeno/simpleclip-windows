@@ -514,7 +514,7 @@ pub fn render_painted(
         Vec::new()
     };
 
-    let mut ictx = ff::format::input(&src).map_err(err)?;
+    let mut ictx = crate::input::open_input(src).map_err(err)?;
     let (index, params, tb, offset) = {
         let s = ictx
             .streams()
