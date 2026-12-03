@@ -157,6 +157,18 @@ or for any other damage.
   no `sudo` or Docker, or set `"make_previews": false`. Keep FFmpeg updated.
 - **A vault is not a backup.** Data can be lost.
 
+### Vault updates
+
+A vault installs newer server code by itself, once a night, unless its owner
+turns that off. It accepts only a release signed with the SimpleClip release
+key and newer than what it runs. This means that whoever holds that key and can
+publish a release can run code on every vault with updates on. The key is
+protected by a password and is not kept on GitHub, but if you would rather
+decide each time, deploy with `--no-auto-update`.
+
+The signature covers the server only. The app and add-on downloads are not
+signed yet.
+
 ## What is stored on your PC
 
 In `%LOCALAPPDATA%\SimpleClip\data\share-data`: your sharing name, your sharing

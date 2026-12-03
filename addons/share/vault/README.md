@@ -42,6 +42,25 @@ From your own computer (Git Bash works on Windows):
 
 It runs as a systemd user service in `~/sc-vault`, without root.
 
+## Updates
+
+Once a night the vault looks for a newer server. It installs one only if it is
+signed with the release key and is newer than the one running. It first lets
+the new server read a copy of the index, keeps the old program and index, and
+puts both back if the vault does not start properly. It waits while someone is
+uploading. Your clips are never touched by an update.
+
+```sh
+V="python3 $HOME/sc-vault/server.py --root $HOME/sc-vault/data"
+$V update --check                                  # is there a newer one?
+systemctl --user start sc-vault-update.service     # update now
+journalctl --user -u sc-vault-update               # what happened
+systemctl --user disable --now sc-vault-update.timer   # turn nightly updates off
+```
+
+A vault set up before updates existed needs `deploy.sh` run once more. Deploy
+with `--no-auto-update` to start with nightly updates off.
+
 ## Give friends a key
 
 On the server:
