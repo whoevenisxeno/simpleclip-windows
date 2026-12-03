@@ -42,7 +42,11 @@ pub struct Watch {
     wants_play: bool,
     /// Waiting for more of the clip.
     loading: bool,
-    began: Instant,
+    /// When this wait began and how much had arrived by then, which gives the
+    /// speed now. Time spent not fetching must not count against it.
+    waiting_from: (Instant, u64),
+    /// How many bytes beyond what is playing may be loaded.
+    ahead: u64,
 }
 
 impl Watch {
@@ -98,7 +102,8 @@ impl Watch {
             error: None,
             wants_play: prefs.autoplay,
             loading: false,
-            began: Instant::now(),
+            waiting_from: (Instant::now(), 0),
+            ahead,
         }
     }
 
@@ -117,6 +122,9 @@ impl Watch {
                 let mut player = Player::with_info(&ready.source, Ok(ready.info));
                 player.set_gain(self.volume);
                 self.relay = ready.relay;
+                // Reading the clip's details has already fetched a little.
+                let had = self.relay.as_ref().map_or(0, Relay::received);
+                self.waiting_from = (Instant::now(), had);
                 self.loading = self.relay.is_some();
                 // Shows the first picture and waits.
                 if self.loading || !self.wants_play {
@@ -156,12 +164,14 @@ impl Watch {
         let (now, total) = self.player.as_ref().map(|p| (p.position(), p.duration()))?;
         let (at, until) = self.loaded(now, total)?;
         let received = self.relay.as_ref().map_or(0, Relay::received);
-        let speed = received as f64 / self.began.elapsed().as_secs_f64().max(0.5);
+        let (since, had) = self.waiting_from;
+        let speed = received.saturating_sub(had) as f64 / since.elapsed().as_secs_f64().max(0.5);
         let left = (total - now).max(0.0);
         let ready = f64::from(until - at) * total;
         let all = until >= 0.999;
         if self.loading {
-            let need = seconds_needed(speed, self.entry.size as f64 / total.max(0.1), left);
+            let plays = self.entry.size as f64 / total.max(0.1);
+            let need = seconds_needed(speed, plays, left, self.ahead);
             if all || ready >= need {
                 self.loading = false;
                 if let Some(p) = &mut self.player {
@@ -180,6 +190,7 @@ impl Watch {
                 }
             }
             self.loading = true;
+            self.waiting_from = (Instant::now(), received);
             return Some(0.0);
         }
         None
@@ -188,10 +199,13 @@ impl Watch {
 
 /// How much to load before playing, so it doesn't stop again soon. When the
 /// connection is slower than the clip plays, `speed` and `plays` in bytes a
-/// second, enough is loaded to cover the shortfall for the rest of it.
-fn seconds_needed(speed: f64, plays: f64, left: f64) -> f64 {
-    let behind = (1.0 - speed / (plays.max(1.0) * 1.15)).max(0.0);
-    (behind * left).max(START_WITH).min(left)
+/// second, enough is loaded to cover the shortfall for the rest of it. It never
+/// asks for more than may be read ahead, or the wait would not end.
+fn seconds_needed(speed: f64, plays: f64, left: f64, ahead: u64) -> f64 {
+    let plays = plays.max(1.0);
+    let behind = (1.0 - speed / (plays * 1.15)).max(0.0);
+    let room = ahead as f64 * 0.75 / plays;
+    (behind * left).max(START_WITH).min(room).min(left)
 }
 
 fn clock(secs: f64) -> String {
@@ -455,10 +469,17 @@ mod tests {
 
     #[test]
     fn a_slow_connection_loads_more_before_playing() {
-        assert_eq!(seconds_needed(10e6, 1e6, 60.0), START_WITH);
-        let half = seconds_needed(0.575e6, 1e6, 60.0);
+        let all = stream::AHEAD_ALL;
+        assert_eq!(seconds_needed(10e6, 1e6, 60.0, all), START_WITH);
+        let half = seconds_needed(0.575e6, 1e6, 60.0, all);
         assert!((half - 30.0).abs() < 0.1, "{half}");
-        assert!(seconds_needed(0.0, 1e6, 60.0) >= 59.9);
-        assert_eq!(seconds_needed(10e6, 1e6, 1.0), 1.0);
+        assert!(seconds_needed(0.0, 1e6, 60.0, all) >= 59.9);
+        assert_eq!(seconds_needed(10e6, 1e6, 1.0, all), 1.0);
+    }
+
+    #[test]
+    fn a_wait_never_asks_for_more_than_may_be_read_ahead() {
+        let got = seconds_needed(0.0, 1e6, 600.0, AHEAD_LITTLE);
+        assert!(got * 1e6 < AHEAD_LITTLE as f64, "{got}");
     }
 }
