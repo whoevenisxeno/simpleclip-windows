@@ -86,8 +86,8 @@ class VaultTest(unittest.TestCase):
 
     def test_upload_list_download(self):
         self.assertEqual(self.upload("ann", "shared", "ace.mp4"), (200, {"name": "ace.mp4"}))
-        self.assertEqual(self.upload("ann", "shared", "ace.mp4")[1], {"name": "ace (2).mp4"})
-        self.assertEqual(self.names("bob", "shared"), ["ace (2).mp4", "ace.mp4"])
+        self.assertEqual(self.upload("ann", "shared", "ace.mp4")[1], {"name": "ace-2.mp4"})
+        self.assertEqual(self.names("bob", "shared"), ["ace-2.mp4", "ace.mp4"])
         status, data = self.call("bob", "GET", "/v1/file?path=shared/ace.mp4")
         self.assertEqual((status, data), (200, CLIP))
         self.assertEqual(self.call("ann", "GET", "/v1/info")[1]["used"], 2 * len(CLIP))

@@ -103,9 +103,9 @@ def check_segment(part):
 
 
 def numbered(name, n):
-    """'clip (2).mp4', with the stem cut so the result is still a legal name."""
+    """'clip-2.mp4', with the stem cut so the result is still a legal name."""
     stem, ext = name.rsplit(".", 1)
-    tail = f" ({n}).{ext}"
+    tail = f"-{n}.{ext}"
     while stem and (len(stem + tail) > 120 or len((stem + tail).encode("utf-8", "surrogatepass")) > 230):
         stem = stem[:-1]
     return check_segment((stem.rstrip(". ") or "clip") + tail)
