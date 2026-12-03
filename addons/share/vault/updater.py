@@ -172,6 +172,8 @@ def swap(new, here, root, service):
         restore(old, here, index, service)
         raise
     restore(old, here, index, service)
+    if not service.healthy():
+        raise Refused("the new version did not start, and the old one has not come back either. Check the vault")
     return False
 
 

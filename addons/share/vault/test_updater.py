@@ -31,7 +31,8 @@ class FakeService:
             self.on_start()
 
     def healthy(self):
-        return self.good
+        # `good` is about the new version. The old one comes back fine.
+        return self.good or self.log.count("start") > 1
 
 
 @unittest.skipUnless(shutil.which("ssh-keygen"), "ssh-keygen is not here")
