@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 fn cache_dir() -> PathBuf {
-    directories::ProjectDirs::from("", "", "SimpleClip")
+    sc_core::paths::dirs()
         .map(|d| d.data_local_dir().join("thumbs"))
         .unwrap_or_else(|| PathBuf::from("thumbs"))
 }

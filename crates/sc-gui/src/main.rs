@@ -59,7 +59,7 @@ fn window_icon() -> Option<egui::IconData> {
 #[cfg(windows)]
 fn claim_single_instance() -> (bool, Option<std::fs::File>) {
     use std::os::windows::fs::OpenOptionsExt;
-    let Some(dirs) = directories::ProjectDirs::from("", "", "SimpleClip") else {
+    let Some(dirs) = sc_core::paths::dirs() else {
         return (true, None);
     };
     let dir = dirs.data_local_dir().to_path_buf();

@@ -153,7 +153,7 @@ impl Updater {
     fn hand_over(staged: &std::path::Path, version: &str) {
         use std::os::windows::process::CommandExt;
         let Some(dir) = install_dir() else { return };
-        let logs = directories::ProjectDirs::from("", "", "SimpleClip")
+        let logs = sc_core::paths::dirs()
             .map(|d| d.data_local_dir().join("logs"))
             .unwrap_or_default();
         let _ = std::fs::create_dir_all(&logs);
@@ -560,7 +560,7 @@ fn install_dir() -> Option<PathBuf> {
 }
 
 fn update_dir() -> PathBuf {
-    directories::ProjectDirs::from("", "", "SimpleClip")
+    sc_core::paths::dirs()
         .map(|d| d.data_local_dir().join("update"))
         .unwrap_or_else(|| std::env::temp_dir().join("SimpleClip-update"))
 }

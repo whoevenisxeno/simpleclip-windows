@@ -173,7 +173,7 @@ fn init_logging(
             None
         }
         None => {
-            let dir = directories::ProjectDirs::from("", "", "SimpleClip")
+            let dir = sc_core::paths::dirs()
                 .map(|d| d.data_local_dir().join("logs"))
                 .unwrap_or_else(|| PathBuf::from("."));
             prune_logs(&dir, 7);

@@ -205,7 +205,7 @@ pub fn root() -> Option<PathBuf> {
     if let Some(p) = std::env::var_os("SC_ADDONS_DIR") {
         return Some(PathBuf::from(p));
     }
-    directories::ProjectDirs::from("", "", "SimpleClip").map(|d| d.data_local_dir().join("addons"))
+    crate::paths::dirs().map(|d| d.data_local_dir().join("addons"))
 }
 
 pub fn dir_of(root: &Path, id: &str) -> PathBuf {
