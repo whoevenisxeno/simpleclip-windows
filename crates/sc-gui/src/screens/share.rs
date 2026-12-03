@@ -281,6 +281,7 @@ fn dialog(st: &mut ShareState, ctx: &egui::Context) -> Actions {
             Stage::Ask {
                 choosing_size: true,
             } => ("Compress for Discord", file_name(&st.path)),
+            Stage::Working(_) => ("Compress for Discord", file_name(&st.path)),
             _ => ("Clip saved", file_name(&st.path)),
         };
         ui.label(

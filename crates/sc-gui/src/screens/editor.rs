@@ -1496,7 +1496,13 @@ fn save_dialog(
                 .color(p.text),
         );
         ui.add_space(2.0);
-        let line = if notes.is_empty() {
+        let cut = st.duration - st.plan.output_secs() >= 0.05;
+        let line = if notes.is_empty() && cut {
+            format!(
+                "{length} \u{b7} {ow} \u{d7} {oh} \u{b7} trimmed from {}",
+                clock(st.duration)
+            )
+        } else if notes.is_empty() {
             format!("{length} \u{b7} {ow} \u{d7} {oh} \u{b7} no changes yet")
         } else {
             format!(

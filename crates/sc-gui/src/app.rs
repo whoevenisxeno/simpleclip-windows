@@ -47,6 +47,8 @@ pub struct ScApp {
     pub screen: Screen,
     pub wizard: screens::wizard::WizardState,
     pub toast: Option<Toast>,
+    /// Whether the window has been made to fit the screen.
+    fitted: bool,
     pub devices: Devices,
     pub gallery: screens::gallery::Cache,
     pub editor: screens::editor::EditorState,
@@ -222,6 +224,7 @@ impl ScApp {
             screen,
             wizard: Default::default(),
             toast: None,
+            fitted: false,
             devices: Devices::default(),
             gallery: Default::default(),
             editor: Default::default(),
@@ -344,6 +347,9 @@ impl eframe::App for ScApp {
             self.thumbs.trim_to(0);
         }
         self.autosave(ctx);
+        if !self.fitted {
+            self.fitted = fit_screen(ctx);
+        }
 
         #[cfg(windows)]
         self.addon_pages_tick(ctx);
@@ -823,11 +829,6 @@ impl ScApp {
             ToastKind::Warn => p.orange,
             ToastKind::Error => p.red,
         };
-        let glyph = match t.kind {
-            ToastKind::Ok => "\u{2713}",
-            ToastKind::Warn => "!",
-            ToastKind::Error => "\u{2715}",
-        };
         let text = t.text.clone();
         egui::Area::new(egui::Id::new("toast"))
             .anchor(Align2::CENTER_BOTTOM, vec2(0.0, -22.0))
@@ -844,13 +845,42 @@ impl ScApp {
                     .shadow(theme::float_shadow(&p))
                     .show(ui, |ui| {
                         ui.horizontal(|ui| {
-                            ui.label(RichText::new(glyph).color(color).strong());
+                            // Drawn, because the interface font has no tick or cross.
+                            let (dot, _) =
+                                ui.allocate_exact_size(vec2(10.0, 18.0), egui::Sense::hover());
+                            ui.painter().circle_filled(dot.center(), 4.5, color);
                             ui.label(RichText::new(text).color(Color32::WHITE).size(14.0));
                         });
                     });
             });
         ctx.request_repaint_after(Duration::from_millis(250));
     }
+}
+
+/// Room left for the taskbar and the title bar.
+const SPARE: egui::Vec2 = egui::vec2(20.0, 100.0);
+
+/// The size the window should be on this screen, when it is too big for it.
+fn fitting_size(window: egui::Vec2, screen: egui::Vec2) -> Option<egui::Vec2> {
+    let most = screen - SPARE;
+    (window.x > most.x || window.y > most.y).then(|| window.min(most))
+}
+
+/// Shrinks a window that opened larger than a small screen, where its lower
+/// buttons could not be reached. True once the screen's size is known.
+fn fit_screen(ctx: &egui::Context) -> bool {
+    let (screen, window) = ctx.input(|i| (i.viewport().monitor_size, i.viewport().inner_rect));
+    let (Some(screen), Some(window)) = (screen, window) else {
+        return false;
+    };
+    if let Some(size) = fitting_size(window.size(), screen) {
+        ctx.send_viewport_cmd(egui::ViewportCommand::MinInnerSize(
+            size.min(egui::vec2(820.0, 560.0)),
+        ));
+        ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(size));
+        ctx.send_viewport_cmd(egui::ViewportCommand::OuterPosition(egui::pos2(10.0, 10.0)));
+    }
+    true
 }
 
 struct Shot {
@@ -1212,5 +1242,20 @@ impl ScApp {
             shot.requested = true;
         }
         self.shot = Some(shot);
+    }
+}
+
+#[cfg(test)]
+mod fit_tests {
+    use super::*;
+
+    #[test]
+    fn a_window_too_big_for_the_screen_is_shrunk_and_others_are_left() {
+        let window = egui::vec2(1080.0, 720.0);
+        assert_eq!(fitting_size(window, egui::vec2(1920.0, 1080.0)), None);
+        assert_eq!(
+            fitting_size(window, egui::vec2(1280.0, 720.0)),
+            Some(egui::vec2(1080.0, 620.0))
+        );
     }
 }
