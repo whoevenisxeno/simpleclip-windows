@@ -144,6 +144,7 @@ pub struct VaultState {
     waiting: VecDeque<Task>,
     active: Option<Transfer>,
     finished: usize,
+    last_upload: Option<(String, String)>,
     /// What compressing saved in this run of uploads.
     before: u64,
     after: u64,
@@ -884,24 +885,7 @@ pub fn poll(app: &mut App, ctx: &egui::Context) {
                     app.vault.before += before;
                     app.vault.after += after;
                 }
-                if app.vault.waiting.is_empty() {
-                    let n = std::mem::take(&mut app.vault.finished);
-                    let what = if n == 1 { name } else { format!("{n} clips") };
-                    let mut text = format!("Uploaded {what} to {}", pretty(&folder));
-                    let (before, after) = (
-                        std::mem::take(&mut app.vault.before),
-                        std::mem::take(&mut app.vault.after),
-                    );
-                    if before > 0 {
-                        text += &format!(
-                            ", compressed from {} to {}",
-                            safe::size_text(before),
-                            safe::size_text(after)
-                        );
-                    }
-                    app.tell(&text);
-                    app.note(true, text);
-                }
+                app.vault.last_upload = Some((name, folder));
             }
             Ok(Done::Downloaded {
                 path,
@@ -922,13 +906,41 @@ pub fn poll(app: &mut App, ctx: &egui::Context) {
             }
             Err(e) => app.note(false, format!("{label}: {e}")),
         }
-        if upload && app.vault.waiting.is_empty() {
+        let more_uploads = app
+            .vault
+            .waiting
+            .iter()
+            .any(|t| matches!(t, Task::Upload { .. }));
+        if upload && !more_uploads {
+            sum_up(app);
             app.vault.reload(ctx);
         }
     }
     let into = app.settings.download_dir();
     app.vault.start_next(ctx, into);
     app.vault.prepare_next();
+}
+
+/// Says what a run of uploads managed, once none are left, even if the last one
+/// failed or was cancelled.
+fn sum_up(app: &mut App) {
+    let n = std::mem::take(&mut app.vault.finished);
+    let before = std::mem::take(&mut app.vault.before);
+    let after = std::mem::take(&mut app.vault.after);
+    let Some((name, folder)) = app.vault.last_upload.take() else {
+        return;
+    };
+    let what = if n == 1 { name } else { format!("{n} clips") };
+    let mut text = format!("Uploaded {what} to {}", pretty(&folder));
+    if before > 0 {
+        text += &format!(
+            ", compressed from {} to {}",
+            safe::size_text(before),
+            safe::size_text(after)
+        );
+    }
+    app.tell(&text);
+    app.note(true, text);
 }
 
 pub fn transfer_bar(app: &mut App, ui: &mut egui::Ui) {
@@ -938,8 +950,8 @@ pub fn transfer_bar(app: &mut App, ui: &mut egui::Ui) {
         waiting += 1;
         if let Task::Upload { file, shrink, .. } = task {
             let bytes = file.metadata().map_or(0, |m| m.len());
-            // Compressing a recording roughly halves it.
-            queued_bytes += if shrink.is_some() { bytes / 2 } else { bytes };
+            queued_bytes +=
+                speed::guess(bytes, app.facts.get(file), *shrink, &app.settings.rates).after;
         }
     }
     let upload_rate = app.settings.rates.upload;
