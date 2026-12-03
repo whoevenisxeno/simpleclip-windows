@@ -440,6 +440,11 @@ impl Config {
             return Err(Error::ConfigMissing(path.to_path_buf()));
         }
         let text = std::fs::read_to_string(path)?;
+        // Nothing at all is a file caught half written, or lost. Reading it as
+        // a very old config would save the defaults over your settings.
+        if text.trim().is_empty() {
+            return Err(Error::Config("the settings file is empty".into()));
+        }
         let mut cfg: Config = toml::from_str(&text).map_err(|e| Error::Config(e.to_string()))?;
         if cfg.general.settings_version.is_none() {
             cfg.encode.gpu_convert = true;
@@ -473,7 +478,20 @@ impl Config {
             std::fs::create_dir_all(parent)?;
         }
         let text = toml::to_string_pretty(self).map_err(|e| Error::Config(e.to_string()))?;
-        std::fs::write(path, text)?;
+        // Written beside it and moved into place, so a reader sees the old
+        // settings or the new ones and never part of a file.
+        let part = path.with_extension(format!("toml.{}.part", std::process::id()));
+        std::fs::write(&part, text)?;
+        let mut tries = 0;
+        while let Err(e) = std::fs::rename(&part, path) {
+            // Something scanning the file can hold it for a moment.
+            tries += 1;
+            if tries == 5 {
+                let _ = std::fs::remove_file(&part);
+                return Err(e.into());
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20 * tries));
+        }
         Ok(())
     }
 }
@@ -547,6 +565,29 @@ impl Config {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_empty_file_is_never_taken_for_old_settings() {
+        let dir = std::env::temp_dir().join(format!("sc-config-empty-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("config.toml");
+        std::fs::write(&path, "").unwrap();
+        assert!(Config::load(&path).is_err());
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            "",
+            "left as it was"
+        );
+        Config::default().save(&path).unwrap();
+        Config::default().save(&path).unwrap();
+        assert!(Config::load(&path).is_ok());
+        assert_eq!(
+            std::fs::read_dir(&dir).unwrap().count(),
+            1,
+            "no part files left"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn default_config_is_valid() {
