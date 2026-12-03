@@ -1,5 +1,21 @@
 # Clip sharing changelog
 
+## 2.5.0
+
+### Added
+- One send sheet for Send, drag and drop and Upload clips: name each clip (spaces become "-"), pick the folder, or press Use default name. Shared is chosen first.
+- Dates show the year.
+- A vault admin is told when the server is older than this add-on.
+
+### Fixed
+- Watching a vault clip no longer waits far too long after a pause or a skip, or for ever when only what is coming is loaded.
+- The summary after uploading is no longer lost when the last upload fails or a download is waiting, and the time estimate for what is queued follows the chosen quality.
+
+### Vault server 1.6.0
+- Run deploy.sh once more. From then on the vault updates itself each night from signed releases, unless you deploy with --no-auto-update. See SECURITY.md.
+- The index is backed up before its format changes, and the server stops promptly when asked.
+- A name that is taken is numbered as "name-2".
+
 ## 2.4.1
 
 ### Fixed

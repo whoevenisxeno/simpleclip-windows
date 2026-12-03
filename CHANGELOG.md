@@ -2,6 +2,21 @@
 
 Versions: a big update raises the first number, a minor update the middle one, and a bug fix the last one.
 
+## 7.9.0
+
+### Added
+- Dates in Clips show the year.
+- Clip sharing 2.5.0 (add-on): sending a clip asks for a name and lets you pick the vault folder, with Shared first.
+
+### Fixed
+- The recorder could crash when capture restarted after a settings change.
+- Settings could go back to their defaults if they were read while being saved.
+- On small screens the window no longer opens with its lower buttons off screen.
+- Notifications showed a missing character instead of their mark.
+- Compressing from a clip's menu was titled "Clip saved", and the editor's save box said "no changes yet" after a cut.
+- Small files no longer show as 0 MB, and sizes use the same units everywhere.
+- Compressing is a little faster when the picture is made smaller.
+
 ## 7.8.1
 
 ### Fixed
