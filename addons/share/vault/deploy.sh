@@ -1,15 +1,17 @@
 #!/usr/bin/env bash
 # Puts the vault on a Linux server over SSH, as your own user. No root.
 #
-#   ./deploy.sh user@server [--key FILE] [--quota-gb 100] [--port 8787] [--lan]
+#   ./deploy.sh user@server [--key FILE] [--quota-gb 100] [--port 8787] [--lan] [--no-auto-update]
 #   ./deploy.sh user@server [--key FILE] --remove            keeps the clips
 #   ./deploy.sh user@server [--key FILE] --remove --purge    deletes them too
 #
 # Without --lan the vault only answers the server itself, ready for a tunnel.
 # With --lan it answers your home network over plain HTTP.
+# Each night the vault installs a newer server if one is out and signed with the
+# release key. --no-auto-update turns that off.
 set -euo pipefail
 
-[ $# -ge 1 ] || { sed -n '2,10p' "$0"; exit 2; }
+[ $# -ge 1 ] || { sed -n '2,12p' "$0"; exit 2; }
 host=$1; shift
 ssh_args=()
 quota=100
@@ -17,12 +19,14 @@ port=8787
 bind=127.0.0.1
 remove=0
 purge=0
+auto=1
 while [ $# -gt 0 ]; do
   case $1 in
     --key) ssh_args=(-i "$2"); shift 2 ;;
     --quota-gb) quota=$2; shift 2 ;;
     --port) port=$2; shift 2 ;;
     --lan) bind=0.0.0.0; shift ;;
+    --no-auto-update) auto=0; shift ;;
     --remove) remove=1; shift ;;
     --purge) purge=1; shift ;;
     *) echo "unknown option $1" >&2; exit 2 ;;
@@ -33,8 +37,10 @@ here=$(cd "$(dirname "$0")" && pwd)
 run() { ssh "${ssh_args[@]}" "$host" "$@"; }
 
 if [ $remove -eq 1 ]; then
-  run "systemctl --user disable --now sc-vault.service 2>/dev/null; \
-       rm -f ~/.config/systemd/user/sc-vault.service ~/sc-vault/server.py; \
+  run "systemctl --user disable --now sc-vault-update.timer sc-vault.service 2>/dev/null; \
+       rm -f ~/.config/systemd/user/sc-vault.service ~/.config/systemd/user/sc-vault-update.service \
+             ~/.config/systemd/user/sc-vault-update.timer ~/sc-vault/server.py ~/sc-vault/updater.py; \
+       rm -rf ~/sc-vault/previous; \
        systemctl --user daemon-reload"
   if [ $purge -eq 1 ]; then
     run 'rm -rf ~/sc-vault'
@@ -50,6 +56,7 @@ run 'python3 -c "import sys; sys.exit(sys.version_info < (3, 9))"' \
 run 'mkdir -p ~/sc-vault ~/.config/systemd/user && chmod 700 ~/sc-vault'
 # tr strips Windows line endings in case the files were checked out there.
 run 'tr -d "\r" > ~/sc-vault/server.py' < "$here/server.py"
+run 'tr -d "\r" > ~/sc-vault/updater.py' < "$here/updater.py"
 
 run "test -f ~/sc-vault/data/config.json || python3 ~/sc-vault/server.py --root ~/sc-vault/data init --quota-gb $quota"
 
@@ -117,6 +124,42 @@ else
   echo "WARNING: this server can't sandbox the vault. Making previews on the server is" >&2
   echo "turned off, because it would open uploaded files with all your account's rights." >&2
   run 'python3 -c "import json, pathlib; p = pathlib.Path.home() / \"sc-vault/data/config.json\"; c = json.loads(p.read_text()); c[\"make_previews\"] = False; p.write_text(json.dumps(c))" && systemctl --user restart sc-vault.service'
+fi
+
+# The updater is a job of its own, outside the vault's sandbox, because the
+# vault must not be able to change its own program.
+run 'cat > ~/.config/systemd/user/sc-vault-update.service' <<EOF
+[Unit]
+Description=SimpleClip vault update
+After=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/env python3 -B %h/sc-vault/server.py --root %h/sc-vault/data update --port $port
+UMask=0077
+NoNewPrivileges=yes
+TimeoutStartSec=900
+EOF
+run 'cat > ~/.config/systemd/user/sc-vault-update.timer' <<EOF
+[Unit]
+Description=Nightly SimpleClip vault update
+
+[Timer]
+OnCalendar=*-*-* 04:00
+RandomizedDelaySec=2h
+Persistent=true
+
+[Install]
+WantedBy=timers.target
+EOF
+run 'systemctl --user daemon-reload'
+if [ $auto -eq 1 ]; then
+  run 'systemctl --user enable --now sc-vault-update.timer'
+  echo "Automatic updates are on (nightly)."
+else
+  run 'systemctl --user disable --now sc-vault-update.timer 2>/dev/null || true'
+  echo "Automatic updates are off. To update by hand:"
+  echo "  systemctl --user start sc-vault-update.service"
 fi
 
 # Lets the service run while you are logged out and after a reboot.
