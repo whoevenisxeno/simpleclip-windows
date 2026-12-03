@@ -4,7 +4,7 @@
 
 use super::modal::{compress_row, frame};
 use super::picker::Target;
-use super::{background, file_label, take, vaultui, App, Slot, Tab};
+use super::{background, file_label, take, App, Slot, Tab};
 use crate::look::theme::{self, icon, pal_ui};
 use crate::look::widgets::{self, button_if, primary_button, quiet_button, small, Tone};
 use crate::vault::Client;
@@ -339,10 +339,6 @@ pub fn sheet(app: &mut App, ctx: &egui::Context) {
                 })
                 .collect::<Vec<_>>();
             app.upload(chosen, &form.folder, form.compress);
-            app.note(
-                true,
-                format!("Uploading to {}", vaultui::pretty(&form.folder)),
-            );
             app.back_to_clips();
         }
         // These need more from the page, so the clips wait there.
