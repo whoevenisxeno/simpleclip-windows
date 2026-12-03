@@ -29,7 +29,13 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, quote, urlsplit
 
-VERSION = "1.5.0"
+VERSION = "1.6.0"
+# The shape of the data on disk. Raise it when a change needs the database
+# altered, and add the step to MIGRATIONS.
+FORMAT = 1
+# What this server can do, so an app can tell without guessing from the version.
+FEATURES = ("meta", "thumbs", "ranges", "pieces", "sharing")
+BACKUPS_KEPT = 5
 GB = 1_000_000_000
 MEDIA = ("mp4", "mkv", "mov", "webm", "png", "jpg", "jpeg")
 ROLES = ("viewer", "member", "admin")
@@ -212,6 +218,61 @@ def cut_off_prefix():
     return []
 
 
+def first_format(db):
+    db.execute(
+        "CREATE TABLE IF NOT EXISTS items "
+        "(path TEXT PRIMARY KEY, is_dir INTEGER, owner TEXT, size INTEGER, sha256 TEXT, added INTEGER)"
+    )
+    columns = [row[1] for row in db.execute("PRAGMA table_info(items)")]
+    if "meta" not in columns:
+        db.execute("ALTER TABLE items ADD COLUMN meta TEXT NOT NULL DEFAULT ''")
+
+
+# MIGRATIONS[n] takes the data from format n to n + 1.
+MIGRATIONS = (first_format,)
+
+
+def back_up_index(root, label):
+    """A safe copy of the index, even while it is in use. Returns its path."""
+    folder = root / "backups"
+    folder.mkdir(mode=0o700, exist_ok=True)
+    to = folder / f"index-{time.strftime('%Y%m%d-%H%M%S')}-{label}-{secrets.token_hex(3)}.sqlite"
+    source = sqlite3.connect(root / "index.sqlite")
+    target = sqlite3.connect(to)
+    try:
+        source.backup(target)
+    finally:
+        target.close()
+        source.close()
+    os.chmod(to, 0o600)
+    old = sorted(folder.glob("index-*.sqlite"), key=lambda p: p.stat().st_mtime)
+    for extra in old[:-BACKUPS_KEPT]:
+        extra.unlink(missing_ok=True)
+    return to
+
+
+def upgrade_data(root):
+    """Brings the index up to this server's format, keeping a copy first."""
+    path = root / "index.sqlite"
+    existed = path.exists()
+    db = sqlite3.connect(path, check_same_thread=False)
+    have = db.execute("PRAGMA user_version").fetchone()[0]
+    if have > FORMAT:
+        db.close()
+        raise SystemExit(
+            f"This vault's data is format {have}, newer than this server understands ({FORMAT}). "
+            "Update the server."
+        )
+    if have < FORMAT:
+        if existed:
+            back_up_index(root, f"format{have}")
+        for step in range(have, FORMAT):
+            MIGRATIONS[step](db)
+            db.execute(f"PRAGMA user_version = {step + 1}")
+            db.commit()
+    return db
+
+
 class Vault:
     """All rules about who may do what live here, apart from HTTP."""
 
@@ -229,15 +290,7 @@ class Vault:
         for folder in (self.files / "shared", self.files / "private", self.uploads_dir, self.trash, self.thumbs):
             folder.mkdir(parents=True, exist_ok=True)
         self.lock = threading.RLock()
-        self.db = sqlite3.connect(self.root / "index.sqlite", check_same_thread=False)
-        self.db.execute(
-            "CREATE TABLE IF NOT EXISTS items "
-            "(path TEXT PRIMARY KEY, is_dir INTEGER, owner TEXT, size INTEGER, sha256 TEXT, added INTEGER)"
-        )
-        columns = [row[1] for row in self.db.execute("PRAGMA table_info(items)")]
-        if "meta" not in columns:
-            self.db.execute("ALTER TABLE items ADD COLUMN meta TEXT NOT NULL DEFAULT ''")
-        self.db.commit()
+        self.db = upgrade_data(self.root)
         self.uploads = {}
         # Who is sharing right now, and their invite code. Memory only: it is
         # never written to disk or the log.
@@ -351,6 +404,7 @@ class Vault:
                 "max_file": int(self.config["max_file_gb"] * GB),
                 "trash_days": self.config["trash_days"],
                 "version": VERSION,
+                "features": list(FEATURES),
             }
 
     # -- actions -----------------------------------------------------------
@@ -1245,6 +1299,21 @@ def cmd_empty_trash(args):
     print("Trash emptied.")
 
 
+def cmd_selfcheck(args):
+    """Run by the updater on a copy of the index, to see that a new server can
+    read it before anything real is touched."""
+    db = upgrade_data(Path(args.root))
+    db.execute("SELECT path, is_dir, owner, size, sha256, added, meta FROM items LIMIT 1").fetchall()
+    db.close()
+    print(VERSION)
+
+
+def cmd_update(args):
+    import updater
+
+    raise SystemExit(updater.run(Path(args.root), Path(__file__).resolve(), VERSION, args))
+
+
 def cmd_serve(args):
     vault = Vault(args.root)
     server = Server((args.bind, args.port), vault)
@@ -1320,6 +1389,16 @@ def main(argv=None):
     p.set_defaults(run=cmd_set_quota)
 
     sub.add_parser("empty-trash").set_defaults(run=cmd_empty_trash)
+
+    sub.add_parser("selfcheck").set_defaults(run=cmd_selfcheck)
+
+    p = sub.add_parser("update", help="fetch and install a newer signed server")
+    p.add_argument("--check", action="store_true", help="only say whether there is one")
+    p.add_argument("--source", help="where releases are, instead of the official place")
+    p.add_argument("--signers", help="a file of trusted signing keys, instead of the built-in one")
+    p.add_argument("--service", default="sc-vault.service")
+    p.add_argument("--port", type=int, default=8787)
+    p.set_defaults(run=cmd_update)
 
     p = sub.add_parser("serve", help="run the vault")
     p.add_argument("--bind", default="127.0.0.1")
