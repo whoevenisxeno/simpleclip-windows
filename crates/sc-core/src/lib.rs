@@ -11,6 +11,7 @@ pub mod error;
 pub mod ipc;
 pub mod keys;
 pub mod look;
+pub mod paths;
 pub mod region;
 pub mod store;
 pub mod time;

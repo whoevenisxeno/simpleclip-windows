@@ -74,7 +74,7 @@ impl Library {
         if let Some(p) = std::env::var_os("SC_LIBRARY") {
             return PathBuf::from(p);
         }
-        directories::ProjectDirs::from("", "", "SimpleClip")
+        sc_core::paths::dirs()
             .map(|d| d.data_dir().join("library.json"))
             .unwrap_or_else(|| PathBuf::from("library.json"))
     }

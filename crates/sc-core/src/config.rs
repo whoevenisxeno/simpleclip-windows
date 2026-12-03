@@ -391,7 +391,7 @@ impl SaveSettings {
         if let Some(dir) = &self.directory {
             return dir.clone();
         }
-        let videos = directories::UserDirs::new().and_then(|d| d.video_dir().map(PathBuf::from));
+        let videos = crate::paths::videos();
         match videos {
             Some(v) if cfg!(windows) => v.join("SimpleClip"),
             Some(v) => v,
@@ -430,7 +430,7 @@ const MAX_REPLAY_SECS: u32 = 300;
 
 impl Config {
     pub fn default_path() -> Result<PathBuf> {
-        let dirs = directories::ProjectDirs::from("", "", "SimpleClip")
+        let dirs = crate::paths::dirs()
             .ok_or_else(|| Error::Config("cannot resolve config directory".into()))?;
         Ok(dirs.config_dir().join("config.toml"))
     }

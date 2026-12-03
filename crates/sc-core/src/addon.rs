@@ -7,8 +7,7 @@ pub const MANIFEST: &str = "manifest.json";
 pub const STATUS: &str = "status.json";
 
 pub fn events_dir() -> Option<PathBuf> {
-    directories::ProjectDirs::from("", "", "SimpleClip")
-        .map(|d| d.data_local_dir().join("addons").join("events"))
+    crate::paths::dirs().map(|d| d.data_local_dir().join("addons").join("events"))
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
