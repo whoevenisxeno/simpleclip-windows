@@ -49,6 +49,8 @@ fn main() -> Result<()> {
     #[cfg(windows)]
     win::init_dpi();
     #[cfg(windows)]
+    win::keep_runtime_loaded();
+    #[cfg(windows)]
     if !win::acquire_single_instance() {
         tracing::warn!("scd is already running; exiting");
         return Ok(());

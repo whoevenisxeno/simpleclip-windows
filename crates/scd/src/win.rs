@@ -34,6 +34,18 @@ pub fn attach_parent_console() -> Option<std::fs::File> {
     std::fs::OpenOptions::new().write(true).open("CONOUT$").ok()
 }
 
+/// Keeps the Windows runtime loaded for as long as we run.
+///
+/// Screen capture remembers the system objects it asks about. If the thread
+/// that restarts it was the only user of the runtime, its parts are unloaded
+/// when that thread ends, and the next start calls into memory that is gone.
+pub fn keep_runtime_loaded() {
+    // Never handed back on purpose: it lasts until the program ends.
+    if let Err(e) = unsafe { windows::Win32::System::Com::CoIncrementMTAUsage() } {
+        tracing::warn!(error = %e, "couldn't keep the Windows runtime loaded");
+    }
+}
+
 pub fn acquire_single_instance() -> bool {
     unsafe {
         match CreateMutexW(None, true, w!("Local\\SimpleClipDaemon")) {
