@@ -64,15 +64,17 @@ impl App {
     }
 
     /// Does what the picker was opened for, with these files.
-    pub fn picked(&mut self, target: &Target, files: Vec<PathBuf>) {
+    pub fn picked(&mut self, ctx: &egui::Context, target: &Target, files: Vec<PathBuf>) {
         if files.is_empty() {
             return;
         }
         match target {
             Target::Vault(folder) => {
-                let prefs = self.settings.prefs.compress;
-                let compress = self.picker.as_ref().map_or(prefs, |p| p.compress);
-                self.upload(files, folder, compress)
+                let compress = self.picker.as_ref().map(|p| p.compress);
+                self.open_send(ctx, files, Some(folder.clone()));
+                if let Some(compress) = compress {
+                    self.set_send_compress(compress);
+                }
             }
             Target::Friend { session, name } => self.offer_all(*session, name, &files),
             Target::ShareList => self.add_shares(files),
@@ -161,7 +163,7 @@ pub fn footer(app: &mut App, ctx: &egui::Context, free: bool) {
                     let word = if n == 1 { "clip" } else { "clips" };
                     let label = match &target {
                         _ if n == 0 => "Tick the clips you want".to_string(),
-                        Target::Vault(_) => format!("Upload {n} {word}"),
+                        Target::Vault(_) => format!("Name and upload {n} {word}"),
                         Target::Friend { name, .. } => format!("Send {n} {word} to {name}"),
                         Target::ShareList => format!("Share {n} {word}"),
                     };
@@ -182,10 +184,10 @@ pub fn footer(app: &mut App, ctx: &egui::Context, free: bool) {
         picker.compress = compress;
     }
     if confirm {
-        app.picked(&target, files);
+        app.picked(ctx, &target, files);
     } else if browse {
         let files = app.browse_files();
-        app.picked(&target, files);
+        app.picked(ctx, &target, files);
     } else if cancel {
         app.picker = None;
     }

@@ -157,6 +157,21 @@ fn upload_browse_and_download_through_the_real_server() {
     let wrong = Client::new(&address, "wrong-wrong-wrong-wrong").unwrap();
     assert_eq!(wrong.info().unwrap_err(), "wrong vault key");
 
+    // A chosen name is used, and a taken one is numbered without a space.
+    let named = |c: &Client| {
+        c.upload_as(
+            &clip,
+            "triple-kill.mp4",
+            "shared",
+            &Meta::default(),
+            &go,
+            &mut |_, _| {},
+        )
+        .unwrap()
+    };
+    assert_eq!(named(&client), "triple-kill.mp4");
+    assert_eq!(named(&client), "triple-kill-2.mp4");
+
     let stop = AtomicBool::new(true);
     assert_eq!(
         client

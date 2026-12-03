@@ -2,8 +2,7 @@
 //! anything risky happens, the send sheet and a vault clip's details.
 
 use super::hosting::Way;
-use super::picker::Target;
-use super::{file_label, vaultui, App};
+use super::{vaultui, App};
 use crate::look::theme::{self, icon, pal, pal_ui};
 use crate::look::widgets;
 use crate::look::widgets::{
@@ -50,11 +49,6 @@ pub enum Dialog {
         url: String,
         token: String,
     },
-    Upload {
-        files: Vec<PathBuf>,
-        folder: String,
-        compress: bool,
-    },
     DeleteInVault {
         paths: Vec<String>,
         folders: bool,
@@ -76,7 +70,12 @@ pub enum Dialog {
 }
 
 /// A dialog in the style of SimpleClip's sheets.
-fn frame(ctx: &egui::Context, title: &str, width: f32, body: impl FnOnce(&mut egui::Ui)) {
+pub(super) fn frame(
+    ctx: &egui::Context,
+    title: &str,
+    width: f32,
+    body: impl FnOnce(&mut egui::Ui),
+) {
     let p = pal(ctx);
     let screen = ctx.screen_rect();
     egui::Area::new("shade".into())
@@ -149,7 +148,7 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
         return question(app, ctx);
     }
     if app.send.is_some() {
-        return send_sheet(app, ctx);
+        return super::send::sheet(app, ctx);
     }
     if app.watch.is_some() {
         let width = (ctx.screen_rect().width() - 100.0).min(900.0);
@@ -269,44 +268,6 @@ fn question(app: &mut App, ctx: &egui::Context) {
             ui.horizontal(|ui| {
                 if primary_button(ui, None, "I understand, add it").clicked() {
                     app.vault.join(url, token, ctx);
-                    keep = false;
-                }
-                if quiet_button(ui, None, "Cancel").clicked() {
-                    keep = false;
-                }
-            });
-        }),
-        Dialog::Upload {
-            files,
-            folder,
-            compress,
-        } => frame(ctx, "Upload to the vault?", 460.0, |ui| {
-            let shared = folder.starts_with("shared");
-            ui.label(format!("To: {}", vaultui::pretty(folder)));
-            for f in files.iter().take(8) {
-                ui.label(format!("\u{2022} {}", file_label(f)));
-            }
-            if files.len() > 8 {
-                ui.weak(format!("and {} more", files.len() - 8));
-            }
-            compress_row(app, ui, compress, files);
-            if !app.settings.prefs.send_details {
-                small(
-                    ui,
-                    "Bookmarks and descriptions stay on this PC, as set in Setup.",
-                );
-            }
-            warn(
-                ui,
-                if shared {
-                    notice::UPLOAD_SHARED
-                } else {
-                    notice::UPLOAD_MINE
-                },
-            );
-            ui.horizontal(|ui| {
-                if primary_button(ui, None, "Upload").clicked() {
-                    app.upload(std::mem::take(files), folder, *compress);
                     keep = false;
                 }
                 if quiet_button(ui, None, "Cancel").clicked() {
@@ -445,17 +406,8 @@ fn question(app: &mut App, ctx: &egui::Context) {
     }
 }
 
-enum Pick {
-    Friend(u64, String),
-    Vault(&'static str),
-    Folder,
-    Invite,
-    AddVault,
-    Cancel,
-}
-
 /// The switch for making this upload smaller, saying what that will do.
-fn compress_row(app: &mut App, ui: &mut egui::Ui, on: &mut bool, files: &[PathBuf]) {
+pub(super) fn compress_row(app: &mut App, ui: &mut egui::Ui, on: &mut bool, files: &[PathBuf]) {
     let quality = app.settings.prefs.quality;
     ui.horizontal(|ui| {
         widgets::toggle(ui, on);
@@ -473,97 +425,6 @@ fn compress_row(app: &mut App, ui: &mut egui::Ui, on: &mut bool, files: &[PathBu
         },
     );
     super::estimate::line(app, ui, files, *on);
-}
-
-/// Opened by "Send" on clips in SimpleClip: one click picks where they go.
-fn send_sheet(app: &mut App, ctx: &egui::Context) {
-    let Some(files) = app.send.clone() else {
-        return;
-    };
-    let title = match files.as_slice() {
-        [_] => "Send this clip".to_string(),
-        many => format!("Send {} clips", many.len()),
-    };
-    let friends: Vec<(u64, String)> = app
-        .conns
-        .iter()
-        .filter(|c| c.verified)
-        .map(|c| (c.peer.session, c.peer.name.clone()))
-        .collect();
-    let mut pick = None;
-    // Starts as set in Setup, and a change here is for this send only.
-    let id = egui::Id::new("send-compress");
-    let mut compress = ctx
-        .data(|d| d.get_temp(id))
-        .unwrap_or(app.settings.prefs.compress);
-    frame(ctx, &title, 440.0, |ui| {
-        for f in files.iter().take(4) {
-            small(ui, file_label(f));
-        }
-        if files.len() > 4 {
-            small(ui, format!("and {} more", files.len() - 4));
-        }
-        ui.add_space(4.0);
-        for (session, name) in &friends {
-            if primary_button(ui, Some(icon::SHARE), &format!("Send to {name}")).clicked() {
-                pick = Some(Pick::Friend(*session, name.clone()));
-            }
-        }
-        if app.vault.connected() && app.vault.can_write() {
-            compress_row(app, ui, &mut compress, &files);
-            if choice(ui, false, "Vault: Shared", notice::UPLOAD_SHARED) {
-                pick = Some(Pick::Vault("shared"));
-            }
-            if choice(ui, false, "Vault: My folder", notice::UPLOAD_MINE) {
-                pick = Some(Pick::Vault("mine"));
-            }
-            if quiet_button(ui, Some(icon::FOLDER), "Choose another vault folder").clicked() {
-                pick = Some(Pick::Folder);
-            }
-        } else if !app.vault.connected()
-            && quiet_button(ui, Some(icon::FOLDER), "Add a vault").clicked()
-        {
-            pick = Some(Pick::AddVault);
-        }
-        if friends.is_empty()
-            && quiet_button(ui, Some(icon::SHARE), "Connect to a friend").clicked()
-        {
-            pick = Some(Pick::Invite);
-        }
-        ui.add_space(4.0);
-        if quiet_button(ui, None, "Cancel").clicked() {
-            pick = Some(Pick::Cancel);
-        }
-    });
-    if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
-        pick = Some(Pick::Cancel);
-    }
-    let Some(pick) = pick else {
-        ctx.data_mut(|d| d.insert_temp(id, compress));
-        return;
-    };
-    ctx.data_mut(|d| d.remove::<bool>(id));
-    app.send = None;
-    match pick {
-        Pick::Friend(session, name) => {
-            app.picked(&Target::Friend { session, name }, files);
-            app.back_to_clips();
-        }
-        Pick::Vault(folder) => {
-            app.upload(files, folder, compress);
-            app.back_to_clips();
-        }
-        // These need more from the page, so the clips wait there.
-        Pick::Folder | Pick::AddVault => {
-            app.ready = files;
-            app.tab = super::Tab::Vault;
-        }
-        Pick::Invite => {
-            app.ready = files;
-            app.tab = super::Tab::Friends;
-        }
-        Pick::Cancel => app.back_to_clips(),
-    }
 }
 
 fn request(app: &mut App, ctx: &egui::Context, peer: &Peer, awake: bool) {

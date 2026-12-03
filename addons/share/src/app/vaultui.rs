@@ -51,6 +51,8 @@ pub enum Cmd {
 
 pub enum Task {
     Upload {
+        /// What to call it in the vault, without its ending.
+        name: Option<String>,
         file: PathBuf,
         folder: String,
         meta: Meta,
@@ -468,6 +470,7 @@ impl VaultState {
         let done = background(ctx, move || match task {
             Task::Upload {
                 file,
+                name,
                 folder,
                 meta,
                 shrink,
@@ -496,10 +499,13 @@ impl VaultState {
                 let squeezed = small.as_ref().map(|c| (c.clip_secs, c.took_secs));
                 let bytes = size(sending);
                 let began = Instant::now();
-                let name = client.upload(sending, &folder, &meta, &s, &mut |done, all| {
-                    on_its_way.store(true, Ordering::Relaxed);
-                    report(done, all)
-                })?;
+                let wanted = super::send::upload_name(&file, name.as_deref())
+                    .ok_or("only clips and screenshots can be uploaded")?;
+                let name =
+                    client.upload_as(sending, &wanted, &folder, &meta, &s, &mut |done, all| {
+                        on_its_way.store(true, Ordering::Relaxed);
+                        report(done, all)
+                    })?;
                 let sent = (bytes, began.elapsed().as_secs_f64());
                 // Pictured from your clip, which SimpleClip already knows.
                 send_preview(&client, &file, &format!("{folder}/{name}"));
@@ -643,7 +649,7 @@ impl App {
     }
 
     /// Every upload goes through the warning first.
-    pub fn ask_upload(&mut self, files: Vec<PathBuf>) {
+    pub fn ask_upload(&mut self, ctx: &egui::Context, files: Vec<PathBuf>) {
         if !self.vault.connected() {
             return self.note(false, "Add a vault first");
         }
@@ -664,24 +670,21 @@ impl App {
             return self.note(false, "Only clips and screenshots can be uploaded");
         }
         let folder = self.vault.full(&self.vault.here);
-        let compress = self.settings.prefs.compress;
-        self.dialog = Some(Dialog::Upload {
-            files,
-            folder,
-            compress,
-        });
+        self.open_send(ctx, files, Some(folder));
     }
 
-    pub fn upload(&mut self, files: Vec<PathBuf>, folder: &str, compress: bool) {
+    /// Queues uploads, each under a chosen name or the file's own.
+    pub fn upload(&mut self, files: Vec<(PathBuf, Option<String>)>, folder: &str, compress: bool) {
         let library = media::Library::load();
         let prefs = &self.settings.prefs;
         let how = compress.then(|| (prefs.quality, prefs.fps_limit()));
-        for file in files {
+        for (file, name) in files {
             let mut meta = media::meta_of(&file, &library);
             if !self.settings.prefs.send_details {
                 meta.keep_private();
             }
             self.vault.queue(Task::Upload {
+                name,
                 file,
                 folder: folder.to_string(),
                 meta,
