@@ -27,6 +27,13 @@ fn read(file: PathBuf) -> (PathBuf, Option<Source>) {
     (file, source)
 }
 
+impl Facts {
+    /// What is already known about a file, without reading it.
+    pub fn get(&self, file: &std::path::Path) -> Option<&Source> {
+        self.known.get(file).and_then(Option::as_ref)
+    }
+}
+
 /// One line: the size now, the size to send and about how long it will take.
 pub fn line(app: &mut App, ui: &mut egui::Ui, files: &[PathBuf], compress: bool) {
     if let Some(got) = take(&mut app.facts.reading) {
