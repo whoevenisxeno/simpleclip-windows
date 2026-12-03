@@ -244,7 +244,12 @@ impl Resize {
                     ff::format::Pixel::NV12,
                     self.w,
                     self.h,
-                    ff::software::scaling::Flags::BICUBIC,
+                    // Averaging is quicker than bicubic and suits making a picture smaller.
+                    if self.h < frame.height() {
+                        ff::software::scaling::Flags::AREA
+                    } else {
+                        ff::software::scaling::Flags::BICUBIC
+                    },
                 )
                 .map_err(err)?,
             );
