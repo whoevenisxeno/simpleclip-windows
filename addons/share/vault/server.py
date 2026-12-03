@@ -20,6 +20,7 @@ import os
 import re
 import secrets
 import shutil
+import signal
 import sqlite3
 import subprocess
 import sys
@@ -1347,6 +1348,13 @@ def cmd_serve(args):
         print("ffmpeg not found or previews are off: only uploaded previews are shown", flush=True)
 
     threading.Thread(target=sweep, daemon=True).start()
+
+    # In the sandbox this is the first process there, which ignores a request to
+    # stop unless it asks to hear it. Without this a restart waits to be killed.
+    def stop(*_):
+        raise KeyboardInterrupt
+
+    signal.signal(signal.SIGTERM, stop)
     try:
         server.serve_forever()
     except KeyboardInterrupt:
