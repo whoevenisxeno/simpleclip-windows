@@ -151,10 +151,17 @@ class UpdateTest(unittest.TestCase):
         code, said = self.update(service)
         self.assertEqual((code, service.log), (0, []), said)
 
+    def test_the_built_in_key_refuses_anyone_elses_release(self):
+        self.publish()
+        service = FakeService()
+        code, said = self.update(service, signers=False)
+        self.assertEqual((code, service.log), (1, []), said)
+        self.assertIn("signature is wrong", said)
+
     def test_without_a_release_key_nothing_is_installed(self):
         self.publish()
-        if updater.RELEASE_KEY:
-            self.skipTest("a release key is built in")
+        built_in, updater.RELEASE_KEY = updater.RELEASE_KEY, ""
+        self.addCleanup(setattr, updater, "RELEASE_KEY", built_in)
         service = FakeService()
         code, said = self.update(service, signers=False)
         self.assertEqual((code, service.log), (1, []), said)

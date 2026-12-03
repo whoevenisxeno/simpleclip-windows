@@ -21,9 +21,8 @@ import urllib.request
 from pathlib import Path
 
 SOURCE = "https://raw.githubusercontent.com/whoevenisxeno/simpleclip-windows/addons/vault"
-# The public half of the release key. Empty until there is one, and with no key
-# nothing is ever installed.
-RELEASE_KEY = ""
+# The public half of the release key. With it empty nothing is ever installed.
+RELEASE_KEY = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOhjuYRPlhQT3UYcDcigHOBAHe9l0Qe71y7B1hJMph3X"
 SIGNER = "simpleclip-release"
 NAMESPACE = "sc-vault"
 FILES = ("server.py", "updater.py")
