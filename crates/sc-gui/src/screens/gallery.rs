@@ -369,11 +369,11 @@ pub fn ago(t: SystemTime) -> String {
 }
 
 pub fn size_label(bytes: u64) -> String {
-    const MB: f64 = 1024.0 * 1024.0;
-    if bytes as f64 >= 1024.0 * MB {
-        format!("{:.1} GB", bytes as f64 / (1024.0 * MB))
-    } else {
-        format!("{:.0} MB", bytes as f64 / MB)
+    // Decimal units, as in Compress for Discord and Clip sharing.
+    match bytes {
+        0..=999_999 => format!("{:.0} KB", bytes as f64 / 1e3),
+        1_000_000..=999_999_999 => format!("{:.0} MB", bytes as f64 / 1e6),
+        _ => format!("{:.1} GB", bytes as f64 / 1e9),
     }
 }
 
