@@ -1305,6 +1305,16 @@ fn storage_line(app: &mut App, ui: &mut egui::Ui) {
         )
         .on_hover_text(url);
     });
+    // Only whoever can do something about it is told.
+    if let Some(theirs) = i.behind().filter(|_| i.role == "admin") {
+        small(
+            ui,
+            format!(
+                "This vault runs {theirs}; {} is out. It updates overnight if automatic updates are on.",
+                crate::vault::SERVER_VERSION
+            ),
+        );
+    }
 }
 
 /// Shared and My folder, then the path to where you are.
