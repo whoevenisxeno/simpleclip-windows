@@ -11,6 +11,7 @@ mod modal;
 mod picker;
 mod player;
 mod reconnect;
+mod send;
 mod setup;
 mod shots;
 mod squeeze;
@@ -100,6 +101,8 @@ pub struct App {
     pub ready: Vec<PathBuf>,
     /// Clips just sent over from SimpleClip: asks where they should go.
     pub send: Option<Vec<PathBuf>>,
+    /// What has been filled in for them so far.
+    pub form: Option<send::Form>,
     pub picker: Option<picker::Picker>,
     pub thumbs: thumbs::Thumbs,
     pub friend_views: std::collections::HashMap<u64, library::View>,
@@ -171,6 +174,7 @@ impl App {
             share_paths: Vec::new(),
             ready: Vec::new(),
             send: None,
+            form: None,
             picker: None,
             thumbs: thumbs::Thumbs::new(ctx.clone()),
             friend_views: Default::default(),
@@ -418,6 +422,7 @@ impl App {
             let files: Vec<PathBuf> = r.picked.into_iter().filter(|p| p.is_file()).collect();
             if !files.is_empty() {
                 self.send = Some(files);
+                self.form = None;
                 self.picker = None;
                 self.vault.details = None;
                 self.came_from_clips = self.is_page();
@@ -445,7 +450,7 @@ impl App {
             // With a friend there, a drop means send; otherwise share.
             Tab::Friends if self.conns.iter().any(|c| c.verified) => self.send = Some(files),
             Tab::Friends => self.add_shares(files),
-            Tab::Vault => self.ask_upload(files),
+            Tab::Vault => self.ask_upload(ctx, files),
             Tab::Setup => {}
         }
     }

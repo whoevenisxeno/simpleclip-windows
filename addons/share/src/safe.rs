@@ -60,6 +60,40 @@ pub fn clean_name(name: &str) -> Option<String> {
     Some(format!("{lead}{stem}.{ext}"))
 }
 
+/// The longest name someone can type for a clip.
+pub const MAX_CHOSEN: usize = 80;
+
+/// A clip's name while it is being typed: no spaces, and nothing a file name
+/// can't hold. Both become "-".
+pub fn as_typed(text: &str) -> String {
+    text.chars()
+        .map(|c| {
+            if c.is_whitespace() || "\\/:*?\"<>|".contains(c) {
+                '-'
+            } else {
+                c
+            }
+        })
+        .take(MAX_CHOSEN)
+        .collect()
+}
+
+/// The finished name, without its ending, or None if nothing usable is left.
+pub fn chosen_stem(text: &str) -> Option<String> {
+    let mut out = String::new();
+    for c in clean_text(&as_typed(text.trim()), MAX_CHOSEN).chars() {
+        if !(c == '-' && out.ends_with('-')) {
+            out.push(c);
+        }
+    }
+    // The vault limits names by bytes too.
+    while out.len() > 180 {
+        out.pop();
+    }
+    let out = out.trim_matches(['-', '.', ' ']);
+    (!out.is_empty()).then(|| out.to_string())
+}
+
 /// True when the first bytes match what the extension claims.
 pub fn looks_like_media(path: &Path, name: &str) -> bool {
     let ext = name.rsplit('.').next().unwrap_or("").to_ascii_lowercase();
@@ -160,6 +194,19 @@ pub fn size_text(n: u64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_typed_name_has_no_spaces() {
+        assert_eq!(as_typed("my best clip"), "my-best-clip");
+        assert_eq!(as_typed("a/b:c"), "a-b-c");
+        assert_eq!(
+            chosen_stem("  triple   kill  ").as_deref(),
+            Some("triple-kill")
+        );
+        assert_eq!(chosen_stem("..\\..").as_deref(), None);
+        assert_eq!(chosen_stem("   "), None);
+        assert_eq!(chosen_stem("ace.").as_deref(), Some("ace"));
+    }
 
     #[test]
     fn names_from_others_cannot_leave_the_folder() {

@@ -579,8 +579,21 @@ impl Client {
         let name = file
             .file_name()
             .and_then(|n| n.to_str())
-            .and_then(safe::clean_name)
-            .ok_or("only clips and screenshots can be uploaded")?;
+            .unwrap_or_default();
+        self.upload_as(file, name, folder, meta, stop, step)
+    }
+
+    /// `upload`, under another name.
+    pub fn upload_as(
+        &self,
+        file: &Path,
+        name: &str,
+        folder: &str,
+        meta: &Meta,
+        stop: &AtomicBool,
+        step: &mut dyn FnMut(u64, u64),
+    ) -> Result<String, String> {
+        let name = safe::clean_name(name).ok_or("only clips and screenshots can be uploaded")?;
         let read = |e: std::io::Error| format!("couldn't read the file: {e}");
         let mut source = std::fs::File::open(file).map_err(read)?;
         let mut buf = vec![0u8; CHUNK];

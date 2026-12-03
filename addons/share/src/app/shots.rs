@@ -295,10 +295,12 @@ fn set_up(app: &mut App, name: &str) {
                 peer: demo_peer(),
                 verified: true,
             });
-            app.send = Some(vec![
+            let files: Vec<PathBuf> = vec![
                 "sc-valorant-20261127-201500.mp4".into(),
                 "my ace.mp4".into(),
-            ]);
+            ];
+            app.form = Some(super::send::Form::demo(files.clone()));
+            app.send = Some(files);
         }
         "invite" => {
             app.invite_way = Way::Tunnel;
