@@ -15,6 +15,8 @@ use std::time::Duration;
 const PREFIX: &str = "SCV1-";
 /// The vault server released with this version of the add-on.
 pub const SERVER_VERSION: &str = "1.6.0";
+/// The first server that can update itself.
+const FIRST_SELF_UPDATING: (u32, u32, u32) = (1, 6, 0);
 /// Small enough to pass through proxies with request size limits.
 const CHUNK: usize = 8 * 1024 * 1024;
 /// The size of each piece when several go at once.
@@ -124,15 +126,28 @@ pub struct Info {
     pub version: String,
 }
 
+fn version_numbers(v: &str) -> Option<(u32, u32, u32)> {
+    let mut parts = v.split('.').map(|p| p.parse::<u32>().ok());
+    Some((parts.next()??, parts.next()??, parts.next()??))
+}
+
 impl Info {
+    /// What its owner can do about being behind.
+    pub fn how_to_update(&self) -> &'static str {
+        if version_numbers(&self.version).is_some_and(|v| v >= FIRST_SELF_UPDATING) {
+            "It updates overnight if automatic updates are on."
+        } else {
+            "Run the vault's deploy.sh once more to update it. After that it can update itself."
+        }
+    }
+
     /// The server's version, when it is older than the one we came with. A vault
     /// too old to say counts as older.
     pub fn behind(&self) -> Option<&str> {
-        let number = |v: &str| {
-            let mut parts = v.split('.').map(|p| p.parse::<u32>().ok());
-            Some((parts.next()??, parts.next()??, parts.next()??))
-        };
-        match (number(&self.version), number(SERVER_VERSION)) {
+        match (
+            version_numbers(&self.version),
+            version_numbers(SERVER_VERSION),
+        ) {
             (Some(theirs), Some(ours)) if theirs >= ours => None,
             (Some(_), _) => Some(&self.version),
             (None, _) => Some("an older version"),
@@ -728,6 +743,8 @@ mod tests {
         assert_eq!(with("99.0.0").behind(), None);
         assert_eq!(with("1.5.0").behind(), Some("1.5.0"));
         assert_eq!(with("").behind(), Some("an older version"));
+        assert!(with("1.5.0").how_to_update().contains("deploy.sh"));
+        assert!(with("1.6.0").how_to_update().contains("overnight"));
         let server = include_str!("../vault/server.py");
         assert!(server.contains(&format!("\nVERSION = \"{SERVER_VERSION}\"")));
     }

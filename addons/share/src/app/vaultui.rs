@@ -1310,8 +1310,9 @@ fn storage_line(app: &mut App, ui: &mut egui::Ui) {
         small(
             ui,
             format!(
-                "This vault runs {theirs}; {} is out. It updates overnight if automatic updates are on.",
-                crate::vault::SERVER_VERSION
+                "This vault runs {theirs}, older than {}. {}",
+                crate::vault::SERVER_VERSION,
+                i.how_to_update()
             ),
         );
     }
