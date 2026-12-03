@@ -344,10 +344,11 @@ pub fn day_label(t: SystemTime) -> String {
         return "Yesterday".into();
     }
     format!(
-        "{} {} {}",
+        "{} {} {} {}",
         DAYS[l.weekday().number_days_from_monday() as usize],
         l.day(),
         MONTHS[l.month() as usize - 1],
+        l.year(),
     )
 }
 
