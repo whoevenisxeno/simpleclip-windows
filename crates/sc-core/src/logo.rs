@@ -88,6 +88,40 @@ pub fn system(accent: [u8; 3]) -> Colors {
     }
 }
 
+/// The accents the Discord status has a picture for, by file name in
+/// `assets/discord`. Discord fetches those from the repository.
+pub const SHARED_ART: &[(&str, [u8; 3])] = &[
+    ("blue", [0x1f, 0x6b, 0xff]),
+    ("sky", [0x4c, 0x8d, 0xff]),
+    ("purple", [0x8b, 0x5c, 0xf6]),
+    ("pink", [0xec, 0x48, 0x99]),
+    ("rose", [0xe8, 0x45, 0x76]),
+    ("red", [0xff, 0x45, 0x3a]),
+    ("orange", [0xf2, 0x6a, 0x1f]),
+    ("amber", [0xd9, 0x73, 0x1a]),
+    ("yellow", [0xff, 0xd6, 0x0a]),
+    ("green", [0x24, 0xa8, 0x62]),
+    ("graphite", [0x26, 0xa6, 0x9a]),
+    ("teal", [0x0b, 0x9c, 0xbd]),
+    ("white", [0xff, 0xff, 0xff]),
+];
+
+/// The picture whose accent is closest to this one.
+pub fn shared_art(accent: [u8; 3]) -> &'static str {
+    let far = |c: &[u8; 3]| -> i32 {
+        // Weighted the way the eye is: green most, blue least.
+        [3, 4, 2]
+            .iter()
+            .zip(c.iter().zip(accent))
+            .map(|(w, (a, b))| w * (i32::from(*a) - i32::from(b)).pow(2))
+            .sum()
+    };
+    SHARED_ART
+        .iter()
+        .min_by_key(|(_, c)| far(c))
+        .map_or("blue", |(name, _)| name)
+}
+
 /// What the front frame carries. The tick and the cross say how something
 /// went, with the same two frames fading behind them.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
@@ -386,6 +420,28 @@ mod tests {
             let img = render(px, &system(BLUE));
             std::fs::write(dir.join(format!("{px}.rgba")), img).unwrap();
         }
+    }
+
+    #[test]
+    fn dump_shared_art() {
+        let Some(dir) = std::env::var_os("SC_ART_DUMP").map(std::path::PathBuf::from) else {
+            return;
+        };
+        for (name, accent) in SHARED_ART {
+            let img = render(840, &system(*accent));
+            std::fs::write(dir.join(format!("{name}.rgba")), img).unwrap();
+        }
+        let grey = render(840, &paused(system(BLUE)));
+        std::fs::write(dir.join("paused.rgba"), grey).unwrap();
+    }
+
+    #[test]
+    fn every_accent_finds_its_closest_picture() {
+        for (name, accent) in SHARED_ART {
+            assert_eq!(shared_art(*accent), *name);
+        }
+        assert_eq!(shared_art([0xee, 0x4a, 0x9b]), "pink");
+        assert_eq!(shared_art([0x10, 0x60, 0xf0]), "blue");
     }
 
     #[test]

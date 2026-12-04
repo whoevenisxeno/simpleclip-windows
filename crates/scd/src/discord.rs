@@ -9,6 +9,10 @@ const APP_ID: &str = "1562536909262164019";
 const BUTTON_LABEL: &str = "Get SimpleClip";
 const REPO_URL: &str = "https://github.com/whoevenisxeno/simpleclip-windows";
 
+/// Where Discord loads the status pictures from.
+const ART: &str =
+    "https://raw.githubusercontent.com/whoevenisxeno/simpleclip-windows/main/assets/discord";
+
 const MIN_GAP: Duration = Duration::from_secs(15);
 const POLL: Duration = Duration::from_secs(5);
 const GRACE: Duration = Duration::from_secs(90);
@@ -30,13 +34,37 @@ struct Presence {
     game: String,
     paused: bool,
     started: u64,
+    replay_secs: u32,
+    accent: [u8; 3],
+}
+
+/// The replay length in words.
+fn length(secs: u32) -> String {
+    match secs {
+        s if s >= 120 && s % 60 == 0 => format!("{} minutes", s / 60),
+        s => format!("{s} seconds"),
+    }
+}
+
+fn picture(p: &Presence) -> String {
+    let name = if p.paused {
+        "paused"
+    } else {
+        sc_core::logo::shared_art(p.accent)
+    };
+    format!("{ART}/{name}.png")
 }
 
 fn activity_message(presence: Option<&Presence>, pid: u32, nonce: u64) -> String {
     let activity = presence.map(|p| {
         serde_json::json!({
             "details": format!("Playing {}", p.game),
-            "state": if p.paused { "Replay buffer paused" } else { "Clipping with SimpleClip" },
+            "state": if p.paused {
+                "Replay paused".to_string()
+            } else {
+                format!("Keeping the last {}", length(p.replay_secs))
+            },
+            "assets": { "large_image": picture(p), "large_text": "SimpleClip" },
             "timestamps": { "start": p.started },
             "buttons": [{ "label": BUTTON_LABEL, "url": REPO_URL }],
         })
@@ -147,7 +175,15 @@ fn run(daemon: Daemon) {
     let mut warned = false;
     loop {
         std::thread::sleep(POLL);
-        let enabled = daemon.config.read().unwrap().general.discord_presence;
+        let (enabled, replay_secs, accent) = {
+            let cfg = daemon.config.read().unwrap();
+            let g = &cfg.general;
+            (
+                g.discord_presence,
+                cfg.buffer.replay_duration_secs,
+                sc_core::look::look(&g.theme, g.accent.as_deref(), true).accent,
+            )
+        };
         let state = daemon.capture_state();
         let clipping = matches!(state, CaptureState::Active | CaptureState::Paused);
 
@@ -166,6 +202,8 @@ fn run(daemon: Daemon) {
             game: s.game.clone(),
             paused: state == CaptureState::Paused,
             started: s.started,
+            replay_secs,
+            accent,
         });
 
         let Some(want) = want else {
@@ -232,6 +270,8 @@ mod tests {
             game: "Valorant".into(),
             paused: false,
             started: 1_700_000_000,
+            replay_secs: 60,
+            accent: [0xec, 0x48, 0x99],
         };
         let v: serde_json::Value =
             serde_json::from_str(&activity_message(Some(&p), 42, 7)).unwrap();
@@ -239,7 +279,15 @@ mod tests {
         assert_eq!(v["args"]["pid"], 42);
         assert_eq!(v["nonce"], "7");
         assert_eq!(v["args"]["activity"]["details"], "Playing Valorant");
-        assert_eq!(v["args"]["activity"]["state"], "Clipping with SimpleClip");
+        assert_eq!(
+            v["args"]["activity"]["state"],
+            "Keeping the last 60 seconds"
+        );
+        let image = v["args"]["activity"]["assets"]["large_image"]
+            .as_str()
+            .unwrap();
+        assert!(image.ends_with("/assets/discord/pink.png"), "{image}");
+        assert!(image.len() <= 256);
         assert_eq!(
             v["args"]["activity"]["timestamps"]["start"],
             1_700_000_000u64
@@ -252,6 +300,8 @@ mod tests {
             game: "Apex Legends".into(),
             paused: false,
             started: 1,
+            replay_secs: 60,
+            accent: [0xec, 0x48, 0x99],
         };
         let v: serde_json::Value = serde_json::from_str(&activity_message(Some(&p), 1, 1)).unwrap();
         let buttons = v["args"]["activity"]["buttons"].as_array().unwrap();
@@ -267,9 +317,28 @@ mod tests {
             game: "Apex Legends".into(),
             paused: true,
             started: 1,
+            replay_secs: 60,
+            accent: [0xec, 0x48, 0x99],
         };
         let v: serde_json::Value = serde_json::from_str(&activity_message(Some(&p), 1, 1)).unwrap();
-        assert_eq!(v["args"]["activity"]["state"], "Replay buffer paused");
+        assert_eq!(v["args"]["activity"]["state"], "Replay paused");
+        assert!(picture(&p).ends_with("/paused.png"));
+    }
+
+    #[test]
+    fn long_replays_are_told_in_minutes() {
+        assert_eq!(length(30), "30 seconds");
+        assert_eq!(length(90), "90 seconds");
+        assert_eq!(length(300), "5 minutes");
+    }
+
+    #[test]
+    fn every_picture_the_status_can_ask_for_is_there() {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets/discord");
+        let names = sc_core::logo::SHARED_ART.iter().map(|(n, _)| *n);
+        for name in names.chain(["paused"]) {
+            assert!(dir.join(format!("{name}.png")).is_file(), "{name}");
+        }
     }
 
     #[test]
@@ -351,6 +420,8 @@ mod tests {
             game: "Test game".into(),
             paused: false,
             started: unix_now(),
+            replay_secs: 60,
+            accent: [0xec, 0x48, 0x99],
         };
         let reply = conn.set(Some(&p)).expect("presence sent");
         assert!(!reply.contains("\"ERROR\""), "Discord said: {reply}");
