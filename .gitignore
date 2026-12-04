@@ -7,3 +7,4 @@
 .DS_Store
 /dist
 !assets/*.png
+!assets/discord/*.png
