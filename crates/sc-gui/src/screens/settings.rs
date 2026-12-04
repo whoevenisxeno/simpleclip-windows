@@ -771,7 +771,14 @@ fn quality_hint(kbps: u32) -> String {
     format!("About {mb_per_min:.0} MB per minute of video")
 }
 
+pub fn open_storage(app: &mut ScApp) {
+    app.settings.query.clear();
+    app.settings.tab = Tab::Storage;
+    app.goto(crate::app::Screen::Settings);
+}
+
 fn saving(app: &mut ScApp, ui: &mut Ui) {
+    let used = crate::screens::gallery::size_label(crate::screens::gallery::own_bytes(app));
     section(ui, None, |s| {
         s.row("Clips folder", Some("Where saved clips go"), |ui| {
             let dir = app.cfg.save.resolve_dir();
@@ -868,6 +875,24 @@ fn saving(app: &mut ScApp, ui: &mut Ui) {
         if let Some(i) = gone {
             app.cfg.save.library_folders.remove(i);
         }
+        s.row(
+            "Storage warning",
+            Some(&format!("Using {used} now")),
+            |ui| {
+                widgets::segmented(
+                    ui,
+                    &mut app.cfg.save.warn_at_gb,
+                    &[
+                        (0, "Off"),
+                        (25, "25 GB"),
+                        (50, "50 GB"),
+                        (100, "100 GB"),
+                        (250, "250 GB"),
+                        (500, "500 GB"),
+                    ],
+                );
+            },
+        );
         s.row("Organize into folders", None, |ui| {
             widgets::segmented(
                 ui,
