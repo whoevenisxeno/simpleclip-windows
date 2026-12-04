@@ -12,7 +12,6 @@ mod hostapi;
 mod lengths;
 mod library;
 #[cfg(windows)]
-mod live;
 #[cfg(windows)]
 mod page;
 #[cfg(windows)]

@@ -413,32 +413,20 @@ fn games_chart(ui: &mut Ui, games: &[(String, usize)]) {
     }
 }
 
-/// The live screen, and the three things you can do with it.
+/// How full the buffer is, and the three things you can do with it.
 fn hero(app: &mut ScApp, ui: &mut Ui, s: &StatusReport, paused: bool) {
     let p = pal_ui(ui);
-    let total = ui.available_width();
-    let w = (total * 0.46).min(420.0).floor();
-    if !app.is_review() {
-        app.devices.ensure(&app.link);
-    }
-    // The frame takes the shape of the recorded screen.
-    let shape = recorded(app)
-        .filter(|m| m.width > 0)
-        .map_or(9.0 / 16.0, |m| m.height as f32 / m.width as f32)
-        .clamp(0.28, 0.75);
-    let h = (w * shape).round();
     ui.horizontal_top(|ui| {
         ui.spacing_mut().item_spacing.x = 34.0;
-        let (frame, _) = ui.allocate_exact_size(vec2(w, h), Sense::hover());
-        screen(app, ui, frame, paused);
+        ring(ui, s.buffer_fill, s.buffer_secs, paused);
 
         ui.vertical(|ui| {
             let ready = (s.buffer_fill.clamp(0.0, 1.0) * s.buffer_secs as f32).round() as u32;
-            ui.add_space(((h - 190.0) / 2.0).max(0.0));
+            ui.add_space(((RING - 118.0) / 2.0).max(0.0));
             ui.label(
-                RichText::new(crate::lengths::label(ready as f64))
-                    .font(FontId::new(76.0, theme::semibold()))
-                    .color(if paused { p.text_3 } else { p.text }),
+                RichText::new("Save what just happened")
+                    .font(FontId::new(22.0, theme::semibold()))
+                    .color(p.text),
             );
             let line = if paused {
                 "Nothing new is being kept. Resume to go on.".to_string()
@@ -476,82 +464,70 @@ fn hero(app: &mut ScApp, ui: &mut Ui, s: &StatusReport, paused: bool) {
     });
 }
 
-fn recorded(app: &ScApp) -> Option<sc_core::capture::MonitorInfo> {
-    #[cfg(windows)]
-    {
-        crate::live::recorded(&app.devices.monitors, &app.cfg.capture.monitor_id).cloned()
-    }
-    #[cfg(not(windows))]
-    {
-        let _ = app;
-        None
-    }
-}
+const RING: f32 = 196.0;
 
-/// The recorded screen, live. While paused it holds the last picture.
-fn screen(app: &mut ScApp, ui: &mut Ui, rect: egui::Rect, paused: bool) {
+/// The buffer as a dial: it only redraws when the amount changes, so it costs
+/// next to nothing.
+fn ring(ui: &mut Ui, fill: f32, secs: u32, paused: bool) {
     let p = pal_ui(ui);
-    let round = egui::Rounding::same(theme::radius::TILE);
-    ui.painter().rect_filled(rect, round, p.card_hi);
-    let monitor = recorded(app);
-    #[cfg(windows)]
-    let tex = if app.is_review() {
-        // Screenshots must never carry the real screen: a sample clip stands in.
-        let sample = app.gallery.first_video();
-        sample.and_then(|path| app.thumbs.get(&path, false).cloned())
-    } else {
-        monitor.as_ref().and_then(|m| {
-            let hidden = ui.input(|i| i.viewport().minimized) == Some(true);
-            if paused || hidden || !ui.is_rect_visible(rect) {
-                crate::live::last(ui.ctx(), m)
-            } else {
-                let out_w = (rect.width() * ui.ctx().pixels_per_point()).round() as i32;
-                crate::live::picture(ui.ctx(), m, out_w)
-            }
-        })
-    };
-    #[cfg(not(windows))]
-    let tex: Option<egui::TextureHandle> = None;
-    match tex {
-        Some(tex) => {
-            egui::Image::new(egui::load::SizedTexture::new(tex.id(), rect.size()))
-                .rounding(round)
-                .tint(egui::Color32::from_gray(if paused { 110 } else { 255 }))
-                .paint_at(ui, rect);
-        }
-        None => widgets::paint_mark(
-            ui.painter(),
-            egui::Rect::from_center_size(rect.center(), vec2(72.0, 72.0)),
-            widgets::logo_colors(&p),
-        ),
+    let fill = fill.clamp(0.0, 1.0);
+    let (rect, _) = ui.allocate_exact_size(vec2(RING, RING), Sense::hover());
+    let c = rect.center();
+    let r = RING / 2.0 - 18.0;
+    let w = 11.0;
+    let at = |radius: f32, a: f32| pos2(c.x + radius * a.cos(), c.y + radius * a.sin());
+    let start = -std::f32::consts::FRAC_PI_2;
+    let t = ui
+        .ctx()
+        .animate_value_with_time(ui.id().with("ring"), fill, 0.4);
+    for i in 0..60 {
+        let a = start + std::f32::consts::TAU * (i as f32 / 60.0);
+        let out = if i % 5 == 0 { 11.0 } else { 9.0 };
+        let on = (i as f32 / 60.0) < t;
+        ui.painter().line_segment(
+            [at(r + w / 2.0 + 5.0, a), at(r + w / 2.0 + out, a)],
+            Stroke::new(
+                1.4_f32,
+                if on {
+                    p.text_3
+                } else {
+                    p.text_3.linear_multiply(0.35)
+                },
+            ),
+        );
     }
-    let which = match &monitor {
-        Some(m) if m.primary => ", main display".to_string(),
-        Some(m) => format!(", display {}", m.id),
-        None => String::new(),
-    };
-    let (dot, text) = if paused {
-        (p.orange, "Paused")
-    } else {
-        (p.red, "Live")
-    };
-    let galley = ui.painter().layout_no_wrap(
-        format!("{text}{which}"),
-        FontId::new(11.5, theme::semibold()),
-        egui::Color32::WHITE,
+    ui.painter().circle_stroke(c, r, Stroke::new(w, p.card_hi));
+    let color = if paused { p.orange } else { p.accent };
+    if t > 0.003 {
+        let n = ((t * 120.0) as usize).max(2);
+        let end = start + std::f32::consts::TAU * t;
+        let points = (0..=n)
+            .map(|i| at(r, start + (end - start) * (i as f32 / n as f32)))
+            .collect();
+        ui.painter()
+            .add(egui::Shape::line(points, Stroke::new(w, color)));
+        for a in [start, end] {
+            ui.painter().circle_filled(at(r, a), w / 2.0, color);
+        }
+    }
+    let ready = (fill * secs as f32).round() as u32;
+    ui.painter().text(
+        pos2(c.x, c.y - 8.0),
+        Align2::CENTER_CENTER,
+        crate::lengths::label(ready as f64),
+        FontId::new(40.0, theme::semibold()),
+        if paused { p.text_3 } else { p.text },
     );
-    let pill = egui::Rect::from_min_size(
-        rect.min + vec2(10.0, 10.0),
-        vec2(galley.size().x + 32.0, 22.0),
-    );
-    ui.painter()
-        .rect_filled(pill, 6.0, egui::Color32::from_black_alpha(220));
-    ui.painter()
-        .circle_filled(pos2(pill.left() + 13.0, pill.center().y), 4.0, dot);
-    ui.painter().galley(
-        pos2(pill.left() + 23.0, pill.center().y - galley.size().y / 2.0),
-        galley,
-        egui::Color32::WHITE,
+    ui.painter().text(
+        pos2(c.x, c.y + 24.0),
+        Align2::CENTER_CENTER,
+        if paused {
+            "Paused".to_string()
+        } else {
+            format!("{:.0}% buffered", fill * 100.0)
+        },
+        FontId::new(12.0, egui::FontFamily::Proportional),
+        p.text_2,
     );
 }
 

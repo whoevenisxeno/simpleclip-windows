@@ -470,11 +470,6 @@ impl eframe::App for ScApp {
 }
 
 impl ScApp {
-    /// Review mode draws made-up pictures, never the real screen.
-    pub fn is_review(&self) -> bool {
-        self.shot.is_some()
-    }
-
     fn sidebar(&mut self, ui: &mut egui::Ui) {
         let p = theme::pal_ui(ui);
         ui.horizontal(|ui| {
