@@ -14,7 +14,7 @@ pub const WIDTH: f32 = 360.0;
 pub const SNAP: f32 = 6.0;
 pub const CHECK_EVERY: Duration = Duration::from_millis(500);
 const EPS: f32 = 0.0015;
-const PAD_W: f32 = 104.0;
+const PAD_W: f32 = 118.0;
 const SIDE: f32 = 2.0 * PAD_W + 8.0;
 
 #[derive(Clone, Debug)]

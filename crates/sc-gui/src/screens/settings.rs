@@ -5,7 +5,7 @@ use crate::widgets::{self, section};
 use egui::{vec2, Align, Layout, RichText, Sense, Ui};
 use sc_core::config::{
     describe_secs, AudioTracks, EventsSettings, ExtraHotkey, FolderPolicy, HotkeyAction,
-    HotkeySettings, PopupPosition, PopupStyle, MAX_EXTRA_HOTKEYS, MAX_VOLUME_PERCENT,
+    HotkeySettings, PopupPosition, PopupStyle, SaveSound, MAX_EXTRA_HOTKEYS, MAX_VOLUME_PERCENT,
     SAVE_LAST_CHOICES,
 };
 use std::time::Duration;
@@ -54,7 +54,7 @@ const TABS: [(Tab, &str, &str); 9] = [
     (
         Tab::Look,
         "Look",
-        "Pick a theme and an accent colour. The default follows Windows light and dark.",
+        "Pick a theme and an accent colour. Auto follows Windows light and dark.",
     ),
     (
         Tab::Addons,
@@ -320,7 +320,10 @@ fn search_box(ui: &mut Ui, query: &mut String) {
                 }
                 ui.add(
                     egui::TextEdit::singleline(query)
-                        .hint_text("Search settings")
+                        .hint_text(
+                            egui::RichText::new("Search settings")
+                                .color(crate::theme::pal_ui(ui).text_3),
+                        )
                         .frame(false)
                         .desired_width(170.0),
                 );
@@ -1540,12 +1543,12 @@ fn notifications(app: &mut ScApp, ui: &mut Ui) {
                 .as_ref()
                 .and_then(|f| f.file_name())
                 .map(|n| n.to_string_lossy().to_string())
-                .unwrap_or_else(|| "Built-in camera shutter".to_string());
+                .unwrap_or_else(|| "Built in, or a WAV file of your own".to_string());
             s.row("Sound", Some(&name), |ui| {
                 #[cfg(windows)]
                 {
                     if app.cfg.general.save_sound_file.is_some()
-                        && widgets::quiet_button(ui, None, "Use default").clicked()
+                        && widgets::quiet_button(ui, None, "Use built-in").clicked()
                     {
                         app.cfg.general.save_sound_file = None;
                     }
@@ -1562,6 +1565,19 @@ fn notifications(app: &mut ScApp, ui: &mut Ui) {
                 #[cfg(not(windows))]
                 let _ = ui;
             });
+            if app.cfg.general.save_sound_file.is_none() {
+                s.row(
+                    "Built-in sound",
+                    Some("Stack is SimpleClip\u{2019}s own: three rising notes"),
+                    |ui| {
+                        widgets::segmented(
+                            ui,
+                            &mut app.cfg.general.save_sound_style,
+                            &[(SaveSound::Shutter, "Shutter"), (SaveSound::Stack, "Stack")],
+                        );
+                    },
+                );
+            }
         }
         s.row(
             "Preview",
@@ -1775,7 +1791,7 @@ fn reset_section(app: &mut ScApp, ui: &mut Ui) {
     let mut go = false;
     section(ui, Some("Reset"), |s| {
         let hint = if asking {
-            "Sure? Your clips and bookmarks stay. Old settings are saved as config.toml.bak."
+            "Sure? Clips and bookmarks stay. A copy of the settings is kept."
         } else {
             "Defaults for everything, then the setup guide. Clips and bookmarks stay."
         };
@@ -1864,7 +1880,7 @@ fn presets_section(app: &mut ScApp, ui: &mut Ui) {
         );
         s.row(
             "Save as a preset",
-            Some("Keeps the current frame rate, quality, sound and replay length"),
+            Some("Keeps frame rate, quality, sound and length"),
             |ui| {
                 let mut name: String = ui.data(|d| d.get_temp(name_id)).unwrap_or_default();
                 if widgets::quiet_button(ui, None, "Save").clicked() && !name.trim().is_empty() {
@@ -1873,7 +1889,10 @@ fn presets_section(app: &mut ScApp, ui: &mut Ui) {
                 }
                 ui.add(
                     egui::TextEdit::singleline(&mut name)
-                        .hint_text("Preset name")
+                        .hint_text(
+                            egui::RichText::new("Preset name")
+                                .color(crate::theme::pal_ui(ui).text_3),
+                        )
                         .desired_width(150.0),
                 );
                 ui.data_mut(|d| d.insert_temp(name_id, name));
@@ -2071,7 +2090,7 @@ fn cleanup(app: &mut ScApp, ui: &mut Ui) {
     section(ui, Some("Clean up"), |s| {
         s.row(
             "Remove duplicate clips",
-            Some("Keeps the compressed copy of a clip, else the trimmed one, else the original."),
+            Some("Keeps the compressed copy, else the trimmed, else the original."),
             |ui| {
                 if widgets::quiet_button(ui, None, "Remove duplicates\u{2026}").clicked() {
                     scan = true;
@@ -2253,8 +2272,8 @@ fn stat_tile(ui: &mut Ui, width: f32, label: &str, value: &str, color: egui::Col
             ui.vertical(|ui| {
                 ui.spacing_mut().item_spacing.y = 2.0;
                 ui.label(
-                    RichText::new(label.to_uppercase())
-                        .font(egui::FontId::new(10.5, theme::semibold()))
+                    RichText::new(label)
+                        .font(egui::FontId::new(12.0, theme::semibold()))
                         .color(p.text_3),
                 );
                 ui.label(

@@ -3,31 +3,89 @@ use egui::{
     pos2, vec2, Align, Align2, Color32, FontId, Layout, Rect, Response, RichText, Rounding, Sense,
     Stroke, Ui,
 };
+use sc_core::logo;
 
 pub fn page_title(ui: &mut Ui, title: &str, subtitle: Option<&str>) {
     let p = pal_ui(ui);
-    ui.add_space(6.0);
+    ui.add_space(4.0);
     ui.label(
         RichText::new(title)
-            .font(FontId::new(30.0, theme::semibold()))
+            .font(FontId::new(28.0, theme::semibold()))
             .color(p.text),
     );
     if let Some(s) = subtitle {
         ui.add_space(-4.0);
-        ui.label(RichText::new(s).size(14.0).color(p.text_2));
+        ui.label(RichText::new(s).size(13.0).color(p.text_2));
     }
     ui.add_space(14.0);
 }
 
 pub fn caption(ui: &mut Ui, text: &str) {
     let p = pal_ui(ui);
-    ui.add_space(6.0);
+    ui.add_space(4.0);
     ui.label(
-        RichText::new(text.to_uppercase())
-            .font(FontId::new(12.0, theme::semibold()))
-            .color(p.text_2),
+        RichText::new(text)
+            .font(FontId::new(15.0, theme::semibold()))
+            .color(p.text),
     );
     ui.add_space(-2.0);
+}
+
+/// The colours of the logo in the current theme and accent.
+pub fn logo_colors(p: &theme::Palette) -> logo::Colors {
+    let rgb = |c: Color32| [c.r(), c.g(), c.b()];
+    logo::themed(rgb(p.accent), p.dark)
+}
+
+/// Draws the mark into `rect`, with nothing behind it.
+pub fn paint_mark(painter: &egui::Painter, rect: Rect, colors: logo::Colors) {
+    paint_glyph(painter, rect, colors, logo::Glyph::Letters);
+}
+
+/// The mint tick or the red cross, on the logo's three frames.
+pub fn paint_status(painter: &egui::Painter, rect: Rect, glyph: logo::Glyph) {
+    let colors = logo::for_glyph(glyph, logo_colors(&theme::pal(painter.ctx())));
+    paint_glyph(painter, rect, colors, glyph);
+}
+
+fn paint_glyph(painter: &egui::Painter, rect: Rect, colors: logo::Colors, glyph: logo::Glyph) {
+    let ctx = painter.ctx();
+    let px = (rect.width() * ctx.pixels_per_point()).round().max(1.0) as u32;
+    let id = egui::Id::new(("sc-mark", px, colors, glyph));
+    let tex = ctx
+        .data(|d| d.get_temp::<egui::TextureHandle>(id))
+        .unwrap_or_else(|| {
+            let pixels = match glyph {
+                logo::Glyph::Letters => logo::render(px, &colors),
+                _ => logo::render_glyph(px, &colors, glyph),
+            };
+            let img = egui::ColorImage::from_rgba_unmultiplied([px as usize, px as usize], &pixels);
+            let tex = ctx.load_texture("sc-mark", img, egui::TextureOptions::LINEAR);
+            ctx.data_mut(|d| d.insert_temp(id, tex.clone()));
+            tex
+        });
+    let uv = Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0));
+    painter.image(tex.id(), rect, uv, Color32::WHITE);
+}
+
+pub fn mark(ui: &mut Ui, size: f32) -> Response {
+    let p = pal_ui(ui);
+    let (rect, resp) = ui.allocate_exact_size(vec2(size, size), Sense::hover());
+    paint_mark(ui.painter(), rect, logo_colors(&p));
+    resp
+}
+
+/// The two frames waiting behind `front`, stepped up and to the right like the
+/// ones in the logo. `behind` is what they sit on. Draw the front afterwards.
+pub fn stack(painter: &egui::Painter, front: Rect, step: f32, rounding: f32, behind: Color32) {
+    let c = logo_colors(&theme::pal(painter.ctx()));
+    let gap = (step * 0.22).clamp(1.0, 3.5);
+    for (n, fill) in [(2.0, c.back), (1.0, c.mid)] {
+        let r = front.translate(vec2(step * n, -step * n));
+        painter.rect_filled(r, rounding, Color32::from_rgb(fill[0], fill[1], fill[2]));
+        let next = front.translate(vec2(step * (n - 1.0), -step * (n - 1.0)));
+        painter.rect_filled(next.expand(gap), rounding + gap, behind);
+    }
 }
 
 pub fn secondary(ui: &mut Ui, text: impl Into<String>) {
@@ -259,32 +317,22 @@ impl Section<'_> {
 
 pub fn toggle(ui: &mut Ui, on: &mut bool) -> Response {
     let p = pal_ui(ui);
-    let (rect, mut resp) = ui.allocate_exact_size(vec2(51.0, 31.0), Sense::click());
+    let (rect, mut resp) = ui.allocate_exact_size(vec2(40.0, 23.0), Sense::click());
     if resp.clicked() {
         *on = !*on;
         resp.mark_changed();
     }
-    let t = ui.ctx().animate_bool_with_time(resp.id, *on, 0.2);
-    let off_col = if p.dark {
-        Color32::from_rgb(0x39, 0x39, 0x3d)
-    } else {
-        Color32::from_rgb(0xe3, 0xe3, 0xe8)
-    };
-    let track = mix(off_col, p.green, t);
+    let t = ui.ctx().animate_bool_with_time(resp.id, *on, 0.12);
+    let off = mix(p.card_hi, p.text, 0.12);
     let radius = rect.height() / 2.0;
     ui.painter()
-        .rect_filled(rect, Rounding::same(radius), track);
-    let knob_r = radius - 2.0;
+        .rect_filled(rect, Rounding::same(radius), mix(off, p.accent, t));
     let knob = pos2(
         egui::lerp((rect.left() + radius)..=(rect.right() - radius), t),
         rect.center().y,
     );
-    ui.painter().circle_filled(
-        knob + vec2(0.0, 1.5),
-        knob_r + 0.5,
-        Color32::from_black_alpha(34),
-    );
-    ui.painter().circle_filled(knob, knob_r, Color32::WHITE);
+    let knob_col = mix(Color32::WHITE, theme::on_accent(&p), t);
+    ui.painter().circle_filled(knob, radius - 3.0, knob_col);
     if resp.hovered() {
         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
     }
@@ -309,7 +357,12 @@ pub fn segmented<T: PartialEq + Copy>(ui: &mut Ui, value: &mut T, options: &[(T,
     let (rect, outer) = ui.allocate_exact_size(vec2(total, 32.0), Sense::hover());
     let base = outer.id;
     ui.painter()
-        .rect_filled(rect, Rounding::same(theme::radius::CONTROL), p.card_hi);
+        .rect_filled(rect, Rounding::same(theme::radius::CONTROL), p.card);
+    ui.painter().rect_stroke(
+        rect,
+        Rounding::same(theme::radius::CONTROL),
+        Stroke::new(1.0_f32, p.line),
+    );
     let mut starts = Vec::with_capacity(widths.len());
     let mut at = rect.left() + 2.0;
     for w in &widths {
@@ -323,18 +376,8 @@ pub fn segmented<T: PartialEq + Copy>(ui: &mut Ui, value: &mut T, options: &[(T,
             .ctx()
             .animate_value_with_time(id.with("w"), widths[i], 0.18);
         let seg = Rect::from_min_size(pos2(x, rect.top() + 2.0), vec2(w, 28.0));
-        let fill = if p.dark {
-            Color32::from_rgb(0x63, 0x63, 0x66)
-        } else {
-            Color32::WHITE
-        };
-        let r = Rounding::same(theme::radius::SMALL);
-        ui.painter().rect_filled(
-            seg.translate(vec2(0.0, 1.0)),
-            r,
-            Color32::from_black_alpha(if p.dark { 60 } else { 24 }),
-        );
-        ui.painter().rect_filled(seg, r, fill);
+        ui.painter()
+            .rect_filled(seg, Rounding::same(theme::radius::SMALL), p.text);
     }
     let mut x = rect.left() + 2.0;
     for ((val, label), w) in options.iter().zip(widths) {
@@ -346,7 +389,7 @@ pub fn segmented<T: PartialEq + Copy>(ui: &mut Ui, value: &mut T, options: &[(T,
             Align2::CENTER_CENTER,
             label,
             font.clone(),
-            if selected { p.text } else { p.text_2 },
+            if selected { p.bg } else { p.text_2 },
         );
         if resp.clicked() && !selected {
             *value = *val;
@@ -362,50 +405,75 @@ pub fn segmented<T: PartialEq + Copy>(ui: &mut Ui, value: &mut T, options: &[(T,
 
 #[derive(Clone, Copy, PartialEq)]
 pub enum Tone {
+    /// The main thing on a screen, in the accent.
     Primary,
+    /// The strong second action: filled with the text colour.
+    Strong,
     Quiet,
 }
 
 pub fn button(ui: &mut Ui, tone: Tone, glyph: Option<&str>, label: &str) -> Response {
+    sized_button(ui, tone, glyph, label, 32.0)
+}
+
+/// A button of a given height. An empty label leaves a square icon button.
+pub fn sized_button(
+    ui: &mut Ui,
+    tone: Tone,
+    glyph: Option<&str>,
+    label: &str,
+    height: f32,
+) -> Response {
     let p = pal_ui(ui);
+    let tall = height > 38.0;
     let font = FontId::new(
-        14.0,
-        if tone == Tone::Primary {
-            theme::semibold()
-        } else {
+        if tall { 14.0 } else { 13.0 },
+        if tone == Tone::Quiet {
             egui::FontFamily::Proportional
+        } else {
+            theme::semibold()
         },
     );
-    let icon_font = FontId::new(15.0, theme::icons());
+    let icon_font = FontId::new(if tall { 16.0 } else { 14.0 }, theme::icons());
     let use_icon = glyph.is_some() && theme::has_icons(ui.ctx());
     let text_w = ui
         .painter()
         .layout_no_wrap(label.to_string(), font.clone(), p.text)
         .size()
         .x;
-    let w = text_w + 28.0 + if use_icon { 24.0 } else { 0.0 };
-    let (rect, resp) = ui.allocate_exact_size(vec2(w.max(40.0), 32.0), Sense::click());
+    let pad = if tall { 22.0 } else { 14.0 };
+    let icon_w = match (use_icon, label.is_empty()) {
+        (true, false) => 24.0,
+        (true, true) => 16.0,
+        (false, _) => 0.0,
+    };
+    let w = (text_w + 2.0 * pad + icon_w).max(height);
+    let (rect, resp) = ui.allocate_exact_size(vec2(w, height), Sense::click());
     let (bg, fg) = match tone {
         Tone::Primary => (p.accent, theme::on_accent(&p)),
+        Tone::Strong => (p.text, p.bg),
         Tone::Quiet => (p.card_hi, p.text),
     };
     let hover = ui
         .ctx()
-        .animate_bool_with_time(resp.id.with("hover"), resp.hovered(), 0.12);
-    let lift = if p.dark {
-        Color32::WHITE
-    } else {
-        Color32::BLACK
+        .animate_bool_with_time(resp.id.with("hover"), resp.hovered(), 0.1);
+    let bg = match tone {
+        Tone::Primary => mix(bg, Color32::BLACK, 0.16 * hover),
+        Tone::Strong => mix(bg, p.bg, 0.14 * hover),
+        Tone::Quiet => mix(bg, p.text, 0.07 * hover),
     };
-    let bg = mix(bg, lift, 0.08 * hover);
     let bg = if resp.is_pointer_button_down_on() {
-        mix(bg, Color32::BLACK, 0.16)
+        mix(bg, p.bg, 0.2)
     } else {
         bg
     };
-    ui.painter()
-        .rect_filled(rect, Rounding::same(theme::radius::CONTROL), bg);
-    let mut x = rect.left() + 14.0;
+    let round = Rounding::same(theme::radius::CONTROL);
+    ui.painter().rect_filled(rect, round, bg);
+    if tone == Tone::Quiet {
+        ui.painter()
+            .rect_stroke(rect, round, Stroke::new(1.0_f32, p.line));
+    }
+    let mut x = rect.center().x - (text_w + icon_w) / 2.0;
     if use_icon {
         ui.painter().text(
             pos2(x + 8.0, rect.center().y),
@@ -414,7 +482,7 @@ pub fn button(ui: &mut Ui, tone: Tone, glyph: Option<&str>, label: &str) -> Resp
             icon_font,
             fg,
         );
-        x += 24.0;
+        x += icon_w;
     }
     ui.painter().text(
         pos2(x, rect.center().y),
@@ -426,11 +494,16 @@ pub fn button(ui: &mut Ui, tone: Tone, glyph: Option<&str>, label: &str) -> Resp
     if resp.hovered() {
         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
     }
+    resp.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, label));
     resp
 }
 
 pub fn primary_button(ui: &mut Ui, glyph: Option<&str>, label: &str) -> Response {
     button(ui, Tone::Primary, glyph, label)
+}
+
+pub fn strong_button(ui: &mut Ui, glyph: Option<&str>, label: &str) -> Response {
+    button(ui, Tone::Strong, glyph, label)
 }
 
 pub fn quiet_button(ui: &mut Ui, glyph: Option<&str>, label: &str) -> Response {
@@ -685,21 +758,20 @@ pub fn keycaps_rtl(ui: &mut Ui, combo: &str) {
     }
 }
 
+/// A key drawn as a very small version of the stack.
 fn keycap(ui: &mut Ui, part: &str) {
     let p = pal_ui(ui);
-    {
-        let label = pretty_key(part);
-        let font = FontId::new(12.5, theme::semibold());
-        let galley = ui.painter().layout_no_wrap(label, font, p.text);
-        let size = vec2((galley.size().x + 16.0).max(28.0), 26.0);
-        let (rect, _) = ui.allocate_exact_size(size, Sense::hover());
-        let r = Rounding::same(6.0);
-        ui.painter()
-            .rect_filled(rect.translate(vec2(0.0, 1.5)), r, p.line);
-        ui.painter().rect_filled(rect, r, p.card_hi);
-        ui.painter()
-            .galley(rect.center() - galley.size() / 2.0, galley, p.text);
-    }
+    let label = pretty_key(part);
+    let font = FontId::new(11.5, theme::semibold());
+    let galley = ui.painter().layout_no_wrap(label, font, p.bg);
+    let size = vec2((galley.size().x + 16.0).max(28.0), 23.0);
+    let step = 2.5;
+    let (slot, _) = ui.allocate_exact_size(size + vec2(step * 2.0, step * 2.0), Sense::hover());
+    let front = Rect::from_min_size(pos2(slot.left(), slot.top() + step * 2.0), size);
+    stack(ui.painter(), front, step, 5.0, p.bg);
+    ui.painter().rect_filled(front, 5.0, p.text);
+    ui.painter()
+        .galley(front.center() - galley.size() / 2.0, galley, p.bg);
 }
 
 fn pretty_key(k: &str) -> String {
@@ -930,42 +1002,24 @@ pub fn nav_item(
     let (rect, resp) = ui.allocate_exact_size(vec2(w, 38.0), Sense::click());
     let hover = ui
         .ctx()
-        .animate_bool_with_time(resp.id.with("hover"), resp.hovered(), 0.12);
-    let on = ui
-        .ctx()
-        .animate_bool_with_time(resp.id.with("on"), selected, 0.16);
-    let round = Rounding::same(theme::radius::CONTROL - 1.0);
-    if on < 1.0 {
-        ui.painter().rect_filled(
-            rect,
-            round,
-            p.text.linear_multiply(0.06 * hover * (1.0 - on)),
-        );
-    }
-    if on > 0.0 {
-        ui.painter()
-            .rect_filled(rect, round, mix(p.sidebar, p.card, on));
-        ui.painter().rect_stroke(
-            rect,
-            round,
-            Stroke::new(1.0_f32, p.line.linear_multiply(on)),
-        );
-        let bar = Rect::from_center_size(
-            pos2(rect.left() + 3.0, rect.center().y),
-            vec2(3.0, 16.0 * on),
-        );
-        ui.painter().rect_filled(bar, Rounding::same(1.5), p.accent);
-    }
-    let fg = if selected { p.text } else { p.text_2 };
-    let icon_col = if selected { p.accent } else { p.text_2 };
-    let mut x = rect.left() + 14.0;
+        .animate_bool_with_time(resp.id.with("hover"), resp.hovered(), 0.1);
+    let round = Rounding::same(theme::radius::CONTROL);
+    let fill = if selected {
+        p.accent
+    } else {
+        mix(p.sidebar, p.text, 0.08 * hover)
+    };
+    ui.painter().rect_filled(rect, round, fill);
+    let on = theme::on_accent(&p);
+    let fg = if selected { on } else { p.text_2 };
+    let mut x = rect.left() + 12.0;
     if theme::has_icons(ui.ctx()) {
         ui.painter().text(
             pos2(x + 9.0, rect.center().y),
             Align2::CENTER_CENTER,
             glyph,
-            FontId::new(16.0, theme::icons()),
-            icon_col,
+            FontId::new(15.0, theme::icons()),
+            fg,
         );
         x += 29.0;
     }
@@ -974,7 +1028,7 @@ pub fn nav_item(
         Align2::LEFT_CENTER,
         label,
         FontId::new(
-            14.5,
+            13.5,
             if selected {
                 theme::semibold()
             } else {
@@ -988,8 +1042,8 @@ pub fn nav_item(
             pos2(rect.right() - 12.0, rect.center().y),
             Align2::RIGHT_CENTER,
             b,
-            FontId::new(12.0, egui::FontFamily::Proportional),
-            p.text_3,
+            FontId::new(11.5, egui::FontFamily::Proportional),
+            if selected { on } else { p.text_3 },
         );
     }
     if resp.hovered() {
@@ -1291,8 +1345,12 @@ pub fn step_slider(ui: &mut Ui, value: &mut u32, max: u32, home: u32) -> Respons
     }
     let cy = rect.center().y;
     let track = Rect::from_min_max(pos2(left, cy - 2.0), pos2(right, cy + 2.0));
-    ui.painter()
-        .rect_filled(track, Rounding::same(2.0), p.card_hi);
+    // A step lighter than the panel, or the rail cannot be seen on black.
+    ui.painter().rect_filled(
+        track,
+        Rounding::same(2.0),
+        theme::mix(p.card_hi, p.text, 0.16),
+    );
     if *value != home && home > 0 && max > home {
         ui.painter()
             .circle_filled(pos2(x_of(home), cy), 1.5, p.text_3);

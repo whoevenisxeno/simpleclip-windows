@@ -284,6 +284,16 @@ fn dialog(st: &mut ShareState, ctx: &egui::Context) -> Actions {
             Stage::Working(_) => ("Compress for Discord", file_name(&st.path)),
             _ => ("Clip saved", file_name(&st.path)),
         };
+        let glyph = match (&st.stage, heading) {
+            (Stage::Failed(_), _) => Some(sc_core::logo::Glyph::Cross),
+            (_, "Clip saved" | "Compressed") => Some(sc_core::logo::Glyph::Tick),
+            _ => None,
+        };
+        if let Some(glyph) = glyph {
+            let (rect, _) = ui.allocate_exact_size(egui::vec2(56.0, 56.0), egui::Sense::hover());
+            widgets::paint_status(ui.painter(), rect, glyph);
+            ui.add_space(4.0);
+        }
         ui.label(
             RichText::new(heading)
                 .font(FontId::new(20.0, theme::semibold()))

@@ -73,6 +73,11 @@ pub const THEMES: &[ThemeDef] = &[
     ThemeDef {
         id: "system",
         name: "SimpleClip",
+        pal: Some(DARK),
+    },
+    ThemeDef {
+        id: "auto",
+        name: "Auto",
         pal: None,
     },
     ThemeDef {
@@ -218,7 +223,7 @@ pub const THEMES: &[ThemeDef] = &[
 ];
 
 pub const ACCENTS: &[(&str, &str)] = &[
-    ("#0a84ff", "Blue"),
+    ("#1f6bff", "Blue"),
     ("#8b5cf6", "Purple"),
     ("#e84576", "Pink"),
     ("#ff453a", "Red"),
@@ -313,8 +318,8 @@ mod tests {
     #[test]
     fn hex_colours_parse() {
         assert_eq!(
-            parse_hex("#0a84ff"),
-            Some(Color32::from_rgb(0x0a, 0x84, 0xff))
+            parse_hex("#1f6bff"),
+            Some(Color32::from_rgb(0x1f, 0x6b, 0xff))
         );
         assert_eq!(parse_hex("nope"), None);
         for (hex, _) in ACCENTS {
@@ -336,9 +341,17 @@ mod tests {
             assert_eq!(rgb(p.red), l.red);
             assert_eq!(p.dark, l.dark);
         };
-        same(&DARK, sc_core::look::look("system", None, true));
-        same(&LIGHT, sc_core::look::look("system", None, false));
-        for t in THEMES {
+        // On the black theme the save card is pure black, like the sidebar, with
+        // the stronger of the two edge colours.
+        let card = Palette {
+            card: DARK.sidebar,
+            line: Color32::from_rgb(0x34, 0x34, 0x3b),
+            ..DARK
+        };
+        same(&card, sc_core::look::look("system", None, false));
+        same(&card, sc_core::look::look("auto", None, true));
+        same(&LIGHT, sc_core::look::look("auto", None, false));
+        for t in THEMES.iter().filter(|t| t.id != "system") {
             if let Some(p) = t.pal {
                 same(&p, sc_core::look::look(t.id, None, true));
             }

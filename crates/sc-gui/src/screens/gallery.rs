@@ -813,8 +813,9 @@ fn toolbar(app: &mut ScApp, ui: &mut Ui, dir: &Path, clips: &[Clip]) {
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = 10.0;
         egui::Frame::none()
-            .fill(p.card_hi)
-            .rounding(Rounding::same(9.0))
+            .fill(p.card)
+            .stroke(egui::Stroke::new(1.0_f32, p.line))
+            .rounding(Rounding::same(theme::radius::CONTROL))
             .inner_margin(egui::Margin::symmetric(10.0, 0.0))
             .show(ui, |ui| {
                 ui.set_height(30.0);
@@ -830,7 +831,10 @@ fn toolbar(app: &mut ScApp, ui: &mut Ui, dir: &Path, clips: &[Clip]) {
                     }
                     ui.add(
                         egui::TextEdit::singleline(&mut app.gallery.search)
-                            .hint_text("Search")
+                            .hint_text(
+                                egui::RichText::new("Search")
+                                    .color(crate::theme::pal_ui(ui).text_3),
+                            )
                             .frame(false)
                             .desired_width(120.0),
                     );
@@ -905,14 +909,21 @@ fn chip(ui: &mut Ui, label: &str, on: bool, dot: Option<[u8; 3]>) -> bool {
     let size = galley.size() + vec2(24.0 + lead, 12.0);
     let (rect, resp) = ui.allocate_exact_size(size, Sense::click());
     let (bg, fg) = if on {
-        (p.accent, theme::on_accent(&p))
+        (p.text, p.bg)
     } else if resp.hovered() {
-        (mix(p.card_hi, p.text, 0.06), p.text)
+        (mix(p.card, p.text, 0.08), p.text)
     } else {
-        (p.card_hi, p.text)
+        (p.card, p.text_2)
     };
     ui.painter()
         .rect_filled(rect, Rounding::same(size.y / 2.0), bg);
+    if !on {
+        ui.painter().rect_stroke(
+            rect,
+            Rounding::same(size.y / 2.0),
+            egui::Stroke::new(1.0_f32, p.line),
+        );
+    }
     if let Some(c) = dot {
         ui.painter().circle_filled(
             pos2(rect.left() + 14.0, rect.center().y),
@@ -1010,7 +1021,7 @@ fn render_groups(app: &mut ScApp, ui: &mut Ui, groups: Vec<Group>, by: GroupBy) 
 
 pub fn preview(app: &mut ScApp, ui: &mut Ui, clip: &Clip, size: egui::Vec2) -> egui::Response {
     let p = pal_ui(ui);
-    let rounding = Rounding::same(10.0);
+    let rounding = Rounding::same(theme::radius::TILE);
     let slot = egui::Rect::from_min_size(ui.cursor().min, size);
     if !ui.is_rect_visible(slot) {
         let (_, resp) = ui.allocate_exact_size(size, Sense::click());
@@ -1042,6 +1053,11 @@ pub fn preview(app: &mut ScApp, ui: &mut Ui, clip: &Clip, size: egui::Vec2) -> e
             resp
         }
     };
+    if !clip.is_image {
+        if let Some(len) = crate::lengths::of(ui.ctx(), &clip.path) {
+            badge(ui, resp.rect, &len);
+        }
+    }
     if app.gallery.opened.as_deref() == Some(clip.path.as_path()) {
         let ring = resp.rect.expand(3.0);
         ui.painter().with_clip_rect(ring.expand(4.0)).rect_stroke(
@@ -1051,6 +1067,21 @@ pub fn preview(app: &mut ScApp, ui: &mut Ui, clip: &Clip, size: egui::Vec2) -> e
         );
     }
     resp
+}
+
+/// The length in the bottom right corner of a thumbnail.
+fn badge(ui: &Ui, rect: egui::Rect, text: &str) {
+    let galley = ui.painter().layout_no_wrap(
+        text.to_string(),
+        FontId::new(11.0, theme::semibold()),
+        Color32::WHITE,
+    );
+    let size = galley.size() + vec2(12.0, 4.0);
+    let tag = egui::Rect::from_min_size(rect.right_bottom() - size - vec2(7.0, 7.0), size);
+    ui.painter()
+        .rect_filled(tag, 5.0, Color32::from_black_alpha(215));
+    ui.painter()
+        .galley(tag.center() - galley.size() / 2.0, galley, Color32::WHITE);
 }
 
 pub fn recent_title(c: &Clip) -> String {
@@ -1381,8 +1412,11 @@ fn card(app: &mut ScApp, ui: &mut Ui, clip: &Clip, w: f32, by: GroupBy) {
         }
 
         if hovered {
-            ui.painter()
-                .rect_filled(rect, Rounding::same(10.0), Color32::from_black_alpha(70));
+            ui.painter().rect_filled(
+                rect,
+                Rounding::same(theme::radius::TILE),
+                Color32::from_black_alpha(70),
+            );
             let c = rect.center();
             ui.painter()
                 .circle_filled(c, 22.0, Color32::from_white_alpha(235));
@@ -1403,50 +1437,48 @@ fn card(app: &mut ScApp, ui: &mut Ui, clip: &Clip, w: f32, by: GroupBy) {
                 pos2(rect.left() + 8.0, rect.bottom() - 40.0),
                 pos2(rect.right() - 8.0, rect.bottom() - 6.0),
             );
-            ui.allocate_new_ui(egui::UiBuilder::new().max_rect(bar), |ui| {
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    ui.spacing_mut().item_spacing.x = 6.0;
-                    if widgets::icon_button(
-                        ui,
-                        icon::MORE,
-                        "More",
-                        "Details, rename, bookmarks, notes",
-                        false,
-                    )
+            let mut over = ui.new_child(egui::UiBuilder::new().max_rect(bar));
+            over.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                ui.spacing_mut().item_spacing.x = 6.0;
+                if widgets::icon_button(
+                    ui,
+                    icon::MORE,
+                    "More",
+                    "Details, rename, bookmarks, notes",
+                    false,
+                )
+                .clicked()
+                {
+                    app.sheet.open_clip(clip.path.clone());
+                }
+                if widgets::icon_button(ui, icon::DELETE, "Delete", "Move to Recycle Bin", true)
                     .clicked()
-                    {
-                        app.sheet.open_clip(clip.path.clone());
+                {
+                    if delete(&clip.path) {
+                        app.library.forget(&clip.path);
+                        app.toast("Moved to the Recycle Bin", ToastKind::Ok);
+                    } else {
+                        app.toast("Couldn’t delete that file", ToastKind::Error);
                     }
-                    if widgets::icon_button(ui, icon::DELETE, "Delete", "Move to Recycle Bin", true)
+                    app.thumbs.forget(&clip.path);
+                    app.gallery.rescan();
+                }
+                if widgets::icon_button(ui, icon::FOLDER, "Show", "Show in folder", false).clicked()
+                {
+                    reveal(&clip.path);
+                }
+                if !clip.is_image
+                    && widgets::icon_button(ui, icon::CUT, "Edit", "Edit", false).clicked()
+                {
+                    app.goto(Screen::Edit(clip.path.clone()));
+                }
+                if let Some(h) = &sender {
+                    if widgets::icon_button(ui, icon::SHARE, "Send", &h.button.hint, false)
                         .clicked()
                     {
-                        if delete(&clip.path) {
-                            app.library.forget(&clip.path);
-                            app.toast("Moved to the Recycle Bin", ToastKind::Ok);
-                        } else {
-                            app.toast("Couldn’t delete that file", ToastKind::Error);
-                        }
-                        app.thumbs.forget(&clip.path);
-                        app.gallery.rescan();
+                        send(app, h, &clip.path, ui.ctx());
                     }
-                    if widgets::icon_button(ui, icon::FOLDER, "Show", "Show in folder", false)
-                        .clicked()
-                    {
-                        reveal(&clip.path);
-                    }
-                    if !clip.is_image
-                        && widgets::icon_button(ui, icon::CUT, "Edit", "Edit", false).clicked()
-                    {
-                        app.goto(Screen::Edit(clip.path.clone()));
-                    }
-                    if let Some(h) = &sender {
-                        if widgets::icon_button(ui, icon::SHARE, "Send", &h.button.hint, false)
-                            .clicked()
-                        {
-                            send(app, h, &clip.path, ui.ctx());
-                        }
-                    }
-                });
+                }
             });
             ui.ctx().request_repaint();
         }

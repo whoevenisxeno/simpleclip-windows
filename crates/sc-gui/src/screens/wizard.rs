@@ -1,7 +1,7 @@
 use crate::app::{ScApp, Screen, ToastKind};
 use crate::theme::{self, pal_ui};
 use crate::{config_io, widgets};
-use egui::{pos2, vec2, Align, Color32, FontId, Layout, RichText, Sense, Ui};
+use egui::{vec2, Align, Color32, FontId, Layout, RichText, Sense, Ui};
 
 const STEPS: usize = 5;
 
@@ -30,6 +30,9 @@ pub fn view(app: &mut ScApp, ui: &mut Ui) {
     );
 }
 
+/// Width the large mark takes beside the steps, when there is room for it.
+const SIDE: f32 = 260.0;
+
 fn frame<T>(
     ui: &mut Ui,
     step: usize,
@@ -38,55 +41,93 @@ fn frame<T>(
     footer: impl FnOnce(&mut T, &mut Ui),
 ) {
     let avail = ui.available_size();
-    let w = 600.0_f32.min(avail.x - 48.0);
-    ui.vertical_centered(|ui| {
-        ui.add_space(((avail.y - 520.0) / 2.0).clamp(18.0, 80.0));
-        let remaining = ui.available_height();
-        ui.allocate_ui_with_layout(vec2(w, remaining), Layout::top_down(Align::Min), |ui| {
-            let room = (remaining - FOOTER - 26.0).max(120.0);
-            egui::ScrollArea::vertical()
-                .id_salt(("wizard-step", step))
-                .max_height(room)
-                .auto_shrink([false, true])
-                .show(ui, |ui| {
-                    ui.set_width(w);
-                    progress(ui, step);
-                    ui.add_space(26.0);
-                    body(state, ui);
-                });
-            ui.add_space(26.0);
-            footer(state, ui);
+    // The first page carries the mark itself, centred above its welcome.
+    let wide = avail.x >= 900.0 && step > 0;
+    let side = if wide { SIDE } else { 0.0 };
+    let w = 560.0_f32.min(avail.x - side - 48.0);
+    ui.horizontal_top(|ui| {
+        ui.spacing_mut().item_spacing.x = 0.0;
+        ui.add_space(((avail.x - side - w) / 2.0).max(0.0));
+        if wide {
+            let (column, _) = ui.allocate_exact_size(vec2(side, avail.y), Sense::hover());
+            let at = egui::pos2(column.left() + 96.0, column.top() + (avail.y * 0.36));
+            let p = pal_ui(ui);
+            widgets::paint_mark(
+                ui.painter(),
+                egui::Rect::from_center_size(at, vec2(176.0, 176.0)),
+                widgets::logo_colors(&p),
+            );
+        }
+        ui.vertical(|ui| {
+            ui.add_space(((avail.y - 520.0) / 2.0).clamp(18.0, 80.0));
+            let remaining = ui.available_height();
+            ui.allocate_ui_with_layout(vec2(w, remaining), Layout::top_down(Align::Min), |ui| {
+                let room = (remaining - FOOTER - 26.0).max(120.0);
+                egui::ScrollArea::vertical()
+                    .id_salt(("wizard-step", step))
+                    .max_height(room)
+                    .auto_shrink([false, true])
+                    .show(ui, |ui| {
+                        ui.set_width(w);
+                        if step == 0 {
+                            centred(ui, progress_width(), |ui| progress(ui, step));
+                        } else {
+                            progress(ui, step);
+                        }
+                        ui.add_space(26.0);
+                        body(state, ui);
+                    });
+                ui.add_space(26.0);
+                footer(state, ui);
+            });
         });
     });
 }
 
+const DOT: f32 = 22.0;
+const DOT_GAP: f32 = 6.0;
+
+fn progress_width() -> f32 {
+    STEPS as f32 * DOT + (STEPS - 1) as f32 * DOT_GAP
+}
+
+/// Lays out `add`, which is `width` wide, in the middle of the column.
+fn centred(ui: &mut Ui, width: f32, add: impl FnOnce(&mut Ui)) {
+    ui.horizontal(|ui| {
+        ui.add_space(((ui.available_width() - width) / 2.0).max(0.0));
+        add(ui);
+    });
+}
+
+/// Five small frames, one for each step.
 fn progress(ui: &mut Ui, step: usize) {
     let p = pal_ui(ui);
     ui.horizontal(|ui| {
-        ui.spacing_mut().item_spacing.x = 6.0;
+        ui.spacing_mut().item_spacing.x = DOT_GAP;
         for i in 0..STEPS {
             let (w, color) = dot(&p, i, step);
-            let (rect, _) = ui.allocate_exact_size(vec2(w, 8.0), Sense::hover());
+            let (rect, _) = ui.allocate_exact_size(vec2(w, 15.0), Sense::hover());
             ui.painter().rect_filled(rect, 4.0, color);
         }
     });
 }
 
 fn dot(p: &theme::Palette, i: usize, step: usize) -> (f32, Color32) {
-    if i == step {
-        (26.0, p.accent)
+    let color = if i == step {
+        p.text
     } else if i < step {
-        (8.0, p.accent.linear_multiply(0.5))
+        theme::mix(p.bg, p.text, 0.5)
     } else {
-        (8.0, p.line)
-    }
+        theme::mix(p.bg, p.text, 0.18)
+    };
+    (DOT, color)
 }
 
 fn heading(ui: &mut Ui, title: &str, sub: &str) {
     let p = pal_ui(ui);
     ui.label(
         RichText::new(title)
-            .font(FontId::new(32.0, theme::semibold()))
+            .font(FontId::new(28.0, theme::semibold()))
             .color(p.text),
     );
     ui.add_space(4.0);
@@ -96,25 +137,15 @@ fn heading(ui: &mut Ui, title: &str, sub: &str) {
 
 fn welcome(ui: &mut Ui) {
     let p = pal_ui(ui);
-    let (rect, _) = ui.allocate_exact_size(vec2(64.0, 64.0), Sense::hover());
-    ui.painter().rect_filled(
-        rect,
-        egui::Rounding::same(16.0),
-        Color32::from_rgb(0x1f, 0x21, 0x2b),
-    );
-    ui.painter().circle_stroke(
-        rect.center(),
-        16.0,
-        egui::Stroke::new(4.0_f32, Color32::from_rgb(0xee, 0xf0, 0xf6)),
-    );
-    ui.painter()
-        .circle_filled(rect.center(), 8.0, Color32::from_rgb(0xe5, 0x39, 0x35));
-    ui.add_space(18.0);
-    heading(
-        ui,
-        "Welcome to SimpleClip",
-        "Never miss a great moment again.",
-    );
+    ui.vertical_centered(|ui| {
+        widgets::mark(ui, 120.0);
+        ui.add_space(10.0);
+        heading(
+            ui,
+            "Welcome to SimpleClip",
+            "Never miss a great moment again.",
+        );
+    });
     widgets::section(ui, None, |s| {
         for (title, body) in [
             (
@@ -264,7 +295,6 @@ fn ready(app: &mut ScApp, ui: &mut Ui) {
             .size(13.0)
             .color(p.text_2),
     );
-    let _ = pos2(0.0, 0.0);
 }
 
 fn buttons(app: &mut ScApp, ui: &mut Ui) {

@@ -9,7 +9,10 @@ mod dialogs;
 mod dupes;
 #[cfg(windows)]
 mod hostapi;
+mod lengths;
 mod library;
+#[cfg(windows)]
+mod live;
 #[cfg(windows)]
 mod page;
 #[cfg(windows)]
@@ -24,6 +27,8 @@ mod screenshot;
 mod sound;
 mod star;
 mod stats;
+#[cfg(windows)]
+mod taskbar;
 #[cfg(test)]
 mod testkit;
 mod theme;
@@ -34,26 +39,25 @@ mod update;
 mod widgets;
 
 use app::ScApp;
+use sc_core::logo;
+use sc_core::look::look;
 
 /// The window's title.
 pub const TITLE: &str = "SimpleClip";
 
-fn window_icon() -> Option<egui::IconData> {
-    let bytes = include_bytes!("../../../assets/icon-256.png");
-    let mut reader = png::Decoder::new(std::io::Cursor::new(&bytes[..]))
-        .read_info()
-        .ok()?;
-    let mut buf = vec![0; reader.output_buffer_size()?];
-    let info = reader.next_frame(&mut buf).ok()?;
-    if info.color_type != png::ColorType::Rgba {
-        return None;
+/// The icon of the running window, in the accent of the chosen theme.
+pub fn window_colors(g: &sc_core::config::GeneralSettings) -> logo::Colors {
+    logo::system(look(&g.theme, g.accent.as_deref(), true).accent)
+}
+
+pub const ICON_SIZE: u32 = 64;
+
+pub fn window_icon(colors: logo::Colors) -> egui::IconData {
+    egui::IconData {
+        rgba: logo::render(ICON_SIZE, &colors),
+        width: ICON_SIZE,
+        height: ICON_SIZE,
     }
-    buf.truncate(info.buffer_size());
-    Some(egui::IconData {
-        rgba: buf,
-        width: info.width,
-        height: info.height,
-    })
 }
 
 #[cfg(windows)]
@@ -92,9 +96,11 @@ fn main() -> eframe::Result<()> {
         .with_inner_size([1080.0, 720.0])
         .with_min_inner_size([820.0, 560.0])
         .with_title(TITLE);
-    if let Some(icon) = window_icon() {
-        viewport = viewport.with_icon(icon);
-    }
+    let general = sc_core::config::Config::default_path()
+        .and_then(|p| sc_core::config::Config::load(&p))
+        .map(|c| c.general)
+        .unwrap_or_default();
+    viewport = viewport.with_icon(window_icon(window_colors(&general)));
     let options = eframe::NativeOptions {
         viewport,
         ..Default::default()

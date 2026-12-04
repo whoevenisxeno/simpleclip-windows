@@ -58,8 +58,8 @@ pub struct ScApp {
     pub library: crate::library::Library,
     pub sheet: screens::sheet::SheetState,
     pub star: crate::star::StarPrompt,
-    logo: Option<egui::TextureHandle>,
     applied_look: (String, Option<String>),
+    icon_stale: bool,
     pub presets: Vec<crate::presets::Preset>,
     pub share: Option<crate::screens::share::ShareState>,
     #[cfg(windows)]
@@ -105,6 +105,10 @@ impl Devices {
             return;
         }
         self.previewed_at = Some(Instant::now());
+        // Screenshot mode leaves the pickers blank: its pictures get published.
+        if std::env::var_os("SC_GUI_SHOTS").is_some() {
+            return;
+        }
         let positions_known =
             self.monitors.len() < 2 || self.monitors.iter().any(|m| m.x != 0 || m.y != 0);
         if !positions_known {
@@ -234,8 +238,8 @@ impl ScApp {
             library: crate::library::Library::load(),
             sheet: Default::default(),
             star: Default::default(),
-            logo: None,
             applied_look,
+            icon_stale: true,
             presets: crate::presets::load(),
             share: None,
             #[cfg(windows)]
@@ -335,6 +339,16 @@ impl eframe::App for ScApp {
         if look != self.applied_look {
             crate::themes::set_theme(ctx, &look.0, look.1.as_deref());
             self.applied_look = look;
+            self.icon_stale = true;
+        }
+        if self.icon_stale {
+            self.icon_stale = false;
+            let colors = crate::window_colors(&self.cfg.general);
+            ctx.send_viewport_cmd(egui::ViewportCommand::Icon(Some(std::sync::Arc::new(
+                crate::window_icon(colors),
+            ))));
+            #[cfg(windows)]
+            crate::taskbar::set_icon(colors);
         }
         while let Ok(link) = self.link_rx.try_recv() {
             if matches!(self.link, Link::Disconnected) && matches!(link, Link::Connected(_)) {
@@ -359,12 +373,12 @@ impl eframe::App for ScApp {
         } else {
             let p = theme::pal(ctx);
             egui::SidePanel::left("nav")
-                .exact_width(216.0)
+                .exact_width(196.0)
                 .resizable(false)
                 .frame(
                     egui::Frame::none()
                         .fill(p.sidebar)
-                        .inner_margin(egui::Margin::symmetric(14.0, 18.0))
+                        .inner_margin(egui::Margin::symmetric(12.0, 18.0))
                         .stroke(egui::Stroke::new(1.0_f32, p.line)),
                 )
                 .show(ctx, |ui| self.sidebar(ui));
@@ -456,23 +470,20 @@ impl eframe::App for ScApp {
 }
 
 impl ScApp {
+    /// Review mode draws made-up pictures, never the real screen.
+    pub fn is_review(&self) -> bool {
+        self.shot.is_some()
+    }
+
     fn sidebar(&mut self, ui: &mut egui::Ui) {
         let p = theme::pal_ui(ui);
         ui.horizontal(|ui| {
-            let logo = self.logo.get_or_insert_with(|| {
-                let img =
-                    crate::thumbs::decode_png_bytes(include_bytes!("../../../assets/icon-64.png"))
-                        .unwrap_or_else(|| egui::ColorImage::new([1, 1], Color32::TRANSPARENT));
-                ui.ctx()
-                    .load_texture("logo", img, egui::TextureOptions::LINEAR)
-            });
-            ui.add(egui::Image::new(egui::load::SizedTexture::new(
-                logo.id(),
-                vec2(30.0, 30.0),
-            )));
+            ui.spacing_mut().item_spacing.x = 9.0;
+            ui.add_space(3.0);
+            widgets::mark(ui, 40.0);
             ui.label(
                 RichText::new("SimpleClip")
-                    .font(FontId::new(17.0, theme::semibold()))
+                    .font(FontId::new(16.0, theme::semibold()))
                     .color(p.text),
             );
         });
@@ -761,21 +772,19 @@ impl ScApp {
             Link::Connected(s) => {
                 use sc_core::capture::CaptureState::*;
                 let (c, w) = match s.state {
-                    Active => (p.green, "Recording"),
+                    Active => (p.red, "Recording"),
                     Paused => (p.orange, "Paused"),
                     NeedsConsent => (p.orange, "Needs permission"),
                     Stopped => (p.text_3, "Stopped"),
                 };
-                (
-                    c,
-                    w,
-                    format!(
-                        "{}s buffer \u{2022} {:.0}% full",
-                        s.buffer_secs,
-                        s.buffer_fill * 100.0
-                    ),
-                    Some(s.buffer_fill.clamp(0.0, 1.0)),
-                )
+                let fill = s.buffer_fill.clamp(0.0, 1.0);
+                let ready = (fill * s.buffer_secs as f32).round() as u32;
+                let sub = if fill >= 0.995 {
+                    format!("{} s ready", s.buffer_secs)
+                } else {
+                    format!("{ready} of {} s ready", s.buffer_secs)
+                };
+                (c, w, sub, Some((fill, s.state == Active)))
             }
             Link::Disconnected => (p.text_3, "Not running", "Start from Home".to_string(), None),
         };
@@ -783,36 +792,24 @@ impl ScApp {
             .fill(p.card)
             .rounding(egui::Rounding::same(theme::radius::TILE))
             .stroke(egui::Stroke::new(1.0_f32, p.line))
-            .inner_margin(egui::Margin::symmetric(12.0, 10.0))
+            .inner_margin(egui::Margin::symmetric(12.0, 11.0))
             .show(ui, |ui| {
                 ui.set_width(ui.available_width());
                 ui.with_layout(egui::Layout::top_down(egui::Align::Min), |ui| {
-                    ui.spacing_mut().item_spacing.y = 3.0;
+                    ui.spacing_mut().item_spacing.y = 5.0;
                     ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 6.0;
                         widgets::dot(ui, color);
-                        ui.label(RichText::new(word).font(FontId::new(13.5, theme::semibold())));
+                        ui.label(
+                            RichText::new(word)
+                                .font(FontId::new(13.0, theme::semibold()))
+                                .color(p.text),
+                        );
                     });
-                    ui.label(RichText::new(sub).size(12.0).color(p.text_2));
-                    if let Some(f) = fill {
-                        ui.add_space(4.0);
-                        let (bar, _) = ui.allocate_exact_size(
-                            vec2(ui.available_width(), 4.0),
-                            egui::Sense::hover(),
-                        );
-                        ui.painter()
-                            .rect_filled(bar, egui::Rounding::same(2.0), p.card_hi);
-                        let mut done = bar;
-                        done.set_width((bar.width() * f).max(4.0));
-                        ui.painter().rect_filled(
-                            done,
-                            egui::Rounding::same(2.0),
-                            if color == p.orange {
-                                p.orange
-                            } else {
-                                p.accent
-                            },
-                        );
+                    if let Some((f, live)) = fill {
+                        meter(ui, f, if live { p.accent } else { p.text_3 });
                     }
+                    ui.label(RichText::new(sub).size(11.5).color(p.text_2));
                 });
             });
     }
@@ -824,36 +821,65 @@ impl ScApp {
             return;
         }
         let p = theme::pal(ctx);
-        let color = match t.kind {
-            ToastKind::Ok => p.green,
-            ToastKind::Warn => p.orange,
-            ToastKind::Error => p.red,
-        };
+        let kind = t.kind;
         let text = t.text.clone();
         egui::Area::new(egui::Id::new("toast"))
             .anchor(Align2::CENTER_BOTTOM, vec2(0.0, -22.0))
             .order(egui::Order::Tooltip)
             .show(ctx, |ui| {
                 egui::Frame::none()
-                    .fill(if p.dark {
-                        Color32::from_rgb(0x3a, 0x3a, 0x3c)
-                    } else {
-                        Color32::from_rgb(0x1d, 0x1d, 0x1f)
-                    })
+                    .fill(Color32::BLACK)
+                    .stroke(egui::Stroke::new(1.0_f32, Color32::from_gray(0x34)))
                     .rounding(egui::Rounding::same(theme::radius::CARD))
                     .inner_margin(egui::Margin::symmetric(18.0, 12.0))
                     .shadow(theme::float_shadow(&p))
                     .show(ui, |ui| {
                         ui.horizontal(|ui| {
-                            // Drawn, because the interface font has no tick or cross.
-                            let (dot, _) =
-                                ui.allocate_exact_size(vec2(10.0, 18.0), egui::Sense::hover());
-                            ui.painter().circle_filled(dot.center(), 4.5, color);
+                            let glyph = match kind {
+                                ToastKind::Ok => Some(sc_core::logo::Glyph::Tick),
+                                ToastKind::Error => Some(sc_core::logo::Glyph::Cross),
+                                ToastKind::Warn => None,
+                            };
+                            match glyph {
+                                Some(glyph) => {
+                                    let (mark, _) = ui.allocate_exact_size(
+                                        vec2(26.0, 26.0),
+                                        egui::Sense::hover(),
+                                    );
+                                    widgets::paint_status(ui.painter(), mark, glyph);
+                                    ui.add_space(2.0);
+                                }
+                                None => {
+                                    let (dot, _) = ui.allocate_exact_size(
+                                        vec2(10.0, 26.0),
+                                        egui::Sense::hover(),
+                                    );
+                                    ui.painter().circle_filled(dot.center(), 4.5, p.orange);
+                                }
+                            }
                             ui.label(RichText::new(text).color(Color32::WHITE).size(14.0));
                         });
                     });
             });
         ctx.request_repaint_after(Duration::from_millis(250));
+    }
+}
+
+/// The buffer as fifteen blocks.
+fn meter(ui: &mut egui::Ui, fill: f32, color: Color32) {
+    const BLOCKS: usize = 15;
+    let p = theme::pal_ui(ui);
+    let (bar, _) = ui.allocate_exact_size(vec2(ui.available_width(), 8.0), egui::Sense::hover());
+    let gap = 2.0;
+    let w = (bar.width() - gap * (BLOCKS - 1) as f32) / BLOCKS as f32;
+    let lit = (fill * BLOCKS as f32).round() as usize;
+    for i in 0..BLOCKS {
+        let r = egui::Rect::from_min_size(
+            egui::pos2(bar.left() + i as f32 * (w + gap), bar.top()),
+            vec2(w, bar.height()),
+        );
+        ui.painter()
+            .rect_filled(r, 1.5, if i < lit { color } else { p.card_hi });
     }
 }
 
@@ -1071,7 +1097,8 @@ impl ScApp {
                 "look-accent" => ("ember".to_string(), Some("#e84576".to_string())),
                 "look-sand" => ("sand".to_string(), Some("#0b9cbd".to_string())),
                 _ => (
-                    std::env::var("SC_GUI_THEME").unwrap_or_else(|_| "system".into()),
+                    std::env::var("SC_GUI_THEME")
+                        .unwrap_or_else(|_| if dark { "system" } else { "auto" }.into()),
                     None,
                 ),
             };
