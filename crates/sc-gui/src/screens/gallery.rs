@@ -909,7 +909,7 @@ fn chip(ui: &mut Ui, label: &str, on: bool, dot: Option<[u8; 3]>) -> bool {
     let size = galley.size() + vec2(24.0 + lead, 12.0);
     let (rect, resp) = ui.allocate_exact_size(size, Sense::click());
     let (bg, fg) = if on {
-        (p.text, p.bg)
+        (p.accent, crate::theme::on_accent(&p))
     } else if resp.hovered() {
         (mix(p.card, p.text, 0.08), p.text)
     } else {

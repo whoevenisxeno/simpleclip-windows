@@ -377,7 +377,7 @@ pub fn segmented<T: PartialEq + Copy>(ui: &mut Ui, value: &mut T, options: &[(T,
             .animate_value_with_time(id.with("w"), widths[i], 0.18);
         let seg = Rect::from_min_size(pos2(x, rect.top() + 2.0), vec2(w, 28.0));
         ui.painter()
-            .rect_filled(seg, Rounding::same(theme::radius::SMALL), p.text);
+            .rect_filled(seg, Rounding::same(theme::radius::SMALL), p.accent);
     }
     let mut x = rect.left() + 2.0;
     for ((val, label), w) in options.iter().zip(widths) {
@@ -389,7 +389,11 @@ pub fn segmented<T: PartialEq + Copy>(ui: &mut Ui, value: &mut T, options: &[(T,
             Align2::CENTER_CENTER,
             label,
             font.clone(),
-            if selected { p.bg } else { p.text_2 },
+            if selected {
+                theme::on_accent(&p)
+            } else {
+                p.text_2
+            },
         );
         if resp.clicked() && !selected {
             *value = *val;
@@ -407,7 +411,7 @@ pub fn segmented<T: PartialEq + Copy>(ui: &mut Ui, value: &mut T, options: &[(T,
 pub enum Tone {
     /// The main thing on a screen, in the accent.
     Primary,
-    /// The strong second action: filled with the text colour.
+    /// The strong second action, also in the accent.
     Strong,
     Quiet,
 }
@@ -450,16 +454,14 @@ pub fn sized_button(
     let w = (text_w + 2.0 * pad + icon_w).max(height);
     let (rect, resp) = ui.allocate_exact_size(vec2(w, height), Sense::click());
     let (bg, fg) = match tone {
-        Tone::Primary => (p.accent, theme::on_accent(&p)),
-        Tone::Strong => (p.text, p.bg),
+        Tone::Primary | Tone::Strong => (p.accent, theme::on_accent(&p)),
         Tone::Quiet => (p.card_hi, p.text),
     };
     let hover = ui
         .ctx()
         .animate_bool_with_time(resp.id.with("hover"), resp.hovered(), 0.1);
     let bg = match tone {
-        Tone::Primary => mix(bg, Color32::BLACK, 0.16 * hover),
-        Tone::Strong => mix(bg, p.bg, 0.14 * hover),
+        Tone::Primary | Tone::Strong => mix(bg, Color32::BLACK, 0.16 * hover),
         Tone::Quiet => mix(bg, p.text, 0.07 * hover),
     };
     let bg = if resp.is_pointer_button_down_on() {
