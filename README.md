@@ -24,7 +24,7 @@
 
 <br>
 
-<p align="center"><img src="docs/screenshots/home.png" alt="Home: the recorded screen live, the time ready to keep, and recent clips" width="860"></p>
+<p align="center"><img src="docs/screenshots/home.png" alt="Home: how full the buffer is, the save button and recent clips" width="860"></p>
 
 ## How it works
 
@@ -118,7 +118,6 @@ accent colour on top: the buttons, the sidebar and the C in the logo follow it.
 
 | | |
 |---|---|
-| **Live preview** | Home shows the screen being recorded, as it happens. |
 | **Hardware encoding** | NVENC, AMF or QuickSync, then software x264, then Media Foundation. The first that works. |
 | **Audio** | Game and app sound plus an optional microphone, mixed or on its own track, with a sound timing control. |
 | **Hotkeys** | <kbd>Alt</kbd>+<kbd>F10</kbd> save, <kbd>Alt</kbd>+<kbd>F9</kbd> screenshot, <kbd>Alt</kbd>+<kbd>F8</kbd> open or minimise. Any key works, the backtick included. |
@@ -185,7 +184,7 @@ buffer:    30s (98% full)
 monitor:   captured display (1920x1080)
 encoder:   Amf
 drift:     0.0 ms
-daemon:    v8.0.0
+daemon:    v8.0.1
 
 > sc save
 saved C:\Users\you\Videos\SimpleClip\rainbowsix\sc-rainbowsix-20261019-182103.mp4 (11.9s)
