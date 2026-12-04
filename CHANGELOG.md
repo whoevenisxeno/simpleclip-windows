@@ -2,6 +2,15 @@
 
 Versions: a big update raises the first number, a minor update the middle one, and a bug fix the last one.
 
+## 8.4.0
+
+### Added
+- A storage warning: Home tells you when your clips pass 50 GB. Choose the size, or turn it off, under Settings > Storage. Nothing is deleted for you.
+
+### Fixed
+- Games in true exclusive fullscreen could be recorded as one frozen picture. SimpleClip now notices after about a second and records them another way until the game lets go of the screen. It does not touch the game.
+- In the editor preview, changing the speed no longer changes the pitch, so it sounds like the saved clip.
+
 ## 8.3.0
 
 ### Changed

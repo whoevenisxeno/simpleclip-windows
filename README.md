@@ -125,6 +125,7 @@ accent colour on top: the buttons, the sidebar and the C in the logo follow it.
 | **Frame rates** | 30, 60, 120, 144, 165 and 240. |
 | **Presets** | Balanced, Light, Sharp and your own. |
 | **Your stats** | Clips saved, space used, day streak, last 14 days and top games, counted on your PC. |
+| **Storage warning** | Home tells you when your clips pass the size you choose. It never deletes anything. |
 | **Duplicate cleanup** | Finds extra versions of a clip and shows exactly what stays before anything moves to the Recycle Bin. |
 | **More clip folders** | Add as many extra folders to your library as you like. |
 | **Discord status** | While you are in a game, your profile can show it. Only games, through the Discord app on your PC, and you can turn it off. |
@@ -312,14 +313,15 @@ Being straight about this so you don't hit it by surprise:
 
 - **MP4 with H.264 or HEVC only.** The config has a `container` field and `codec = "av1"`, but MKV
   and AV1 recording are not implemented. Edited and compressed copies are always H.264.
-- **`warn-at-gb` and `post_save_hook` are in the config but do nothing.**
+- **`post_save_hook` is in the config but does nothing.**
 - **`ram-cap-mb` is only used to estimate and validate the buffer size**, it is not a hard limit.
 - **Quick trims and `sc trim` cut on keyframes.** With the default 2 second keyframe spacing at
   60 fps, cuts can land up to about 2 seconds early. The editor avoids this because it re-encodes.
-- **In the editor preview, a speed change also changes the pitch of the sound.** The saved clip
-  keeps the pitch. Several audio tracks are mixed into one when you save an edit.
-- **Exclusive-fullscreen games** can capture as black with Windows Graphics Capture. Borderless or
-  windowed fullscreen works.
+- **Several audio tracks are mixed into one when you save an edit.**
+- **Games in true exclusive fullscreen** can freeze Windows Graphics Capture. SimpleClip notices
+  after about a second and records through Desktop Duplication until the game lets go. A pointer
+  drawn by Windows is not in that picture (a game's own pointer is). Tested with a test program at
+  30 fps, not yet with a real game.
 - **Only the AMD (AMF) encoder path has been tested.** The NVENC and QuickSync paths are written
   but have not been run on real hardware. QuickSync does not record on the card; it takes the
   older route through memory.
