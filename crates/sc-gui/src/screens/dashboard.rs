@@ -569,7 +569,13 @@ fn specs(app: &ScApp, ui: &mut Ui, s: &StatusReport) {
         ("Audio", audio.to_string()),
         (
             "Quality",
-            format!("{} Mbps", app.cfg.encode.bitrate_kbps / 1000),
+            match app.cfg.encode.codec {
+                sc_core::encode::Codec::Hevc => format!(
+                    "{:.1} Mbps HEVC",
+                    app.cfg.encode.video_kbps() as f32 / 1000.0
+                ),
+                _ => format!("{} Mbps", app.cfg.encode.bitrate_kbps / 1000),
+            },
         ),
     ];
     let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 62.0), Sense::hover());

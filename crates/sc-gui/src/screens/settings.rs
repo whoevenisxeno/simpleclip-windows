@@ -8,6 +8,7 @@ use sc_core::config::{
     HotkeySettings, PopupPosition, PopupStyle, SaveSound, MAX_EXTRA_HOTKEYS, MAX_VOLUME_PERCENT,
     SAVE_LAST_CHOICES,
 };
+use sc_core::encode::Codec;
 use std::time::Duration;
 
 #[derive(Default, Clone, Copy, PartialEq, Eq)]
@@ -639,9 +640,26 @@ fn device_combo(
 
 fn quality(app: &mut ScApp, ui: &mut Ui) {
     section(ui, None, |s| {
+        if cfg!(windows) {
+            s.row(
+                "Video format",
+                Some(if app.cfg.encode.codec == Codec::Hevc {
+                    "About a third smaller. Some apps and browsers can\u{2019}t play it"
+                } else {
+                    "Plays everywhere"
+                }),
+                |ui| {
+                    widgets::segmented(
+                        ui,
+                        &mut app.cfg.encode.codec,
+                        &[(Codec::H264, "H.264"), (Codec::Hevc, "HEVC")],
+                    );
+                },
+            );
+        }
         s.row(
             "Video quality",
-            Some(&quality_hint(app.cfg.encode.bitrate_kbps)),
+            Some(&quality_hint(app.cfg.encode.video_kbps())),
             |ui| {
                 choice(
                     ui,
@@ -678,7 +696,7 @@ fn quality(app: &mut ScApp, ui: &mut Ui) {
         s.row(
             "Resolution",
             Some(if app.cfg.encode.max_height.is_some() {
-                "Scaled down on the CPU, so 'Lower CPU use' is skipped"
+                "Clips are scaled down to this height"
             } else {
                 "Native keeps your screen’s own size"
             }),
@@ -698,8 +716,8 @@ fn quality(app: &mut ScApp, ui: &mut Ui) {
         );
         if cfg!(windows) {
             s.row(
-                "Lower CPU use",
-                Some("Let the GPU convert colours before encoding"),
+                "Record on the graphics card",
+                Some("Much lighter. Turn off only if clips come out wrong"),
                 |ui| {
                     widgets::toggle(ui, &mut app.cfg.encode.gpu_convert);
                 },

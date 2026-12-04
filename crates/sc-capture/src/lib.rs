@@ -2,6 +2,8 @@
 
 #[cfg(target_os = "linux")]
 mod audio;
+#[cfg(windows)]
+mod gpu;
 #[cfg(target_os = "linux")]
 mod portal;
 #[cfg(target_os = "linux")]
@@ -19,7 +21,7 @@ use std::thread::JoinHandle;
 use std::time::Instant;
 
 #[cfg(windows)]
-pub use win::{list_audio_devices, list_monitors, start, CaptureHandle};
+pub use win::{list_audio_devices, list_monitors, start, start_idle, CaptureHandle, GpuFrame};
 
 pub type Result<T> = std::result::Result<T, Error>;
 

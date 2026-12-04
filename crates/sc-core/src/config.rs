@@ -351,6 +351,17 @@ impl Default for BufferSettings {
     }
 }
 
+impl EncodeSettings {
+    /// The video bitrate actually used. HEVC holds the same picture in less, so
+    /// it is given about two thirds of what H.264 gets at the chosen quality.
+    pub fn video_kbps(&self) -> u32 {
+        match self.codec {
+            Codec::Hevc => (u64::from(self.bitrate_kbps) * 65 / 100) as u32,
+            _ => self.bitrate_kbps,
+        }
+    }
+}
+
 impl Default for EncodeSettings {
     fn default() -> Self {
         Self {
@@ -511,7 +522,7 @@ impl Config {
 impl Config {
     pub fn estimated_buffer_mb(&self) -> u32 {
         let audio_kbps = if self.audio.mic_enabled { 320 } else { 160 };
-        let total_kbps = self.encode.bitrate_kbps + audio_kbps;
+        let total_kbps = self.encode.video_kbps() + audio_kbps;
         let bytes = (total_kbps as u64 * 1000 / 8) * self.buffer.replay_duration_secs as u64;
         (bytes / (1024 * 1024)) as u32
     }
@@ -576,6 +587,14 @@ impl Config {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn hevc_is_given_about_two_thirds_of_the_h264_bitrate() {
+        let mut e = super::EncodeSettings::default();
+        assert_eq!(e.video_kbps(), 8_000);
+        e.codec = crate::encode::Codec::Hevc;
+        assert_eq!(e.video_kbps(), 5_200);
+    }
+
     use super::*;
 
     #[test]
