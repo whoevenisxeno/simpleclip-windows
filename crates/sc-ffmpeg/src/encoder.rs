@@ -46,8 +46,8 @@ pub struct Encoder {
     base_ns: Option<i64>,
     kind: EncoderKind,
     name: &'static str,
-    gop: i64,
-    sent: i64,
+    key_every_us: i64,
+    last_key_us: Option<i64>,
     bgra: bool,
 }
 
@@ -117,8 +117,8 @@ impl Encoder {
             base_ns: None,
             kind,
             name,
-            gop: want.gop_frames.max(1) as i64,
-            sent: 0,
+            key_every_us: key_every_us(want.gop_frames, want.fps),
+            last_key_us: None,
             bgra,
         }
     }
@@ -213,11 +213,11 @@ impl Encoder {
                 return Ok(Vec::new());
             }
             let base = *self.base_ns.get_or_insert(pts_nanos);
-            if self.sent % self.gop == 0 {
+            let pts = (pts_nanos - base) / (1_000_000_000 / TIMEBASE_HZ);
+            if self.key_due(pts) {
                 (*frame).pict_type = ffi::AVPictureType::AV_PICTURE_TYPE_I;
             }
-            self.sent += 1;
-            (*frame).pts = (pts_nanos - base) / (1_000_000_000 / TIMEBASE_HZ);
+            (*frame).pts = pts;
             let rc = ffi::avcodec_send_frame(self.ctx, frame);
             ffi::av_frame_free(&mut frame);
             if rc < 0 {
@@ -228,6 +228,18 @@ impl Encoder {
             }
             self.drain()
         }
+    }
+
+    /// Whether the frame at `pts_us` should start afresh. Counted in time, not
+    /// frames, so clips can still be cut anywhere when frames are far apart.
+    fn key_due(&mut self, pts_us: i64) -> bool {
+        let due = self
+            .last_key_us
+            .is_none_or(|last| pts_us - last >= self.key_every_us);
+        if due {
+            self.last_key_us = Some(pts_us);
+        }
+        due
     }
 
     pub fn kind(&self) -> EncoderKind {
@@ -403,10 +415,9 @@ impl Encoder {
                     w * 4,
                 );
             }
-            if self.sent % self.gop == 0 {
+            if self.key_due(pts) {
                 (*frame).pict_type = ffi::AVPictureType::AV_PICTURE_TYPE_I;
             }
-            self.sent += 1;
             (*frame).pts = pts;
             let rc = ffi::avcodec_send_frame(self.ctx, frame);
             ffi::av_frame_free(&mut frame);
@@ -475,10 +486,9 @@ impl Encoder {
             h / 2,
         );
         if self.frames.is_null() {
-            if self.sent % self.gop == 0 {
+            if self.key_due(pts) {
                 (*sw).pict_type = ffi::AVPictureType::AV_PICTURE_TYPE_I;
             }
-            self.sent += 1;
             (*sw).pts = pts;
             let rc = ffi::avcodec_send_frame(self.ctx, sw);
             if rc < 0 {
@@ -513,6 +523,13 @@ impl Encoder {
     }
 }
 
+/// The time between keyframes, a little under so jitter never skips one.
+fn key_every_us(gop_frames: u32, fps: u32) -> i64 {
+    let fps = i64::from(fps.max(1));
+    i64::from(gop_frames.max(1)) * TIMEBASE_HZ / fps - TIMEBASE_HZ / (2 * fps)
+}
+
+#[cfg(windows)]
 /// `IUnknown::AddRef` on a COM object.
 #[cfg(windows)]
 unsafe fn add_ref(object: *mut std::ffi::c_void) {

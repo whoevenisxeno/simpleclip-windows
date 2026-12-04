@@ -46,20 +46,66 @@ fn err(e: ff::Error) -> Error {
     Error::Ffmpeg(e.to_string())
 }
 
+/// The rate a clip was recorded at. The average is no use: a still screen holds
+/// few frames, so it is read from how closely frames follow when things move.
 pub fn source_fps(path: &Path) -> Result<u32> {
     crate::init()?;
-    let ictx = crate::input::open_input(path).map_err(err)?;
-    let s = ictx
-        .streams()
-        .best(ff::media::Type::Video)
-        .ok_or_else(|| Error::Ffmpeg("no video stream".into()))?;
-    let r = s.avg_frame_rate();
-    let fps = if r.denominator() > 0 {
-        r.numerator() as f64 / r.denominator() as f64
-    } else {
-        30.0
+    let mut ictx = crate::input::open_input(path).map_err(err)?;
+    let (index, tick, average) = {
+        let s = ictx
+            .streams()
+            .best(ff::media::Type::Video)
+            .ok_or_else(|| Error::Ffmpeg("no video stream".into()))?;
+        let (tb, r) = (s.time_base(), s.avg_frame_rate());
+        let average = if r.denominator() > 0 {
+            r.numerator() as f64 / r.denominator() as f64
+        } else {
+            30.0
+        };
+        (
+            s.index(),
+            tb.numerator() as f64 / tb.denominator().max(1) as f64,
+            average,
+        )
     };
+    let times: Vec<f64> = ictx
+        .packets()
+        .filter(|(s, _)| s.index() == index)
+        .filter_map(|(_, p)| p.pts())
+        .take(20_000)
+        .map(|t| t as f64 * tick)
+        .collect();
+    let fps = moving_rate(times).unwrap_or(average);
     Ok((fps.round() as u32).clamp(10, 240))
+}
+
+/// The frame rate of the busiest half second among `times`, in seconds,
+/// snapped to a usual rate when it is near one.
+fn moving_rate(mut times: Vec<f64>) -> Option<f64> {
+    const WINDOW: f64 = 0.5;
+    const USUAL: [f64; 11] = [
+        24.0, 25.0, 30.0, 48.0, 50.0, 60.0, 90.0, 120.0, 144.0, 165.0, 240.0,
+    ];
+    times.sort_by(f64::total_cmp);
+    if times.last()? - times.first()? < WINDOW {
+        return None;
+    }
+    let (mut most, mut from) = (0, 0);
+    for (to, t) in times.iter().enumerate() {
+        while t - times[from] >= WINDOW - 1e-4 {
+            from += 1;
+        }
+        most = most.max(to + 1 - from);
+    }
+    let fps = most as f64 / WINDOW;
+    let usual = USUAL
+        .into_iter()
+        .min_by(|a, b| (a - fps).abs().total_cmp(&(b - fps).abs()))?;
+    Some(if (usual - fps).abs() <= usual * 0.08 {
+        usual
+    } else {
+        fps
+    })
 }
 
 pub fn source_facts(path: &Path) -> Result<Source> {
@@ -463,6 +509,29 @@ pub fn compress_watched(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn long_still_stretches_do_not_lower_the_frame_rate() {
+        let mut t: Vec<f64> = (0..60).map(|i| i as f64 * 0.5).collect();
+        t.extend((1..=120).map(|i| 30.0 + i as f64 / 60.0));
+        assert_eq!(super::moving_rate(t), Some(60.0));
+    }
+
+    #[test]
+    fn one_second_of_movement_in_a_long_still_clip_is_enough() {
+        let mut t: Vec<f64> = (0..120).map(|i| i as f64 * 0.5).collect();
+        t.extend((1..60).map(|i| 20.0 + i as f64 / 60.0));
+        t.extend([40.0001, 40.0002]);
+        assert_eq!(super::moving_rate(t), Some(60.0));
+    }
+
+    #[test]
+    fn a_steady_clip_keeps_its_rate_despite_jitter() {
+        let t = (0..300)
+            .map(|i| i as f64 / 30.0 + if i % 7 == 0 { 0.001 } else { 0.0 })
+            .collect();
+        assert_eq!(super::moving_rate(t), Some(30.0));
+    }
+
     use super::*;
     use crate::sample::make_clip;
 
