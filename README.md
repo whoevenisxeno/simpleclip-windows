@@ -119,6 +119,7 @@ accent colour on top: the buttons, the sidebar and the C in the logo follow it.
 | | |
 |---|---|
 | **Hardware encoding** | NVENC, AMF or QuickSync, then software x264, then Media Foundation. The first that works. |
+| **Light on your PC** | On AMD and NVIDIA cards the picture never leaves the graphics card. HEVC makes clips smaller still. |
 | **Audio** | Game and app sound plus an optional microphone, mixed or on its own track, with a sound timing control. |
 | **Hotkeys** | <kbd>Alt</kbd>+<kbd>F10</kbd> save, <kbd>Alt</kbd>+<kbd>F9</kbd> screenshot, <kbd>Alt</kbd>+<kbd>F8</kbd> open or minimise. Any key works, the backtick included. |
 | **Frame rates** | 30, 60, 120, 144, 165 and 240. |
@@ -184,7 +185,7 @@ buffer:    30s (98% full)
 monitor:   captured display (1920x1080)
 encoder:   Amf
 drift:     0.0 ms
-daemon:    v8.0.1
+daemon:    v8.1.0
 
 > sc save
 saved C:\Users\you\Videos\SimpleClip\rainbowsix\sc-rainbowsix-20261019-182103.mp4 (11.9s)
@@ -286,8 +287,18 @@ auto-update = true
 <summary><b>Typical numbers</b></summary>
 
 At the defaults (1920x1080, 60 fps, 8 Mbps H.264) a 30 second buffer fills in 30 seconds, a save
-takes about a tenth of a second, and a clip is about 60 MB per minute of video. I have not
-benchmarked CPU or GPU overhead, so I won't put a number on it.
+takes about a tenth of a second, and a clip is about 60 MB per minute of video. With HEVC it is
+about 40 MB or less.
+
+Recording cost on one AMD test PC, 1280x800 at 60 fps, measured on the background service:
+
+| | One processor core | Memory |
+|---|---|---|
+| 8.0.1, H.264 | 28.5% | 192 MB |
+| 8.1.0, H.264 | 1.5% | 148 MB |
+| 8.1.0, HEVC | 1.6% | 97 MB |
+
+The video encoder on the graphics card does the same work in all three (about 8%).
 
 </details>
 
@@ -295,8 +306,8 @@ benchmarked CPU or GPU overhead, so I won't put a number on it.
 
 Being straight about this so you don't hit it by surprise:
 
-- **Only H.264 in MP4.** The config has `container` and `codec` fields, but MKV, HEVC and AV1 are
-  not implemented yet.
+- **MP4 with H.264 or HEVC only.** The config has a `container` field and `codec = "av1"`, but MKV
+  and AV1 recording are not implemented. Edited and compressed copies are always H.264.
 - **`warn-at-gb` and `post_save_hook` are in the config but do nothing.**
 - **`ram-cap-mb` is only used to estimate and validate the buffer size**, it is not a hard limit.
 - **Quick trims and `sc trim` cut on keyframes.** With the default 2 second keyframe spacing at
@@ -306,7 +317,8 @@ Being straight about this so you don't hit it by surprise:
 - **Exclusive-fullscreen games** can capture as black with Windows Graphics Capture. Borderless or
   windowed fullscreen works.
 - **Only the AMD (AMF) encoder path has been tested.** The NVENC and QuickSync paths are written
-  but have not been run on real hardware.
+  but have not been run on real hardware. QuickSync does not record on the card; it takes the
+  older route through memory.
 - **No code signing**, as above.
 
 ## Build from source
