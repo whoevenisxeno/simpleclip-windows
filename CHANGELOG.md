@@ -2,6 +2,11 @@
 
 Versions: a big update raises the first number, a minor update the middle one, and a bug fix the last one.
 
+## 8.0.1
+
+### Fixed
+- Home shows the buffer ring again instead of a live picture of your screen, which made the app lag.
+
 ## 8.0.0
 
 ### Changed
