@@ -10,6 +10,7 @@ pub mod encode;
 pub mod error;
 pub mod ipc;
 pub mod keys;
+pub mod logo;
 pub mod look;
 pub mod paths;
 pub mod region;

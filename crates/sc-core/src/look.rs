@@ -43,8 +43,17 @@ const fn light(card: u32, line: u32, text: u32, text_2: u32, text_3: u32, accent
     }
 }
 
-pub const SYSTEM_DARK: Look = dark(0x2c2c2e, 0x3d3d40, 0xf5f5f7, 0x9a9aa0, 0x787880, 0x0a84ff);
-pub const SYSTEM_LIGHT: Look = light(0xffffff, 0xdcdce1, 0x1d1d1f, 0x6e6e73, 0x8e8e93, 0x007aff);
+/// The SimpleClip black. Its save card is pure black.
+pub const BLACK: Look = Look {
+    green: hex(0x5ee6a8),
+    red: hex(0xff4d55),
+    ..dark(0x000000, 0x34343b, 0xffffff, 0xa6a6ae, 0x85858f, 0x1f6bff)
+};
+pub const SYSTEM_LIGHT: Look = Look {
+    green: hex(0x14915f),
+    red: hex(0xd92d36),
+    ..light(0xffffff, 0xdcdce1, 0x16161a, 0x55555d, 0x66666e, 0x1f6bff)
+};
 
 pub const THEMES: &[(&str, Look)] = &[
     (
@@ -86,6 +95,11 @@ pub const THEMES: &[(&str, Look)] = &[
     ),
 ];
 
+/// `a` moved `t` of the way towards `b`.
+pub fn mix(a: [u8; 3], b: [u8; 3], t: f32) -> [u8; 3] {
+    std::array::from_fn(|i| (a[i] as f32 + (b[i] as f32 - a[i] as f32) * t).round() as u8)
+}
+
 pub fn parse_hex(text: &str) -> Option<[u8; 3]> {
     let h = text.trim().trim_start_matches('#');
     if h.len() != 6 {
@@ -99,10 +113,10 @@ pub fn look(theme: &str, accent: Option<&str>, system_dark: bool) -> Look {
         .iter()
         .find(|(id, _)| *id == theme)
         .map(|(_, l)| *l)
-        .unwrap_or(if system_dark {
-            SYSTEM_DARK
-        } else {
+        .unwrap_or(if theme == "auto" && !system_dark {
             SYSTEM_LIGHT
+        } else {
+            BLACK
         });
     if let Some(a) = accent.and_then(parse_hex) {
         l.accent = a;
@@ -115,10 +129,11 @@ mod tests {
     use super::*;
 
     #[test]
-    fn the_default_theme_follows_the_system() {
-        assert_eq!(look("system", None, true), SYSTEM_DARK);
-        assert_eq!(look("system", None, false), SYSTEM_LIGHT);
-        assert_eq!(look("nope", None, true), SYSTEM_DARK);
+    fn the_default_is_black_and_auto_follows_the_system() {
+        assert_eq!(look("system", None, false), BLACK);
+        assert_eq!(look("auto", None, true), BLACK);
+        assert_eq!(look("auto", None, false), SYSTEM_LIGHT);
+        assert_eq!(look("nope", None, false), BLACK);
     }
 
     #[test]
