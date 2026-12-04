@@ -240,6 +240,10 @@ pub struct GeneralSettings {
     pub discord_presence: bool,
     pub notify: bool,
     pub post_save_hook: Option<PathBuf>,
+    /// Record only while a game is open.
+    pub games_only: bool,
+    /// Programs to treat as games too, by file name, such as `mygame.exe`.
+    pub extra_games: Vec<String>,
     pub autostart: bool,
     pub setup_complete: bool,
 }
@@ -443,6 +447,8 @@ impl Default for GeneralSettings {
             discord_presence: true,
             notify: true,
             post_save_hook: None,
+            games_only: false,
+            extra_games: Vec::new(),
             autostart: true,
             setup_complete: false,
         }

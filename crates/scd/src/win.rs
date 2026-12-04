@@ -63,6 +63,11 @@ pub fn local_time() -> (u16, u16, u16, u16, u16, u16) {
 }
 
 pub fn foreground_exe() -> Option<PathBuf> {
+    foreground_process().map(|(_, exe)| exe)
+}
+
+/// The program whose window is in front, and its process id.
+pub fn foreground_process() -> Option<(u32, PathBuf)> {
     unsafe {
         let hwnd = GetForegroundWindow();
         if hwnd.is_invalid() {
@@ -80,9 +85,21 @@ pub fn foreground_exe() -> Option<PathBuf> {
             QueryFullProcessImageNameW(proc, PROCESS_NAME_WIN32, PWSTR(buf.as_mut_ptr()), &mut len);
         let _ = CloseHandle(proc);
         ok.ok()?;
-        Some(PathBuf::from(String::from_utf16_lossy(
-            &buf[..len as usize],
-        )))
+        let exe = PathBuf::from(String::from_utf16_lossy(&buf[..len as usize]));
+        Some((pid, exe))
+    }
+}
+
+pub fn is_running(pid: u32) -> bool {
+    const STILL_ACTIVE: u32 = 259;
+    unsafe {
+        let Ok(proc) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) else {
+            return false;
+        };
+        let mut code = 0u32;
+        let ok = windows::Win32::System::Threading::GetExitCodeProcess(proc, &mut code).is_ok();
+        let _ = CloseHandle(proc);
+        ok && code == STILL_ACTIVE
     }
 }
 
@@ -671,6 +688,7 @@ pub fn run_tray(daemon: Daemon) {
 
     let mut msg = MSG::default();
     let mut shown_paused = false;
+    let mut shown_waiting = false;
     let mut shown_accent = accent_of(&daemon);
     loop {
         while unsafe { PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE) }.as_bool() {
@@ -684,12 +702,16 @@ pub fn run_tray(daemon: Daemon) {
         }
         let paused = daemon.capture_state() == CaptureState::Paused;
         let accent = accent_of(&daemon);
-        if paused != shown_paused || accent != shown_accent {
+        let waiting = daemon.waiting();
+        if paused != shown_paused || waiting != shown_waiting || accent != shown_accent {
             shown_paused = paused;
+            shown_waiting = waiting;
             shown_accent = accent;
-            let _ = tray.set_icon(Some(tray_icon_image(accent, !paused)));
+            let _ = tray.set_icon(Some(tray_icon_image(accent, !paused && !waiting)));
             let _ = tray.set_tooltip(Some(if paused {
                 "SimpleClip - paused"
+            } else if waiting {
+                "SimpleClip - waiting for a game"
             } else {
                 "SimpleClip - buffering"
             }));

@@ -43,7 +43,7 @@ fn online(app: &mut ScApp, ui: &mut Ui, s: &StatusReport) {
     let top = ui.cursor().top();
     let paused = s.state == CaptureState::Paused;
 
-    header(app, ui, paused);
+    header(app, ui, paused, s.waiting);
     hero(app, ui, s, paused);
     ui.add_space(22.0);
     specs(app, ui, s);
@@ -56,13 +56,19 @@ fn online(app: &mut ScApp, ui: &mut Ui, s: &StatusReport) {
     insights(app, ui);
 }
 
-fn header(app: &ScApp, ui: &mut Ui, paused: bool) {
+fn header(app: &ScApp, ui: &mut Ui, paused: bool, waiting: bool) {
     let p = pal_ui(ui);
     ui.horizontal(|ui| {
         ui.label(
-            RichText::new(if paused { "Paused" } else { "You’re covered" })
-                .font(FontId::new(28.0, theme::semibold()))
-                .color(p.text),
+            RichText::new(if paused {
+                "Paused"
+            } else if waiting {
+                "Waiting for a game"
+            } else {
+                "You’re covered"
+            })
+            .font(FontId::new(28.0, theme::semibold()))
+            .color(p.text),
         );
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
             if !paused && !app.cfg.hotkeys.save.is_empty() {
@@ -418,7 +424,7 @@ fn hero(app: &mut ScApp, ui: &mut Ui, s: &StatusReport, paused: bool) {
     let p = pal_ui(ui);
     ui.horizontal_top(|ui| {
         ui.spacing_mut().item_spacing.x = 34.0;
-        ring(ui, s.buffer_fill, s.buffer_secs, paused);
+        ring(ui, s.buffer_fill, s.buffer_secs, paused, s.waiting);
 
         ui.vertical(|ui| {
             let ready = (s.buffer_fill.clamp(0.0, 1.0) * s.buffer_secs as f32).round() as u32;
@@ -430,6 +436,8 @@ fn hero(app: &mut ScApp, ui: &mut Ui, s: &StatusReport, paused: bool) {
             );
             let line = if paused {
                 "Nothing new is being kept. Resume to go on.".to_string()
+            } else if s.waiting {
+                "Recording starts by itself when a game opens.".to_string()
             } else if ready >= s.buffer_secs {
                 format!("The last {ready} seconds of your screen are ready to keep.")
             } else {
@@ -468,7 +476,7 @@ const RING: f32 = 196.0;
 
 /// The buffer as a dial: it only redraws when the amount changes, so it costs
 /// next to nothing.
-fn ring(ui: &mut Ui, fill: f32, secs: u32, paused: bool) {
+fn ring(ui: &mut Ui, fill: f32, secs: u32, paused: bool, waiting: bool) {
     let p = pal_ui(ui);
     let fill = fill.clamp(0.0, 1.0);
     let (rect, _) = ui.allocate_exact_size(vec2(RING, RING), Sense::hover());
@@ -497,7 +505,11 @@ fn ring(ui: &mut Ui, fill: f32, secs: u32, paused: bool) {
         );
     }
     ui.painter().circle_stroke(c, r, Stroke::new(w, p.card_hi));
-    let color = if paused { p.orange } else { p.accent };
+    let color = if paused || waiting {
+        p.orange
+    } else {
+        p.accent
+    };
     if t > 0.003 {
         let n = ((t * 120.0) as usize).max(2);
         let end = start + std::f32::consts::TAU * t;
@@ -516,13 +528,15 @@ fn ring(ui: &mut Ui, fill: f32, secs: u32, paused: bool) {
         Align2::CENTER_CENTER,
         crate::lengths::label(ready as f64),
         FontId::new(40.0, theme::semibold()),
-        if paused { p.text_3 } else { p.text },
+        if paused || waiting { p.text_3 } else { p.text },
     );
     ui.painter().text(
         pos2(c.x, c.y + 24.0),
         Align2::CENTER_CENTER,
         if paused {
             "Paused".to_string()
+        } else if waiting {
+            "Resting".to_string()
         } else {
             format!("{:.0}% buffered", fill * 100.0)
         },

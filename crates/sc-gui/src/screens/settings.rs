@@ -493,7 +493,47 @@ fn recording(app: &mut ScApp, ui: &mut Ui) {
         s.row("Show mouse cursor", None, |ui| {
             widgets::toggle(ui, &mut app.cfg.capture.show_cursor);
         });
+        if cfg!(windows) {
+            s.row(
+                "Record only while a game is open",
+                Some("Rests on the desktop. Alt-tabbing out of a game keeps it going"),
+                |ui| {
+                    widgets::toggle(ui, &mut app.cfg.general.games_only);
+                },
+            );
+        }
+        if cfg!(windows) && app.cfg.general.games_only {
+            s.row(
+                "A game it misses?",
+                Some("Add its program, and it counts as a game from then on"),
+                |ui| {
+                    if widgets::quiet_button(ui, None, "Add a game\u{2026}").clicked() {
+                        let picked = crate::dialogs::pick_program();
+                        if let Some(name) = picked.as_deref().and_then(|p| p.file_name()) {
+                            add_game(&mut app.cfg.general.extra_games, &name.to_string_lossy());
+                        }
+                    }
+                },
+            );
+            let mut gone = None;
+            for (i, name) in app.cfg.general.extra_games.iter().enumerate() {
+                s.row(name, None, |ui| {
+                    if widgets::quiet_button(ui, None, "Remove").clicked() {
+                        gone = Some(i);
+                    }
+                });
+            }
+            if let Some(i) = gone {
+                app.cfg.general.extra_games.remove(i);
+            }
+        }
     });
+}
+
+fn add_game(games: &mut Vec<String>, file: &str) {
+    if !games.iter().any(|g| g.eq_ignore_ascii_case(file)) {
+        games.push(file.to_string());
+    }
 }
 
 fn monitor_label(m: &sc_core::capture::MonitorInfo) -> String {
