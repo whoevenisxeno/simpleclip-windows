@@ -3,7 +3,7 @@ use crate::widgets;
 use crossbeam_channel::{Receiver, TryRecvError};
 use egui::{pos2, vec2, Rect, Rounding, Sense, Ui};
 use rodio::{OutputStream, OutputStreamHandle, Sink, Source};
-use sc_ffmpeg::{MediaInfo, VideoFrame, AUDIO_RATE};
+use sc_ffmpeg::{MediaInfo, Stretcher, VideoFrame, AUDIO_RATE};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
@@ -37,19 +37,68 @@ struct Track {
     ended: bool,
 }
 
+/// The speed the preview's sound is playing at, shared with the audio thread.
+#[derive(Clone)]
+struct Speed(Arc<AtomicU64>);
+
+impl Speed {
+    fn new(rate: f64) -> Self {
+        Self(Arc::new(AtomicU64::new(rate.to_bits())))
+    }
+    fn set(&self, rate: f64) {
+        self.0.store(rate.to_bits(), Ordering::Relaxed);
+    }
+    fn get(&self) -> f64 {
+        f64::from_bits(self.0.load(Ordering::Relaxed))
+    }
+}
+
 struct Mix {
+    /// Silence, in samples, still to go in front of the sound.
     lead: usize,
     tracks: Vec<Track>,
+    speed: Speed,
+    stretch: Stretcher,
+    out: Vec<f32>,
+    at: usize,
+    /// Samples of the file that each sample in `out` stands for.
+    step: f64,
+    owed: f64,
+    ended: bool,
+    /// Frames of silence added behind the end.
+    padding: f64,
     played: Arc<AtomicU64>,
     done: Arc<AtomicBool>,
 }
 
-impl Iterator for Mix {
-    type Item = f32;
-    fn next(&mut self) -> Option<f32> {
+impl Mix {
+    fn new(
+        lead: usize,
+        tracks: Vec<Track>,
+        speed: Speed,
+        played: Arc<AtomicU64>,
+        done: Arc<AtomicBool>,
+    ) -> Self {
+        Self {
+            lead,
+            tracks,
+            speed,
+            stretch: Stretcher::default(),
+            out: Vec::new(),
+            at: 0,
+            step: 1.0,
+            owed: 0.0,
+            ended: false,
+            padding: 0.0,
+            played,
+            done,
+        }
+    }
+
+    /// The next sample of the file's sound, every track added together.
+    fn source(&mut self) -> Option<f32> {
         if self.lead > 0 {
             self.lead -= 1;
-            self.played.fetch_add(1, Ordering::Relaxed);
             return Some(0.0);
         }
         let mut sum = 0.0;
@@ -78,12 +127,71 @@ impl Iterator for Mix {
             sum += t.buf.get(t.i).copied().unwrap_or(0.0);
             t.i += 1;
         }
-        if !alive {
+        alive.then(|| sum.clamp(-1.0, 1.0))
+    }
+
+    /// Makes the next piece of output, keeping the pitch whatever the speed.
+    fn refill(&mut self) -> bool {
+        let speed = self.speed.get();
+        loop {
+            if self.ended && self.stretch.left() - self.padding < 0.5 {
+                return false;
+            }
+            if let Some((mut piece, frames)) = self.stretch.pull(speed) {
+                if self.ended {
+                    // Only as much as the real sound covers, not the padding.
+                    let real = (self.stretch.left() - self.padding + frames).max(0.0);
+                    if real < frames {
+                        piece.truncate((real / speed).round() as usize * 2);
+                    }
+                }
+                if piece.is_empty() {
+                    return false;
+                }
+                self.out = piece;
+                self.at = 0;
+                self.step = speed;
+                return true;
+            }
+            let mut more = Vec::with_capacity(self.stretch.wanted() * 2);
+            while !self.ended && more.len() < self.stretch.wanted() * 2 {
+                match (self.source(), self.source()) {
+                    (Some(l), Some(r)) => more.extend([l, r]),
+                    _ => self.ended = true,
+                }
+            }
+            self.stretch.push(&more);
+            if self.ended {
+                self.pad();
+            }
+        }
+    }
+
+    /// Silence behind the end, so the last of the sound can be worked through.
+    fn pad(&mut self) {
+        let short = self.stretch.wanted() * 2;
+        if short > 0 {
+            let before = self.stretch.left();
+            self.stretch.push(&vec![0.0; short]);
+            self.padding += self.stretch.left() - before;
+        }
+    }
+}
+
+impl Iterator for Mix {
+    type Item = f32;
+    fn next(&mut self) -> Option<f32> {
+        if self.at >= self.out.len() && !self.refill() {
             self.done.store(true, Ordering::Relaxed);
             return None;
         }
-        self.played.fetch_add(1, Ordering::Relaxed);
-        Some(sum.clamp(-1.0, 1.0))
+        let v = self.out[self.at];
+        self.at += 1;
+        self.owed += self.step;
+        let whole = self.owed.floor();
+        self.owed -= whole;
+        self.played.fetch_add(whole as u64, Ordering::Relaxed);
+        Some(v.clamp(-1.0, 1.0))
     }
 }
 
@@ -106,6 +214,7 @@ struct Run {
     stop: Arc<AtomicBool>,
     video: Receiver<VideoFrame>,
     sink: Option<Sink>,
+    speed: Speed,
     played: Arc<AtomicU64>,
     audio_done: Arc<AtomicBool>,
     from: f64,
@@ -194,8 +303,8 @@ impl Player {
 
     fn set_rate(&mut self, rate: f64) {
         self.rate = rate;
-        if let Some(s) = self.run.as_ref().and_then(|r| r.sink.as_ref()) {
-            s.set_speed(rate as f32);
+        if let Some(r) = &self.run {
+            r.speed.set(rate);
         }
     }
 
@@ -275,6 +384,7 @@ impl Player {
         let tracks = self.info.as_ref().map(|i| i.audio_streams).unwrap_or(0);
         let (audio_from, lead) = audio_plan(secs, self.audio_shift);
         let mut sink = None;
+        let speed = Speed::new(self.rate);
         if tracks > 0 {
             if self.out.is_none() {
                 self.out = OutputStream::try_default().ok();
@@ -285,20 +395,21 @@ impl Player {
                         s.pause();
                     }
                     s.set_volume(self.gain);
-                    s.set_speed(self.rate as f32);
-                    s.append(Mix {
+                    let tracks = (0..tracks)
+                        .map(|n| Track {
+                            rx: sc_ffmpeg::spawn_audio(&self.path, audio_from, n, stop.clone()),
+                            buf: Vec::new(),
+                            i: 0,
+                            ended: false,
+                        })
+                        .collect();
+                    s.append(Mix::new(
                         lead,
-                        tracks: (0..tracks)
-                            .map(|n| Track {
-                                rx: sc_ffmpeg::spawn_audio(&self.path, audio_from, n, stop.clone()),
-                                buf: Vec::new(),
-                                i: 0,
-                                ended: false,
-                            })
-                            .collect(),
-                        played: played.clone(),
-                        done: audio_done.clone(),
-                    });
+                        tracks,
+                        speed.clone(),
+                        played.clone(),
+                        audio_done.clone(),
+                    ));
                     sink = Some(s);
                 }
             }
@@ -310,6 +421,7 @@ impl Player {
             stop,
             video,
             sink,
+            speed,
             played,
             audio_done,
             from: secs,
@@ -571,21 +683,51 @@ mod tests {
         drop(tx);
         let played = Arc::new(AtomicU64::new(0));
         let done = Arc::new(AtomicBool::new(false));
-        let mix = Mix {
-            lead: 6,
-            tracks: vec![Track {
-                rx,
-                buf: Vec::new(),
-                i: 0,
-                ended: false,
-            }],
-            played: played.clone(),
-            done: done.clone(),
+        let track = Track {
+            rx,
+            buf: Vec::new(),
+            i: 0,
+            ended: false,
         };
+        let mix = Mix::new(
+            6,
+            vec![track],
+            Speed::new(1.0),
+            played.clone(),
+            done.clone(),
+        );
         let all: Vec<f32> = mix.collect();
         assert_eq!(all, vec![0.0; 6]);
         assert_eq!(played.load(Ordering::Relaxed), 6);
         assert!(done.load(Ordering::Relaxed));
+    }
+
+    #[test]
+    fn faster_sound_is_shorter_but_the_clock_covers_the_whole_file() {
+        for speed in [0.5, 1.0, 2.0] {
+            let (tx, rx) = crossbeam_channel::bounded::<Vec<f32>>(1);
+            tx.send(vec![0.25f32; AUDIO_RATE as usize * 2]).unwrap();
+            drop(tx);
+            let played = Arc::new(AtomicU64::new(0));
+            let track = Track {
+                rx,
+                buf: Vec::new(),
+                i: 0,
+                ended: false,
+            };
+            let mix = Mix::new(
+                0,
+                vec![track],
+                Speed::new(speed),
+                played.clone(),
+                Arc::new(AtomicBool::new(false)),
+            );
+            let out = mix.count() as f64;
+            let file = AUDIO_RATE as f64 * 2.0;
+            assert!((out - file / speed).abs() < 64.0, "{speed}: {out}");
+            let clock = played.load(Ordering::Relaxed) as f64;
+            assert!((clock - file).abs() < 128.0, "{speed}: {clock}");
+        }
     }
 
     #[test]
