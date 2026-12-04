@@ -287,6 +287,51 @@ pub(crate) fn modal(ctx: &egui::Context, id: &str, width: f32, add: impl FnOnce(
     close
 }
 
+/// A panel down the right edge, so the clips stay in view beside it.
+fn drawer(ctx: &egui::Context, id: &str, width: f32, add: impl FnOnce(&mut Ui)) -> bool {
+    let p = pal(ctx);
+    let screen = ctx.screen_rect();
+    let mut close = false;
+    egui::Area::new(egui::Id::new((id, "scrim")))
+        .order(Order::Middle)
+        .fixed_pos(screen.min)
+        .show(ctx, |ui| {
+            let (rect, resp) = ui.allocate_exact_size(screen.size(), Sense::click());
+            ui.painter().rect_filled(
+                rect,
+                0.0,
+                Color32::from_black_alpha(if p.dark { 120 } else { 60 }),
+            );
+            if resp.clicked() {
+                close = true;
+            }
+        });
+    egui::Area::new(egui::Id::new(id))
+        .order(Order::Foreground)
+        .fixed_pos(egui::pos2(screen.right() - width - 44.0, screen.top()))
+        .show(ctx, |ui| {
+            egui::Frame::none()
+                .fill(p.card)
+                .stroke(egui::Stroke::new(1.0_f32, p.line))
+                .shadow(theme::float_shadow(&p))
+                .inner_margin(egui::Margin::same(22.0))
+                .show(ui, |ui| {
+                    ui.set_width(width);
+                    ui.set_min_height(screen.height() - 46.0);
+                    egui::ScrollArea::vertical()
+                        .max_height(screen.height() - 46.0)
+                        .show(ui, |ui| {
+                            ui.set_width(width);
+                            add(ui);
+                        });
+                });
+        });
+    if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+        close = true;
+    }
+    close
+}
+
 fn title(ui: &mut Ui, text: &str) {
     let p = theme::pal_ui(ui);
     ui.label(
@@ -324,7 +369,7 @@ fn limited_box(
         .show(ui, |ui| {
             ui.add(
                 egui::TextEdit::singleline(text)
-                    .hint_text(hint)
+                    .hint_text(egui::RichText::new(hint).color(theme::pal_ui(ui).text_3))
                     .char_limit(max)
                     .frame(false)
                     .desired_width(width - 20.0),
@@ -353,161 +398,166 @@ fn details(app: &mut ScApp, ctx: &egui::Context) {
     }
 
     let mut done = false;
-    let close = modal(ctx, "clip-details", 720.0, |ui| {
+    let width = 340.0;
+    let close = drawer(ctx, "clip-details", width, |ui| {
         let p = theme::pal_ui(ui);
         ui.spacing_mut().item_spacing.y = 8.0;
-        let left_w = 300.0;
-        let right_w = 720.0 - left_w - 28.0;
 
-        ui.horizontal_top(|ui| {
-            ui.spacing_mut().item_spacing.x = 28.0;
-
-            ui.vertical(|ui| {
-                ui.set_width(left_w);
-                let resp =
-                    gallery::preview(app, ui, &clip, vec2(left_w, (left_w * 9.0 / 16.0).round()));
-                if resp.on_hover_text("Play").clicked() {
-                    gallery::play(app, &clip.path);
-                }
-                ui.label(
-                    RichText::new(format!(
-                        "{}  \u{2022}  {}",
-                        gallery::ago(clip.modified),
-                        gallery::size_label(clip.bytes)
-                    ))
-                    .size(12.5)
-                    .color(p.text_2),
-                );
-                if let Some(from) = app.library.source(&clip.path) {
-                    egui::Frame::none()
-                        .fill(p.card_hi)
-                        .rounding(9.0)
-                        .inner_margin(egui::Margin::symmetric(9.0, 3.0))
-                        .show(ui, |ui| {
-                            let text = RichText::new(format!("From {from}")).size(12.0);
-                            ui.add(egui::Label::new(text.color(p.text)).wrap());
-                        });
-                }
-                ui.add_space(6.0);
-                ui.spacing_mut().item_spacing.y = 6.0;
-                if widgets::quiet_button(ui, Some(icon::PLAY), "Play").clicked() {
-                    gallery::play(app, &clip.path);
-                }
-                if !clip.is_image && widgets::quiet_button(ui, Some(icon::CUT), "Edit").clicked() {
-                    app.goto(Screen::Edit(clip.path.clone()));
+        ui.horizontal(|ui| {
+            title(ui, "Details");
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if widgets::primary_button(ui, None, "Done").clicked() {
                     done = true;
                 }
-                if widgets::quiet_button(ui, Some(icon::COPY), "Copy file").clicked() {
-                    match gallery::copy_file(&clip.path) {
-                        Ok(()) => app.toast(
-                            "Copied. Paste it in Discord or any chat with Ctrl+V",
-                            ToastKind::Ok,
-                        ),
-                        Err(e) => app.toast(e, ToastKind::Warn),
-                    }
-                }
-                if !clip.is_image
-                    && widgets::quiet_button(ui, Some(icon::SHARE), "Compress for Discord\u{2026}")
-                        .clicked()
-                {
-                    app.share = Some(super::share::ShareState::choosing(clip.path.clone()));
-                    done = true;
-                }
-                if !clip.is_image {
-                    clip_addons(app, ui, &clip);
-                }
-                if widgets::quiet_button(ui, Some(icon::FOLDER), "Show in folder").clicked() {
-                    gallery::reveal(&clip.path);
-                }
-                if widgets::quiet_button(ui, Some(icon::DELETE), "Delete").clicked() {
-                    delete_clip(app, &clip);
-                    done = true;
-                }
-            });
-
-            ui.vertical(|ui| {
-                ui.set_width(right_w);
-                title(ui, "Details");
-                ui.add_space(2.0);
-
-                field_label(ui, "Name");
-                ui.horizontal(|ui| {
-                    let ext = clip
-                        .path
-                        .extension()
-                        .and_then(|e| e.to_str())
-                        .unwrap_or("mp4")
-                        .to_string();
-                    let ext_w = 44.0;
-                    let r = text_box(ui, &mut app.sheet.name_buf, "Clip name", right_w - ext_w);
-                    ui.label(RichText::new(format!(".{ext}")).color(p.text_3));
-                    if r.lost_focus() {
-                        rename(app, &clip);
-                    }
-                });
-
-                ui.add_space(2.0);
-                field_label(ui, "Bookmarks");
-                ui.horizontal_wrapped(|ui| {
-                    ui.spacing_mut().item_spacing = vec2(6.0, 6.0);
-                    let all = app.library.bookmarks.clone();
-                    let mine: Vec<u32> = app
-                        .library
-                        .bookmarks_of(&clip.path)
-                        .iter()
-                        .map(|b| b.id)
-                        .collect();
-                    for b in &all {
-                        if widgets::bookmark_pill(ui, &b.name, b.color, mine.contains(&b.id), false)
-                            .clicked()
-                        {
-                            app.library.toggle_bookmark(&clip.path, b.id);
-                        }
-                    }
-                    let label = if all.is_empty() {
-                        "Create a bookmark"
-                    } else {
-                        "Edit bookmarks"
-                    };
-                    if widgets::quiet_button(ui, None, label).clicked() {
-                        app.sheet.manage = true;
-                    }
-                });
-
-                ui.add_space(2.0);
-                field_label(ui, "Folder");
-                folder_picker(app, ui, &clip);
-
-                ui.add_space(2.0);
-                field_label(ui, "Note");
-                egui::Frame::none()
-                    .fill(p.card_hi)
-                    .rounding(Rounding::same(9.0))
-                    .inner_margin(egui::Margin::symmetric(10.0, 8.0))
-                    .show(ui, |ui| {
-                        let r = ui.add(
-                            egui::TextEdit::multiline(&mut app.sheet.note_buf)
-                                .hint_text("Add a note\u{2026}")
-                                .frame(false)
-                                .desired_rows(4)
-                                .desired_width(f32::INFINITY),
-                        );
-                        if r.changed() {
-                            app.library.set_note(&clip.path, &app.sheet.note_buf);
-                        }
-                    });
-
-                if let Some(e) = app.sheet.error.clone() {
-                    widgets::notice(ui, p.red, &e);
-                }
-                ui.add_space(4.0);
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    if widgets::primary_button(ui, None, "Done").clicked() {
-                        done = true;
-                    }
-                });
             });
         });
+        ui.add_space(6.0);
+
+        // The chosen clip, with the stack behind it.
+        const STEP: f32 = 10.0;
+        let w = width - STEP * 2.0;
+        let h = (w * 9.0 / 16.0).round();
+        let (slot, _) = ui.allocate_exact_size(vec2(width, h + STEP * 2.0), Sense::hover());
+        let front =
+            egui::Rect::from_min_size(egui::pos2(slot.left(), slot.top() + STEP * 2.0), vec2(w, h));
+        widgets::stack(ui.painter(), front, STEP, theme::radius::TILE, p.card);
+        let mut shown = ui.new_child(egui::UiBuilder::new().max_rect(front));
+        let resp = gallery::preview(app, &mut shown, &clip, vec2(w, h));
+        if resp.on_hover_text("Play").clicked() {
+            gallery::play(app, &clip.path);
+        }
+        ui.label(
+            RichText::new(format!(
+                "{}, {}",
+                gallery::ago(clip.modified),
+                gallery::size_label(clip.bytes)
+            ))
+            .size(11.5)
+            .color(p.text_2),
+        );
+        if let Some(from) = app.library.source(&clip.path) {
+            egui::Frame::none()
+                .fill(p.card_hi)
+                .rounding(9.0)
+                .inner_margin(egui::Margin::symmetric(9.0, 3.0))
+                .show(ui, |ui| {
+                    let text = RichText::new(format!("From {from}")).size(12.0);
+                    ui.add(egui::Label::new(text.color(p.text)).wrap());
+                });
+        }
+
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = vec2(8.0, 8.0);
+            if !clip.is_image && widgets::strong_button(ui, Some(icon::CUT), "Edit").clicked() {
+                app.goto(Screen::Edit(clip.path.clone()));
+                done = true;
+            }
+            if !clip.is_image
+                && widgets::primary_button(ui, Some(icon::SHARE), "Compress for Discord\u{2026}")
+                    .clicked()
+            {
+                app.share = Some(super::share::ShareState::choosing(clip.path.clone()));
+                done = true;
+            }
+            if widgets::quiet_button(ui, Some(icon::PLAY), "Play").clicked() {
+                gallery::play(app, &clip.path);
+            }
+            if widgets::quiet_button(ui, Some(icon::COPY), "Copy file").clicked() {
+                match gallery::copy_file(&clip.path) {
+                    Ok(()) => app.toast(
+                        "Copied. Paste it in Discord or any chat with Ctrl+V",
+                        ToastKind::Ok,
+                    ),
+                    Err(e) => app.toast(e, ToastKind::Warn),
+                }
+            }
+            if widgets::icon_button(ui, icon::FOLDER, "Show", "Show in folder", false).clicked() {
+                gallery::reveal(&clip.path);
+            }
+            if widgets::icon_button(ui, icon::DELETE, "Delete", "Move to Recycle Bin", true)
+                .clicked()
+            {
+                delete_clip(app, &clip);
+                done = true;
+            }
+        });
+        if !clip.is_image {
+            clip_addons(app, ui, &clip);
+        }
+
+        ui.add_space(6.0);
+        field_label(ui, "Name");
+        ui.horizontal(|ui| {
+            let ext = clip
+                .path
+                .extension()
+                .and_then(|e| e.to_str())
+                .unwrap_or("mp4")
+                .to_string();
+            let r = text_box(ui, &mut app.sheet.name_buf, "Clip name", width - 62.0);
+            ui.label(RichText::new(format!(".{ext}")).color(p.text_3));
+            if r.lost_focus() {
+                rename(app, &clip);
+            }
+        });
+
+        ui.add_space(2.0);
+        field_label(ui, "Bookmarks");
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = vec2(6.0, 6.0);
+            let all = app.library.bookmarks.clone();
+            let mine: Vec<u32> = app
+                .library
+                .bookmarks_of(&clip.path)
+                .iter()
+                .map(|b| b.id)
+                .collect();
+            for b in &all {
+                if widgets::bookmark_pill(ui, &b.name, b.color, mine.contains(&b.id), false)
+                    .clicked()
+                {
+                    app.library.toggle_bookmark(&clip.path, b.id);
+                }
+            }
+            let label = if all.is_empty() {
+                "Create a bookmark"
+            } else {
+                "Edit bookmarks"
+            };
+            if widgets::quiet_button(ui, None, label).clicked() {
+                app.sheet.manage = true;
+            }
+        });
+
+        ui.add_space(2.0);
+        field_label(ui, "Folder");
+        folder_picker(app, ui, &clip);
+
+        ui.add_space(2.0);
+        field_label(ui, "Note");
+        egui::Frame::none()
+            .fill(p.card_hi)
+            .rounding(Rounding::same(theme::radius::CONTROL))
+            .inner_margin(egui::Margin::symmetric(10.0, 8.0))
+            .show(ui, |ui| {
+                let r = ui.add(
+                    egui::TextEdit::multiline(&mut app.sheet.note_buf)
+                        .hint_text(
+                            egui::RichText::new("Add a note\u{2026}")
+                                .color(theme::pal_ui(ui).text_3),
+                        )
+                        .frame(false)
+                        .desired_rows(4)
+                        .desired_width(f32::INFINITY),
+                );
+                if r.changed() {
+                    app.library.set_note(&clip.path, &app.sheet.note_buf);
+                }
+            });
+
+        if let Some(e) = app.sheet.error.clone() {
+            widgets::notice(ui, p.red, &e);
+        }
     });
 
     if close || done {

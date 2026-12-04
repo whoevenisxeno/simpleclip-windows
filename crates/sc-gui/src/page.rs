@@ -53,7 +53,7 @@ unsafe extern "system" fn main_window(window: HWND, data: LPARAM) -> BOOL {
     }
 }
 
-fn own_window() -> Option<HWND> {
+pub fn own_window() -> Option<HWND> {
     let mut search = Search {
         pid: std::process::id(),
         found: None,

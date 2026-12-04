@@ -480,7 +480,12 @@ pub fn view(app: &mut ScApp, ui: &mut Ui, path: &Path) {
         app.goto(Screen::Gallery);
         return;
     }
-    widgets::page_title(ui, "Edit", Some(&name));
+    let title = std::path::Path::new(&name)
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or(&name)
+        .to_string();
+    widgets::page_title(ui, &title, None);
 
     if let Some(err) = app.editor.error.clone() {
         widgets::notice(ui, p.red, &err);
@@ -903,7 +908,7 @@ impl EditorState {
                 pos2(x_of(seg.end), track.bottom()),
             );
             let stroke = if i == sel {
-                Stroke::new(2.5_f32, p.accent)
+                Stroke::new(2.5_f32, Color32::WHITE)
             } else {
                 Stroke::new(1.5_f32, Color32::from_white_alpha(120))
             };
@@ -958,14 +963,9 @@ impl EditorState {
                 pos2(head, track.top() - 4.0),
                 pos2(head, track.bottom() + 3.0),
             ],
-            Stroke::new(1.5_f32, Color32::WHITE),
+            Stroke::new(2.0_f32, p.accent),
         );
-        painter.circle_filled(pos2(head, track.top() - 5.0), 5.0, Color32::WHITE);
-        painter.circle_stroke(
-            pos2(head, track.top() - 5.0),
-            5.0,
-            Stroke::new(1.5_f32, p.accent),
-        );
+        painter.circle_filled(pos2(head, track.top() - 5.0), 5.0, p.accent);
         seek
     }
 }

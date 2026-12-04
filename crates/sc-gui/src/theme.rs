@@ -18,27 +18,27 @@ pub struct Palette {
 }
 
 pub mod radius {
-    pub const SMALL: f32 = 8.0;
-    pub const CONTROL: f32 = 10.0;
-    pub const TILE: f32 = 14.0;
-    pub const CARD: f32 = 16.0;
-    pub const SHEET: f32 = 22.0;
+    pub const SMALL: f32 = 6.0;
+    pub const CONTROL: f32 = 8.0;
+    pub const TILE: f32 = 12.0;
+    pub const CARD: f32 = 14.0;
+    pub const SHEET: f32 = 18.0;
 }
 
 pub const DARK: Palette = Palette {
     dark: true,
-    bg: Color32::from_rgb(0x1c, 0x1c, 0x1e),
-    sidebar: Color32::from_rgb(0x25, 0x25, 0x28),
-    card: Color32::from_rgb(0x2c, 0x2c, 0x2e),
-    card_hi: Color32::from_rgb(0x3a, 0x3a, 0x3c),
-    line: Color32::from_rgb(0x3d, 0x3d, 0x40),
-    text: Color32::from_rgb(0xf5, 0xf5, 0xf7),
-    text_2: Color32::from_rgb(0x9a, 0x9a, 0xa0),
-    text_3: Color32::from_rgb(0x78, 0x78, 0x80),
-    accent: Color32::from_rgb(0x0a, 0x84, 0xff),
-    green: Color32::from_rgb(0x30, 0xd1, 0x58),
-    red: Color32::from_rgb(0xff, 0x45, 0x3a),
-    orange: Color32::from_rgb(0xff, 0x9f, 0x0a),
+    bg: Color32::from_rgb(0x08, 0x08, 0x0a),
+    sidebar: Color32::from_rgb(0x00, 0x00, 0x00),
+    card: Color32::from_rgb(0x10, 0x10, 0x13),
+    card_hi: Color32::from_rgb(0x18, 0x18, 0x1c),
+    line: Color32::from_rgb(0x23, 0x23, 0x28),
+    text: Color32::from_rgb(0xff, 0xff, 0xff),
+    text_2: Color32::from_rgb(0xa6, 0xa6, 0xae),
+    text_3: Color32::from_rgb(0x85, 0x85, 0x8f),
+    accent: Color32::from_rgb(0x1f, 0x6b, 0xff),
+    green: Color32::from_rgb(0x5e, 0xe6, 0xa8),
+    red: Color32::from_rgb(0xff, 0x4d, 0x55),
+    orange: Color32::from_rgb(0xff, 0xb0, 0x20),
 };
 
 pub const LIGHT: Palette = Palette {
@@ -48,13 +48,13 @@ pub const LIGHT: Palette = Palette {
     card: Color32::from_rgb(0xff, 0xff, 0xff),
     card_hi: Color32::from_rgb(0xf0, 0xf0, 0xf3),
     line: Color32::from_rgb(0xdc, 0xdc, 0xe1),
-    text: Color32::from_rgb(0x1d, 0x1d, 0x1f),
-    text_2: Color32::from_rgb(0x6e, 0x6e, 0x73),
-    text_3: Color32::from_rgb(0x8e, 0x8e, 0x93),
-    accent: Color32::from_rgb(0x00, 0x7a, 0xff),
-    green: Color32::from_rgb(0x34, 0xc7, 0x59),
-    red: Color32::from_rgb(0xff, 0x3b, 0x30),
-    orange: Color32::from_rgb(0xff, 0x95, 0x00),
+    text: Color32::from_rgb(0x16, 0x16, 0x1a),
+    text_2: Color32::from_rgb(0x55, 0x55, 0x5d),
+    text_3: Color32::from_rgb(0x66, 0x66, 0x6e),
+    accent: Color32::from_rgb(0x1f, 0x6b, 0xff),
+    green: Color32::from_rgb(0x14, 0x91, 0x5f),
+    red: Color32::from_rgb(0xd9, 0x2d, 0x36),
+    orange: Color32::from_rgb(0xb8, 0x6e, 0x00),
 };
 
 pub fn pal(ctx: &egui::Context) -> Palette {
@@ -112,28 +112,31 @@ pub fn install_fonts(ctx: &egui::Context) {
     let dir = std::env::var("WINDIR").unwrap_or_else(|_| "C:\\Windows".into());
     let load = |file: &str| std::fs::read(format!("{dir}\\Fonts\\{file}")).ok();
 
+    // Geist leads; Segoe UI fills in whatever it has no glyph for.
+    let regular: &[u8] = include_bytes!("../../../assets/fonts/Geist-400.ttf");
+    let strong: &[u8] = include_bytes!("../../../assets/fonts/Geist-600.ttf");
+    for (name, bytes) in [("geist", regular), ("geist-semibold", strong)] {
+        fonts
+            .font_data
+            .insert(name.into(), egui::FontData::from_static(bytes));
+    }
+    let proportional = fonts.families.entry(FontFamily::Proportional).or_default();
+    proportional.insert(0, "geist".into());
     if let Some(bytes) = load("segoeui.ttf") {
         fonts
             .font_data
             .insert("ui".into(), egui::FontData::from_owned(bytes));
-        fonts
-            .families
-            .entry(FontFamily::Proportional)
-            .or_default()
-            .insert(0, "ui".into());
+        proportional.insert(1, "ui".into());
     }
-    let semi = load("seguisb.ttf").map(|b| ("ui-semibold", b));
-    if let Some((name, bytes)) = semi {
+    let mut family = vec!["geist-semibold".to_string()];
+    if let Some(bytes) = load("seguisb.ttf") {
         fonts
             .font_data
-            .insert(name.into(), egui::FontData::from_owned(bytes));
-        let mut family = vec![name.to_string()];
-        family.extend(fonts.families[&FontFamily::Proportional].clone());
-        fonts.families.insert(semibold(), family);
-    } else {
-        let fallback = fonts.families[&FontFamily::Proportional].clone();
-        fonts.families.insert(semibold(), fallback);
+            .insert("ui-semibold".into(), egui::FontData::from_owned(bytes));
+        family.push("ui-semibold".into());
     }
+    family.extend(fonts.families[&FontFamily::Proportional].clone());
+    fonts.families.insert(semibold(), family);
     let icon_bytes = load("SegoeIcons.ttf").or_else(|| load("segmdl2.ttf"));
     let has_icons = icon_bytes.is_some();
     if let Some(bytes) = icon_bytes {
@@ -162,7 +165,7 @@ pub fn apply(ctx: &egui::Context) {
 pub(crate) fn style(s: &mut egui::Style, p: Palette) {
     s.text_styles = [
         (TextStyle::Heading, FontId::new(26.0, semibold())),
-        (TextStyle::Body, FontId::new(14.0, FontFamily::Proportional)),
+        (TextStyle::Body, FontId::new(13.5, FontFamily::Proportional)),
         (
             TextStyle::Button,
             FontId::new(14.0, FontFamily::Proportional),
@@ -251,21 +254,13 @@ pub fn card_shadow(p: &Palette) -> egui::Shadow {
     }
 }
 
+/// White where it reaches 4.5:1 on the accent, black otherwise.
 pub fn on_accent(p: &Palette) -> Color32 {
-    let lin = |v: u8| {
-        let v = v as f32 / 255.0;
-        if v <= 0.03928 {
-            v / 12.92
-        } else {
-            ((v + 0.055) / 1.055).powf(2.4)
-        }
-    };
-    let a = p.accent;
-    let l = 0.2126 * lin(a.r()) + 0.7152 * lin(a.g()) + 0.0722 * lin(a.b());
-    if l > 0.42 {
-        Color32::from_rgb(0x14, 0x14, 0x16)
-    } else {
+    let a = [p.accent.r(), p.accent.g(), p.accent.b()];
+    if sc_core::logo::contrast(a, [255, 255, 255]) >= 4.5 {
         Color32::WHITE
+    } else {
+        Color32::BLACK
     }
 }
 
@@ -277,10 +272,10 @@ mod tests {
     fn text_on_accent_is_dark_for_light_accents_and_white_for_dark_ones() {
         let mut p = DARK;
         p.accent = Color32::from_rgb(0xff, 0xd6, 0x0a);
-        assert_eq!(on_accent(&p), Color32::from_rgb(0x14, 0x14, 0x16));
-        p.accent = Color32::from_rgb(0x0a, 0x84, 0xff);
+        assert_eq!(on_accent(&p), Color32::BLACK);
+        p.accent = Color32::from_rgb(0x1f, 0x6b, 0xff);
         assert_eq!(on_accent(&p), Color32::WHITE);
-        p.accent = Color32::from_rgb(0x8b, 0x5c, 0xf6);
+        p.accent = Color32::from_rgb(0x4c, 0x1d, 0x95);
         assert_eq!(on_accent(&p), Color32::WHITE);
     }
 
@@ -290,7 +285,7 @@ mod tests {
             let mut p = DARK;
             p.accent = crate::themes::parse_hex(hex).unwrap();
             let text = on_accent(&p);
-            assert!(text == Color32::WHITE || text == Color32::from_rgb(0x14, 0x14, 0x16));
+            assert!(text == Color32::WHITE || text == Color32::BLACK);
         }
     }
 }

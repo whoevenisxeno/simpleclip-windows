@@ -2,7 +2,7 @@ use crate::app::{ScApp, Screen, ToastKind};
 use crate::daemon::Link;
 use crate::theme::{self, icon, pal_ui};
 use crate::widgets;
-use egui::{pos2, vec2, Align, Align2, FontId, Layout, RichText, Sense, Shape, Stroke, Ui};
+use egui::{pos2, vec2, Align, Align2, FontId, Layout, RichText, Sense, Stroke, Ui};
 use sc_core::capture::CaptureState;
 use sc_core::ipc::{Request, Response, StatusReport};
 
@@ -22,7 +22,7 @@ fn offline(app: &mut ScApp, ui: &mut Ui) {
         ui.vertical_centered(|ui| {
             ui.label(
                 RichText::new("SimpleClip isn’t running")
-                    .font(FontId::new(20.0, theme::semibold()))
+                    .font(FontId::new(16.0, theme::semibold()))
                     .color(p.text),
             );
             ui.add_space(4.0);
@@ -40,51 +40,43 @@ fn offline(app: &mut ScApp, ui: &mut Ui) {
 }
 
 fn online(app: &mut ScApp, ui: &mut Ui, s: &StatusReport) {
-    let p = pal_ui(ui);
     let top = ui.cursor().top();
     let paused = s.state == CaptureState::Paused;
-    let secs = s.buffer_secs;
 
-    widgets::page_title(ui, if paused { "Paused" } else { "You’re covered" }, None);
-    ui.horizontal(|ui| {
-        ui.spacing_mut().item_spacing.x = 6.0;
-        ui.label(
-            RichText::new(if paused {
-                "Buffering is paused. Resume to keep recording."
-            } else {
-                "The last"
-            })
-            .color(p.text_2)
-            .size(14.0),
-        );
-        if !paused {
-            ui.label(
-                RichText::new(format!("{secs} seconds"))
-                    .color(p.text)
-                    .size(14.0),
-            );
-            ui.label(
-                RichText::new("are always ready. Press")
-                    .color(p.text_2)
-                    .size(14.0),
-            );
-            widgets::keycaps(ui, &app.cfg.hotkeys.save);
-            ui.label(RichText::new("to keep them.").color(p.text_2).size(14.0));
-        }
-    });
-    ui.add_space(16.0);
-
+    header(app, ui, paused);
     hero(app, ui, s, paused);
-    ui.add_space(14.0);
-    stats(app, ui, s);
-    ui.add_space(18.0);
+    ui.add_space(22.0);
+    specs(app, ui, s);
+    ui.add_space(22.0);
     recent(app, ui);
-    hints(app, ui);
     #[cfg(windows)]
     addon_buttons(app, ui);
     let used = ui.cursor().top() - top;
     ui.add_space(fold_gap(ui.clip_rect().height(), used));
     insights(app, ui);
+}
+
+fn header(app: &ScApp, ui: &mut Ui, paused: bool) {
+    let p = pal_ui(ui);
+    ui.horizontal(|ui| {
+        ui.label(
+            RichText::new(if paused { "Paused" } else { "You’re covered" })
+                .font(FontId::new(28.0, theme::semibold()))
+                .color(p.text),
+        );
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            if !paused && !app.cfg.hotkeys.save.is_empty() {
+                ui.label(
+                    RichText::new("saves from any game")
+                        .size(13.0)
+                        .color(p.text_2),
+                );
+                ui.add_space(4.0);
+                widgets::keycaps_rtl(ui, &app.cfg.hotkeys.save);
+            }
+        });
+    });
+    ui.add_space(14.0);
 }
 
 pub const PEEK: f32 = 84.0;
@@ -99,7 +91,7 @@ fn insights(app: &mut ScApp, ui: &mut Ui) {
     let head = ui.horizontal(|ui| {
         ui.label(
             RichText::new("Your stats")
-                .font(FontId::new(20.0, theme::semibold()))
+                .font(FontId::new(16.0, theme::semibold()))
                 .color(p.text),
         );
         if let Some(d) = st.since {
@@ -251,8 +243,8 @@ fn big_tile(ui: &mut Ui, w: f32, label: &str, value: &str, sub: &str) {
             ui.vertical(|ui| {
                 ui.spacing_mut().item_spacing.y = 2.0;
                 ui.label(
-                    RichText::new(label.to_uppercase())
-                        .font(FontId::new(10.5, theme::semibold()))
+                    RichText::new(label)
+                        .font(FontId::new(11.5, egui::FontFamily::Proportional))
                         .color(p.text_3),
                 );
                 ui.add(
@@ -279,8 +271,8 @@ fn panel(ui: &mut Ui, w: f32, title: &str, body: impl FnOnce(&mut Ui)) {
             ui.set_width(w - 32.0 - 2.0);
             ui.vertical(|ui| {
                 ui.label(
-                    RichText::new(title.to_uppercase())
-                        .font(FontId::new(10.5, theme::semibold()))
+                    RichText::new(title)
+                        .font(FontId::new(11.5, egui::FontFamily::Proportional))
                         .color(p.text_3),
                 );
                 ui.add_space(10.0);
@@ -421,120 +413,151 @@ fn games_chart(ui: &mut Ui, games: &[(String, usize)]) {
     }
 }
 
+/// The live screen, and the three things you can do with it.
 fn hero(app: &mut ScApp, ui: &mut Ui, s: &StatusReport, paused: bool) {
     let p = pal_ui(ui);
-    widgets::card(ui, |ui| {
-        ui.horizontal(|ui| {
-            ring(ui, s.buffer_fill, s.buffer_secs, paused);
-            ui.add_space(22.0);
-            ui.vertical(|ui| {
-                ui.add_space(14.0);
-                ui.label(
-                    RichText::new("Save what just happened")
-                        .font(FontId::new(20.0, theme::semibold()))
-                        .color(p.text),
-                );
-                ui.add_space(2.0);
-                widgets::secondary(
-                    ui,
-                    format!(
-                        "Saves the last {}s as an MP4 in your clips folder.",
-                        s.buffer_secs
-                    ),
-                );
-                ui.add_space(14.0);
-                ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = 10.0;
-                    if widgets::primary_button(ui, Some(icon::SAVE), "Save clip").clicked() {
-                        send(app, Request::Save { last_secs: None });
-                    }
-                    if widgets::quiet_button(ui, Some(icon::CAMERA), "Screenshot").clicked() {
-                        send(app, Request::Screenshot);
-                    }
-                    let (g, l, r) = if paused {
-                        (icon::PLAY, "Resume", Request::Resume)
-                    } else {
-                        (icon::PAUSE, "Pause", Request::Pause)
-                    };
-                    if widgets::quiet_button(ui, Some(g), l).clicked() {
-                        send(app, r);
-                    }
-                });
+    let total = ui.available_width();
+    let w = (total * 0.46).min(420.0).floor();
+    if !app.is_review() {
+        app.devices.ensure(&app.link);
+    }
+    // The frame takes the shape of the recorded screen.
+    let shape = recorded(app)
+        .filter(|m| m.width > 0)
+        .map_or(9.0 / 16.0, |m| m.height as f32 / m.width as f32)
+        .clamp(0.28, 0.75);
+    let h = (w * shape).round();
+    ui.horizontal_top(|ui| {
+        ui.spacing_mut().item_spacing.x = 34.0;
+        let (frame, _) = ui.allocate_exact_size(vec2(w, h), Sense::hover());
+        screen(app, ui, frame, paused);
+
+        ui.vertical(|ui| {
+            let ready = (s.buffer_fill.clamp(0.0, 1.0) * s.buffer_secs as f32).round() as u32;
+            ui.add_space(((h - 190.0) / 2.0).max(0.0));
+            ui.label(
+                RichText::new(crate::lengths::label(ready as f64))
+                    .font(FontId::new(76.0, theme::semibold()))
+                    .color(if paused { p.text_3 } else { p.text }),
+            );
+            let line = if paused {
+                "Nothing new is being kept. Resume to go on.".to_string()
+            } else if ready >= s.buffer_secs {
+                format!("The last {ready} seconds of your screen are ready to keep.")
+            } else {
+                format!("Filling up to {} seconds.", s.buffer_secs)
+            };
+            ui.add(egui::Label::new(RichText::new(line).size(13.0).color(p.text_2)).wrap());
+            ui.add_space(14.0);
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = vec2(10.0, 10.0);
+                use widgets::Tone;
+                if widgets::sized_button(ui, Tone::Primary, Some(icon::SAVE), "Save clip", 46.0)
+                    .clicked()
+                {
+                    send(app, Request::Save { last_secs: None });
+                }
+                if widgets::sized_button(ui, Tone::Quiet, Some(icon::CAMERA), "", 46.0)
+                    .on_hover_text("Take a screenshot")
+                    .clicked()
+                {
+                    send(app, Request::Screenshot);
+                }
+                let (g, l, r, tone) = if paused {
+                    (icon::PLAY, "Resume", Request::Resume, Tone::Strong)
+                } else {
+                    (icon::PAUSE, "Pause", Request::Pause, Tone::Quiet)
+                };
+                if widgets::sized_button(ui, tone, Some(g), l, 46.0).clicked() {
+                    send(app, r);
+                }
             });
         });
     });
 }
 
-fn ring(ui: &mut Ui, fill: f32, secs: u32, paused: bool) {
+fn recorded(app: &ScApp) -> Option<sc_core::capture::MonitorInfo> {
+    #[cfg(windows)]
+    {
+        crate::live::recorded(&app.devices.monitors, &app.cfg.capture.monitor_id).cloned()
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = app;
+        None
+    }
+}
+
+/// The recorded screen, live. While paused it holds the last picture.
+fn screen(app: &mut ScApp, ui: &mut Ui, rect: egui::Rect, paused: bool) {
     let p = pal_ui(ui);
-    let size = 148.0;
-    let (rect, _) = ui.allocate_exact_size(vec2(size, size), Sense::hover());
-    let c = rect.center();
-    let r = size / 2.0 - 16.0;
-    let w = 10.0;
-    let lit =
-        ui.ctx()
-            .animate_value_with_time(ui.id().with("ring-ticks"), fill.clamp(0.0, 1.0), 0.4);
-    for i in 0..60 {
-        let a = std::f32::consts::TAU * (i as f32 / 60.0) - std::f32::consts::FRAC_PI_2;
-        let long = i % 5 == 0;
-        let (r0, r1) = (
-            r + w / 2.0 + 5.0,
-            r + w / 2.0 + if long { 10.0 } else { 8.0 },
-        );
-        let on = (i as f32 / 60.0) < lit;
-        ui.painter().line_segment(
-            [
-                pos2(c.x + r0 * a.cos(), c.y + r0 * a.sin()),
-                pos2(c.x + r1 * a.cos(), c.y + r1 * a.sin()),
-            ],
-            Stroke::new(
-                1.4_f32,
-                if on {
-                    p.text_3
-                } else {
-                    p.text_3.linear_multiply(0.35)
-                },
-            ),
-        );
-    }
-    ui.painter().circle_stroke(c, r, Stroke::new(w, p.card_hi));
-    let color = if paused { p.orange } else { p.accent };
-    let t = ui
-        .ctx()
-        .animate_value_with_time(ui.id().with("ring"), fill.clamp(0.0, 1.0), 0.4);
-    if t > 0.003 {
-        let n = ((t * 120.0) as usize).max(2);
-        let start = -std::f32::consts::FRAC_PI_2;
-        let pts: Vec<_> = (0..=n)
-            .map(|i| {
-                let a = start + std::f32::consts::TAU * t * (i as f32 / n as f32);
-                pos2(c.x + r * a.cos(), c.y + r * a.sin())
-            })
-            .collect();
-        ui.painter().add(Shape::line(pts, Stroke::new(w, color)));
-        for a in [start, start + std::f32::consts::TAU * t] {
-            ui.painter()
-                .circle_filled(pos2(c.x + r * a.cos(), c.y + r * a.sin()), w / 2.0, color);
+    let round = egui::Rounding::same(theme::radius::TILE);
+    ui.painter().rect_filled(rect, round, p.card_hi);
+    let monitor = recorded(app);
+    #[cfg(windows)]
+    let tex = if app.is_review() {
+        // Screenshots must never carry the real screen: a sample clip stands in.
+        let sample = app.gallery.first_video();
+        sample.and_then(|path| app.thumbs.get(&path, false).cloned())
+    } else {
+        monitor.as_ref().and_then(|m| {
+            let hidden = ui.input(|i| i.viewport().minimized) == Some(true);
+            if paused || hidden || !ui.is_rect_visible(rect) {
+                crate::live::last(ui.ctx(), m)
+            } else {
+                let out_w = (rect.width() * ui.ctx().pixels_per_point()).round() as i32;
+                crate::live::picture(ui.ctx(), m, out_w)
+            }
+        })
+    };
+    #[cfg(not(windows))]
+    let tex: Option<egui::TextureHandle> = None;
+    match tex {
+        Some(tex) => {
+            egui::Image::new(egui::load::SizedTexture::new(tex.id(), rect.size()))
+                .rounding(round)
+                .tint(egui::Color32::from_gray(if paused { 110 } else { 255 }))
+                .paint_at(ui, rect);
         }
+        None => widgets::paint_mark(
+            ui.painter(),
+            egui::Rect::from_center_size(rect.center(), vec2(72.0, 72.0)),
+            widgets::logo_colors(&p),
+        ),
     }
-    ui.painter().text(
-        pos2(c.x, c.y - 7.0),
-        Align2::CENTER_CENTER,
-        format!("{secs}s"),
-        FontId::new(30.0, theme::semibold()),
-        p.text,
+    let which = match &monitor {
+        Some(m) if m.primary => ", main display".to_string(),
+        Some(m) => format!(", display {}", m.id),
+        None => String::new(),
+    };
+    let (dot, text) = if paused {
+        (p.orange, "Paused")
+    } else {
+        (p.red, "Live")
+    };
+    let galley = ui.painter().layout_no_wrap(
+        format!("{text}{which}"),
+        FontId::new(11.5, theme::semibold()),
+        egui::Color32::WHITE,
     );
-    ui.painter().text(
-        pos2(c.x, c.y + 18.0),
-        Align2::CENTER_CENTER,
-        format!("{:.0}% buffered", fill * 100.0),
-        FontId::new(12.0, egui::FontFamily::Proportional),
-        p.text_2,
+    let pill = egui::Rect::from_min_size(
+        rect.min + vec2(10.0, 10.0),
+        vec2(galley.size().x + 32.0, 22.0),
+    );
+    ui.painter()
+        .rect_filled(pill, 6.0, egui::Color32::from_black_alpha(220));
+    ui.painter()
+        .circle_filled(pos2(pill.left() + 13.0, pill.center().y), 4.0, dot);
+    ui.painter().galley(
+        pos2(pill.left() + 23.0, pill.center().y - galley.size().y / 2.0),
+        galley,
+        egui::Color32::WHITE,
     );
 }
 
-fn stats(app: &ScApp, ui: &mut Ui, s: &StatusReport) {
+/// What is being recorded, as one ruled strip.
+fn specs(app: &ScApp, ui: &mut Ui, s: &StatusReport) {
+    let p = pal_ui(ui);
     let enc = s
         .encoder
         .map(|e| match format!("{e:?}").as_str() {
@@ -550,7 +573,7 @@ fn stats(app: &ScApp, ui: &mut Ui, s: &StatusReport) {
         .as_ref()
         .map(|m| {
             format!(
-                "{}\u{00D7}{} \u{00B7} {} fps",
+                "{}\u{00D7}{} at {} fps",
                 m.width, m.height, app.cfg.capture.target_fps
             )
         })
@@ -559,12 +582,12 @@ fn stats(app: &ScApp, ui: &mut Ui, s: &StatusReport) {
         app.cfg.audio.desktop_enabled,
         cfg!(windows) && app.cfg.audio.mic_enabled,
     ) {
-        (true, true) => "System + mic",
+        (true, true) => "System and mic",
         (true, false) => "System sound",
         (false, true) => "Microphone",
         (false, false) => "Off",
     };
-    let tiles = [
+    let cells = [
         ("Encoder", enc),
         ("Display", display),
         ("Audio", audio.to_string()),
@@ -573,42 +596,39 @@ fn stats(app: &ScApp, ui: &mut Ui, s: &StatusReport) {
             format!("{} Mbps", app.cfg.encode.bitrate_kbps / 1000),
         ),
     ];
-    let gap = 12.0;
-    let w = ((ui.available_width() - gap * 3.0) / 4.0).floor();
-    ui.horizontal(|ui| {
-        ui.spacing_mut().item_spacing.x = gap;
-        for (label, value) in tiles {
-            tile(ui, w, label, &value);
+    let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 62.0), Sense::hover());
+    let line = Stroke::new(1.0_f32, p.line);
+    for y in [rect.top(), rect.bottom()] {
+        ui.painter()
+            .line_segment([pos2(rect.left(), y), pos2(rect.right(), y)], line);
+    }
+    let w = rect.width() / cells.len() as f32;
+    for (i, (label, value)) in cells.into_iter().enumerate() {
+        let x = rect.left() + w * i as f32;
+        if i > 0 {
+            ui.painter()
+                .line_segment([pos2(x, rect.top()), pos2(x, rect.bottom())], line);
         }
-    });
-}
-
-fn tile(ui: &mut Ui, w: f32, label: &str, value: &str) {
-    let p = pal_ui(ui);
-    egui::Frame::none()
-        .fill(p.card)
-        .rounding(egui::Rounding::same(theme::radius::TILE))
-        .stroke(Stroke::new(1.0_f32, p.line))
-        .inner_margin(egui::Margin::symmetric(14.0, 12.0))
-        .show(ui, |ui| {
-            ui.set_width(w - 28.0 - 2.0);
-            ui.vertical(|ui| {
-                ui.spacing_mut().item_spacing.y = 2.0;
-                ui.label(
-                    RichText::new(label.to_uppercase())
-                        .font(FontId::new(10.5, theme::semibold()))
-                        .color(p.text_3),
-                );
-                ui.add(
-                    egui::Label::new(
-                        RichText::new(value)
-                            .font(FontId::new(15.0, theme::semibold()))
-                            .color(p.text),
-                    )
-                    .truncate(),
-                );
-            });
-        });
+        let left = if i == 0 { x } else { x + 16.0 };
+        let cell = ui.painter().with_clip_rect(egui::Rect::from_min_max(
+            pos2(x, rect.top()),
+            pos2(x + w - 6.0, rect.bottom()),
+        ));
+        cell.text(
+            pos2(left, rect.top() + 21.0),
+            Align2::LEFT_CENTER,
+            label,
+            FontId::new(11.5, egui::FontFamily::Proportional),
+            p.text_3,
+        );
+        cell.text(
+            pos2(left, rect.top() + 41.0),
+            Align2::LEFT_CENTER,
+            value,
+            FontId::new(13.0, theme::semibold()),
+            p.text,
+        );
+    }
 }
 
 fn recent(app: &mut ScApp, ui: &mut Ui) {
@@ -617,13 +637,13 @@ fn recent(app: &mut ScApp, ui: &mut Ui) {
     ui.horizontal(|ui| {
         ui.label(
             RichText::new("Recent clips")
-                .font(FontId::new(20.0, theme::semibold()))
+                .font(FontId::new(16.0, theme::semibold()))
                 .color(p.text),
         );
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
             if ui
                 .add(
-                    egui::Label::new(RichText::new("See all").color(p.accent))
+                    egui::Label::new(RichText::new("See all").size(13.0).color(p.text_2))
                         .sense(Sense::click()),
                 )
                 .on_hover_cursor(egui::CursorIcon::PointingHand)
@@ -766,35 +786,6 @@ fn addon_buttons(app: &mut ScApp, ui: &mut Ui) {
     if let Some(h) = hit.and_then(|i| list.get(i)) {
         crate::screens::sheet::start_addon(app, h, None, ui.ctx());
     }
-}
-
-fn hints(app: &ScApp, ui: &mut Ui) {
-    let p = pal_ui(ui);
-    ui.add_space(24.0);
-    egui::Frame::none()
-        .fill(p.card)
-        .rounding(egui::Rounding::same(theme::radius::TILE))
-        .stroke(Stroke::new(1.0_f32, p.line))
-        .inner_margin(egui::Margin::symmetric(18.0, 12.0))
-        .show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            ui.horizontal_wrapped(|ui| {
-                ui.spacing_mut().item_spacing.x = 8.0;
-                let keys = [
-                    ("Save clip", &app.cfg.hotkeys.save),
-                    ("Screenshot", &app.cfg.hotkeys.screenshot),
-                    ("Open SimpleClip", &app.cfg.hotkeys.open),
-                ];
-                for (label, combo) in keys {
-                    if combo.is_empty() {
-                        continue;
-                    }
-                    ui.label(RichText::new(label).size(13.0).color(p.text_2));
-                    widgets::keycaps(ui, combo);
-                    ui.add_space(16.0);
-                }
-            });
-        });
 }
 
 #[cfg(test)]
