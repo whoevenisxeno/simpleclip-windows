@@ -175,6 +175,33 @@ pub fn video_files(app: &mut ScApp) -> Vec<(PathBuf, u64)> {
         .collect()
 }
 
+/// Space taken by what SimpleClip saved. Extra folders added to the library
+/// hold other things, so they are not counted.
+pub fn own_bytes(app: &mut ScApp) -> u64 {
+    let dirs = library_dirs(app);
+    app.gallery.refresh(&dirs, &app.library);
+    let save = &app.cfg.save;
+    let main = save.resolve_dir();
+    app.gallery
+        .clips
+        .iter()
+        .filter(|c| {
+            c.path.starts_with(&main)
+                || save
+                    .trim_directory
+                    .as_ref()
+                    .is_some_and(|d| c.path.starts_with(d))
+        })
+        .map(|c| c.bytes)
+        .sum()
+}
+
+/// Whether clips taking `used` bytes are past a limit of `warn_at_gb`, where
+/// zero means never warn.
+pub fn over_limit(used: u64, warn_at_gb: u32) -> bool {
+    warn_at_gb > 0 && used > u64::from(warn_at_gb) * 1_000_000_000
+}
+
 pub fn recent_clips(app: &mut ScApp, n: usize) -> Vec<Clip> {
     let dirs = library_dirs(app);
     app.gallery.refresh(&dirs, &app.library);
@@ -1568,6 +1595,13 @@ fn card(app: &mut ScApp, ui: &mut Ui, clip: &Clip, w: f32, by: GroupBy) {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn the_storage_warning_starts_past_the_limit_and_can_be_off() {
+        assert!(!super::over_limit(50_000_000_000, 50));
+        assert!(super::over_limit(50_000_000_001, 50));
+        assert!(!super::over_limit(u64::MAX, 0));
+    }
+
     use super::*;
 
     #[cfg(windows)]

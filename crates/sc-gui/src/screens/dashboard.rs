@@ -44,6 +44,7 @@ fn online(app: &mut ScApp, ui: &mut Ui, s: &StatusReport) {
     let paused = s.state == CaptureState::Paused;
 
     header(app, ui, paused, s.waiting);
+    storage_warning(app, ui);
     hero(app, ui, s, paused);
     ui.add_space(22.0);
     specs(app, ui, s);
@@ -79,6 +80,41 @@ fn header(app: &ScApp, ui: &mut Ui, paused: bool, waiting: bool) {
                 );
                 ui.add_space(4.0);
                 widgets::keycaps_rtl(ui, &app.cfg.hotkeys.save);
+            }
+        });
+    });
+    ui.add_space(14.0);
+}
+
+fn storage_warning(app: &mut ScApp, ui: &mut Ui) {
+    let limit = app.cfg.save.warn_at_gb;
+    let used = crate::screens::gallery::own_bytes(app);
+    // "Not now" lasts until the app is closed.
+    let hush = egui::Id::new("storage-warning-hushed");
+    let hushed = ui.data(|d| d.get_temp::<bool>(hush).unwrap_or(false));
+    if hushed || !crate::screens::gallery::over_limit(used, limit) {
+        return;
+    }
+    let p = pal_ui(ui);
+    widgets::card(ui, |ui| {
+        ui.label(
+            RichText::new(format!(
+                "Your clips take up {}, past your {limit} GB warning",
+                crate::screens::gallery::size_label(used)
+            ))
+            .font(FontId::new(15.0, theme::semibold()))
+            .color(p.text),
+        );
+        ui.add_space(8.0);
+        ui.horizontal(|ui| {
+            if widgets::quiet_button(ui, None, "Look through clips").clicked() {
+                app.goto(Screen::Gallery);
+            }
+            if widgets::quiet_button(ui, None, "Change the limit").clicked() {
+                crate::screens::settings::open_storage(app);
+            }
+            if widgets::quiet_button(ui, None, "Not now").clicked() {
+                ui.data_mut(|d| d.insert_temp(hush, true));
             }
         });
     });
