@@ -9,6 +9,8 @@ mod discord;
 mod games;
 #[cfg(target_os = "linux")]
 mod hypr;
+#[cfg_attr(not(windows), allow(dead_code))]
+mod idle;
 mod naming;
 mod notify;
 #[cfg(any(target_os = "linux", windows))]
@@ -93,6 +95,7 @@ fn main() -> Result<()> {
         win::set_autostart(daemon.config.read().unwrap().general.autostart);
         win::spawn_hotkey(daemon.clone());
         discord::spawn(daemon.clone());
+        idle::spawn(daemon.clone());
         addons::spawn(daemon.clone());
         let server_daemon = daemon.clone();
         std::thread::Builder::new()

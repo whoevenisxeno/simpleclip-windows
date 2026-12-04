@@ -28,6 +28,11 @@ impl PacketRing {
         }
     }
 
+    pub fn clear(&mut self) {
+        self.packets.clear();
+        self.bytes = 0;
+    }
+
     pub fn len(&self) -> usize {
         self.packets.len()
     }
@@ -63,6 +68,10 @@ impl PacketRing {
 
 impl PacketRing {
     pub fn push(&mut self, packet: EncodedPacket) {
+        // Video can only be played from a keyframe, so one has to lead.
+        if self.window_ns.is_some() && self.packets.is_empty() && !packet.keyframe {
+            return;
+        }
         self.bytes += packet.data.len();
         self.packets.push_back(packet);
         self.evict();
@@ -171,6 +180,17 @@ mod tests {
         let snap = ring.snapshot(2);
         let covered = snap.last().unwrap().timestamp.as_nanos() - snap[0].timestamp.as_nanos();
         assert!(covered >= 2_000_000_000);
+    }
+
+    #[test]
+    fn a_cleared_video_ring_waits_for_a_keyframe() {
+        let mut ring = PacketRing::lasting(1_000, 2);
+        ring.push(pkt(0, true, 10));
+        ring.clear();
+        ring.push(pkt(100, false, 10));
+        assert!(ring.is_empty());
+        ring.push(pkt(200, true, 10));
+        assert_eq!(ring.len(), 1);
     }
 
     #[test]

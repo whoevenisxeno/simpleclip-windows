@@ -147,6 +147,9 @@ fn main() -> Result<()> {
 
 fn print_status(s: &sc_core::ipc::StatusReport) {
     println!("state:     {:?}", s.state);
+    if s.waiting {
+        println!("waiting:   for a game");
+    }
     println!("recording: {}", s.recording);
     println!(
         "buffer:    {}s ({:.0}% full)",

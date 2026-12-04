@@ -124,6 +124,16 @@ pub fn detect(exe: &Path, fullscreen: bool) -> Option<String> {
     None
 }
 
+/// `detect`, plus the programs the user has named as games.
+pub fn game_of(exe: &Path, fullscreen: bool, extra: &[String]) -> Option<String> {
+    let file = exe.file_name()?.to_str()?;
+    if extra.iter().any(|e| e.eq_ignore_ascii_case(file)) {
+        let stem = exe.file_stem()?.to_str()?;
+        return detect(exe, true).or_else(|| Some(tidy(&stem.to_ascii_lowercase())));
+    }
+    detect(exe, fullscreen)
+}
+
 fn library_name(exe: &Path) -> Option<String> {
     let full = exe.to_str()?.replace('/', "\\");
     let lower = full.to_ascii_lowercase();
@@ -240,6 +250,16 @@ mod tests {
             assert!(detect(&p(exe), false).is_none(), "{exe}");
             assert!(detect(&p(exe), true).is_none(), "{exe} full screen");
         }
+    }
+
+    #[test]
+    fn programs_named_by_the_user_count_as_games() {
+        let exe = p(r"D:\Stuff\My_Game.exe");
+        assert!(game_of(&exe, false, &[]).is_none());
+        let named = ["my_game.EXE".to_string()];
+        assert_eq!(game_of(&exe, false, &named).as_deref(), Some("My Game"));
+        let browser = p(r"C:\Apps\firefox.exe");
+        assert!(game_of(&browser, false, &["firefox.exe".into()]).is_some());
     }
 
     #[test]

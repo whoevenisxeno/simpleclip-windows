@@ -152,7 +152,15 @@ unsafe fn stream_tb(oc: *mut ffi::AVFormatContext, idx: i32) -> ffi::AVRational 
 impl Mp4Muxer {
     pub fn write(&mut self, ep: &EncodedPacket) -> Result<()> {
         let tb = self.video_tb;
-        self.write_pkt(ep, 0, tb)
+        self.write_pkt(ep, 0, tb, 0)
+    }
+
+    /// Writes the last video frame, shown until `end_ns`. After a still screen
+    /// the sound runs on past it.
+    pub fn write_final(&mut self, ep: &EncodedPacket, end_ns: i64) -> Result<()> {
+        let tb = self.video_tb;
+        let hold_us = (end_ns - ep.timestamp.as_nanos()).max(0) / 1000;
+        self.write_pkt(ep, 0, tb, hold_us)
     }
 
     pub fn write_audio(&mut self, ep: &EncodedPacket) -> Result<()> {
@@ -161,12 +169,18 @@ impl Mp4Muxer {
 
     pub fn write_audio_track(&mut self, track: usize, ep: &EncodedPacket) -> Result<()> {
         if let Some(&(idx, tb)) = self.audio.get(track) {
-            return self.write_pkt(ep, idx, tb);
+            return self.write_pkt(ep, idx, tb, 0);
         }
         Ok(())
     }
 
-    fn write_pkt(&mut self, ep: &EncodedPacket, idx: i32, tb: ffi::AVRational) -> Result<()> {
+    fn write_pkt(
+        &mut self,
+        ep: &EncodedPacket,
+        idx: i32,
+        tb: ffi::AVRational,
+        hold_us: i64,
+    ) -> Result<()> {
         let base = *self.base_ns.get_or_insert(ep.timestamp.as_nanos());
         let pts_us = (ep.timestamp.as_nanos() - base) / 1000;
         unsafe {
@@ -182,6 +196,7 @@ impl Mp4Muxer {
             let ts = ffi::av_rescale_q(pts_us.max(0), IN_TB, tb);
             (*pkt).pts = ts;
             (*pkt).dts = ts;
+            (*pkt).duration = ffi::av_rescale_q(hold_us, IN_TB, tb);
             (*pkt).stream_index = idx;
             if ep.keyframe {
                 (*pkt).flags |= ffi::AV_PKT_FLAG_KEY;

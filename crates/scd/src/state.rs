@@ -3,6 +3,7 @@ use sc_core::config::Config;
 use sc_core::encode::EncoderKind;
 use sc_core::ipc::StatusReport;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 
 #[cfg(any(target_os = "linux", windows))]
@@ -15,6 +16,7 @@ pub struct Daemon {
     pub config: Arc<RwLock<Config>>,
     status: Arc<Mutex<Status>>,
     pipeline: Arc<Mutex<PipelineSlot>>,
+    waiting: Arc<AtomicBool>,
 }
 
 struct Status {
@@ -24,7 +26,10 @@ struct Status {
 
 impl Daemon {
     pub fn new(config: Config) -> Self {
+        // Resting from the start, until a game is seen.
+        let waiting = Arc::new(AtomicBool::new(cfg!(windows) && config.general.games_only));
         Self {
+            waiting,
             config: Arc::new(RwLock::new(config)),
             status: Arc::new(Mutex::new(Status {
                 state: CaptureState::Stopped,
@@ -74,6 +79,7 @@ impl Daemon {
             let cfg = self.config.read().unwrap().clone();
             match crate::pipeline::Pipeline::start(&cfg) {
                 Ok(p) => {
+                    p.set_idle(self.waiting());
                     *self.pipeline.lock().unwrap() = Some(p);
                     self.set_state(CaptureState::Active);
                     tracing::info!("capture pipeline started");
@@ -108,7 +114,13 @@ impl Daemon {
             let path = crate::naming::clip_path(&cfg, app.as_deref());
             let started = std::time::Instant::now();
             let ended = std::time::SystemTime::now();
-            let dur = p.save(secs, &path).map_err(|e| format!("{e:#}"))?;
+            let dur = p.save(secs, &path).map_err(|e| {
+                if self.waiting() {
+                    "nothing is recorded yet: SimpleClip is waiting for a game".to_string()
+                } else {
+                    format!("{e:#}")
+                }
+            })?;
             note_save(&path, ended, dur);
             #[cfg(windows)]
             crate::notify::clip_saved(
@@ -190,6 +202,25 @@ impl Daemon {
         let _ = paused;
     }
 
+    pub fn waiting(&self) -> bool {
+        self.waiting.load(Ordering::Relaxed)
+    }
+
+    pub fn set_waiting(&self, waiting: bool, game: Option<&str>) {
+        if self.waiting.swap(waiting, Ordering::Relaxed) == waiting {
+            return;
+        }
+        match game {
+            Some(game) => tracing::info!(game, "a game is open; recording"),
+            None if waiting => tracing::info!("no game is open; resting"),
+            None => tracing::info!("recording all the time again"),
+        }
+        #[cfg(any(target_os = "linux", windows))]
+        if let Some(p) = self.pipeline.lock().unwrap().as_ref() {
+            p.set_idle(waiting);
+        }
+    }
+
     pub fn capture_state(&self) -> CaptureState {
         self.status.lock().unwrap().state
     }
@@ -209,6 +240,7 @@ impl Daemon {
             encoder,
             drift_ms: 0.0,
             daemon_version: env!("CARGO_PKG_VERSION").to_string(),
+            waiting: self.waiting(),
         }
     }
 

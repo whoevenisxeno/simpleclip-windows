@@ -767,6 +767,7 @@ impl ScApp {
             Link::Connected(s) => {
                 use sc_core::capture::CaptureState::*;
                 let (c, w) = match s.state {
+                    Active if s.waiting => (p.orange, "Waiting for a game"),
                     Active => (p.red, "Recording"),
                     Paused => (p.orange, "Paused"),
                     NeedsConsent => (p.orange, "Needs permission"),
@@ -779,7 +780,7 @@ impl ScApp {
                 } else {
                     format!("{ready} of {} s ready", s.buffer_secs)
                 };
-                (c, w, sub, Some((fill, s.state == Active)))
+                (c, w, sub, Some((fill, s.state == Active && !s.waiting)))
             }
             Link::Disconnected => (p.text_3, "Not running", "Start from Home".to_string(), None),
         };

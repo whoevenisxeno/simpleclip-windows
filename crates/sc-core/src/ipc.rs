@@ -90,6 +90,9 @@ pub struct StatusReport {
     pub encoder: Option<EncoderKind>,
     pub drift_ms: f64,
     pub daemon_version: String,
+    /// Resting because only games are recorded and none is open.
+    #[serde(default)]
+    pub waiting: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

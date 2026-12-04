@@ -17,12 +17,35 @@ pub struct Pipeline {
     pub width: u32,
     pub height: u32,
     pub encoder: sc_core::encode::EncoderKind,
-    paused: Arc<AtomicBool>,
+    gate: Arc<Gate>,
     volumes: Arc<Volumes>,
     sync_ns: AtomicI64,
     _capture: sc_capture::CaptureHandle,
     _video: Vec<JoinHandle<()>>,
     _audio_encode: JoinHandle<()>,
+}
+
+/// Whether anything is being recorded right now.
+#[derive(Default)]
+struct Gate {
+    paused: AtomicBool,
+    idle: AtomicBool,
+    /// Goes up each time recording starts again after a rest.
+    run: AtomicU32,
+}
+
+impl Gate {
+    fn copy(&self) -> Self {
+        Self {
+            paused: AtomicBool::new(self.paused.load(Ordering::Relaxed)),
+            idle: AtomicBool::new(self.idle.load(Ordering::Relaxed)),
+            run: AtomicU32::new(self.run.load(Ordering::Relaxed)),
+        }
+    }
+
+    fn closed(&self) -> bool {
+        self.paused.load(Ordering::Relaxed) || self.idle.load(Ordering::Relaxed)
+    }
 }
 
 struct Volumes {
@@ -170,7 +193,7 @@ impl Pipeline {
         let (src_w, src_h) = (cap.width, cap.height);
         let (width, height) = output_size(src_w, src_h, cfg.encode.max_height);
         let scaling = (width, height) != (src_w, src_h);
-        let paused = Arc::new(AtomicBool::new(false));
+        let gate = Arc::new(Gate::default());
         let fps = cfg.capture.target_fps.max(1);
         let secs = cfg.buffer.replay_duration_secs as u64;
 
@@ -246,9 +269,9 @@ impl Pipeline {
         if card {
             let mut venc = venc.take().context("video encoder")?;
             let mut keep = Keeper::new(video_ring.clone());
-            let vpaused = paused.clone();
+            let vgate = gate.clone();
             cap.feed_card(width, height, move |frame| {
-                if vpaused.load(Ordering::Relaxed) {
+                if vgate.closed() {
                     return;
                 }
                 let t = std::time::Instant::now();
@@ -267,14 +290,14 @@ impl Pipeline {
             } else {
                 Some(Bgra2Nv12::new_scaled(src_w, src_h, width, height).context("converter")?)
             };
-            let vpaused = paused.clone();
+            let vgate = gate.clone();
             let (ntx, nrx) =
                 crossbeam_channel::bounded::<(sc_core::capture::FrameBuf, i64, usize)>(2);
             let convert = std::thread::Builder::new()
                 .name("sc-vconv".into())
                 .spawn(move || {
                     for frame in vrx.iter() {
-                        if vpaused.load(Ordering::Relaxed) {
+                        if vgate.closed() {
                             continue;
                         }
                         let ts = frame.timestamp.as_nanos();
@@ -324,10 +347,10 @@ impl Pipeline {
             desktop: AtomicU32::new(cfg.audio.desktop_volume),
             mic: AtomicU32::new(cfg.audio.mic_volume),
         });
-        let (tracks, apaused, avolumes) = (audio_tracks.clone(), paused.clone(), volumes.clone());
+        let (tracks, agate, avolumes) = (audio_tracks.clone(), gate.clone(), volumes.clone());
         let audio_encode = std::thread::Builder::new()
             .name("sc-aenc".into())
-            .spawn(move || audio_loop(arx, tracks, mode, apaused, avolumes))
+            .spawn(move || audio_loop(arx, tracks, mode, agate, avolumes))
             .context("audio encode thread")?;
 
         tracing::info!(
@@ -347,7 +370,7 @@ impl Pipeline {
             width,
             height,
             encoder: encoder_kind,
-            paused,
+            gate,
             volumes,
             sync_ns: AtomicI64::new(cfg.audio.sync_offset_ms as i64 * 1_000_000),
             _capture: cap,
@@ -361,15 +384,25 @@ fn audio_loop(
     rx: crossbeam_channel::Receiver<AudioBuffer>,
     tracks: Vec<Arc<AudioTrack>>,
     mode: AudioMode,
-    paused: Arc<AtomicBool>,
+    gate: Arc<Gate>,
     volumes: Arc<Volumes>,
 ) {
     let mut encoders: Vec<Option<AacEncoder>> = tracks.iter().map(|_| None).collect();
     let mut lanes: Vec<Track> = tracks.iter().map(|_| Track::default()).collect();
     let mut mixer = Mixer::default();
+    let mut run = 0;
     for mut buf in rx.iter() {
-        if buf.sample_rate == 0 || paused.load(Ordering::Relaxed) {
+        if buf.sample_rate == 0 || gate.closed() {
             continue;
+        }
+        // After a rest the sound starts over, rather than being padded with
+        // silence for however long that was.
+        let now = gate.run.load(Ordering::Relaxed);
+        if now != run {
+            run = now;
+            encoders.iter_mut().for_each(|e| *e = None);
+            lanes.iter_mut().for_each(|l| *l = Track::default());
+            mixer = Mixer::default();
         }
         apply_volume(&mut buf.samples, volumes.of(buf.role));
         match mode {
@@ -424,9 +457,23 @@ fn encode_into(track: &AudioTrack, enc: &mut Option<AacEncoder>, buf: &AudioBuff
     }
 }
 
+/// When the last frame should stop showing: where the sound ends, if that is a
+/// little later, as it is after a still screen.
+fn picture_end(last: &EncodedPacket, audio: &[Vec<EncodedPacket>]) -> i64 {
+    const MOST: i64 = 2_000_000_000;
+    let shown = last.timestamp.as_nanos();
+    audio
+        .iter()
+        .filter_map(|t| t.last())
+        .map(|p| p.timestamp.as_nanos())
+        .max()
+        .map_or(shown, |sound| sound.clamp(shown, shown + MOST))
+}
+
 fn merge_write(
     video: &[EncodedPacket],
     audio: &[Vec<EncodedPacket>],
+    end: i64,
     mux: &mut Mp4Muxer,
 ) -> Result<()> {
     let mut vi = 0usize;
@@ -446,7 +493,12 @@ fn merge_write(
                 ai[t] += 1;
             }
             (Some(v), _) => {
-                mux.write(v).context("write video packet")?;
+                if vi + 1 == video.len() && end > v.timestamp.as_nanos() {
+                    mux.write_final(v, end)
+                } else {
+                    mux.write(v)
+                }
+                .context("write video packet")?;
                 vi += 1;
             }
             (None, Some((t, _))) => {
@@ -490,9 +542,10 @@ fn write_clip(
         Mp4Muxer::with_audio_tracks(path, video_params, &params).context("open muxer")?
     };
     let tracks: Vec<Vec<EncodedPacket>> = audio.iter().map(|(_, p)| p.clone()).collect();
-    merge_write(video, &tracks, &mut mux)?;
+    let end = picture_end(last, &tracks);
+    merge_write(video, &tracks, end, &mut mux)?;
     mux.finish().context("finish mp4")?;
-    Ok((last.timestamp.as_nanos() - first.timestamp.as_nanos()) as f64 / 1_000_000_000.0)
+    Ok((end - first.timestamp.as_nanos()) as f64 / 1_000_000_000.0)
 }
 
 impl Pipeline {
@@ -528,7 +581,30 @@ impl Pipeline {
     }
 
     pub fn set_paused(&self, paused: bool) {
-        self.paused.store(paused, Ordering::Relaxed);
+        self.change_gate(|g| g.paused.store(paused, Ordering::Relaxed));
+    }
+
+    /// Rests the recorder while no game is open. What it already holds stays
+    /// saveable until recording starts again.
+    pub fn set_idle(&self, idle: bool) {
+        self.change_gate(|g| g.idle.store(idle, Ordering::Relaxed));
+    }
+
+    fn change_gate(&self, change: impl Fn(&Gate)) {
+        let was = self.gate.closed();
+        if was {
+            // Cleared before it opens, so no old footage leaves a hole in a clip.
+            let next = self.gate.copy();
+            change(&next);
+            if !next.closed() {
+                self.video_ring.lock().unwrap().clear();
+                for t in &self.audio_tracks {
+                    t.ring.lock().unwrap().clear();
+                }
+                self.gate.run.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+        change(&self.gate);
     }
 
     #[cfg(windows)]
