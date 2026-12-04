@@ -2,6 +2,11 @@
 
 Versions: a big update raises the first number, a minor update the middle one, and a bug fix the last one.
 
+## 8.3.0
+
+### Changed
+- The Discord status shows the new logo, with the C in the closest colour to your accent, and a grey one while paused. The line under the game now says how much is being kept, such as "Keeping the last 60 seconds".
+
 ## 8.2.0
 
 ### Added
