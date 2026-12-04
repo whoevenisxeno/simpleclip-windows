@@ -1,5 +1,10 @@
 # Clip sharing changelog
 
+## 2.6.0
+
+### Changed
+- Matches SimpleClip 8: black by default, white for what is selected, Geist type, and the new blue.
+
 ## 2.5.0
 
 ### Added

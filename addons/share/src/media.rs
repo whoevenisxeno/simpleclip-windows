@@ -65,14 +65,7 @@ impl Library {
     pub fn load() -> Self {
         let path = std::env::var_os("SC_LIBRARY")
             .map(PathBuf::from)
-            .or_else(|| {
-                std::env::var_os("APPDATA").map(|d| {
-                    PathBuf::from(d)
-                        .join("SimpleClip")
-                        .join("data")
-                        .join("library.json")
-                })
-            });
+            .or_else(|| crate::data::app_roaming().map(|d| d.join("data").join("library.json")));
         path.and_then(|p| std::fs::read_to_string(p).ok())
             .map(|t| Self::parse(&t))
             .unwrap_or_default()

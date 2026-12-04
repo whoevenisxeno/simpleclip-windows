@@ -154,6 +154,14 @@ impl Settings {
     }
 }
 
+/// SimpleClip's own roaming folder, which a test copy moves with `SC_HOME`.
+pub fn app_roaming() -> Option<PathBuf> {
+    if let Some(home) = std::env::var_os("SC_HOME") {
+        return Some(PathBuf::from(home).join("roaming").join("SimpleClip"));
+    }
+    std::env::var_os("APPDATA").map(|d| PathBuf::from(d).join("SimpleClip"))
+}
+
 pub fn dir() -> PathBuf {
     if let Some(p) = std::env::var_os("SC_SHARE_DATA") {
         return PathBuf::from(p);

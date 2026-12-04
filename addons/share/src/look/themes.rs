@@ -77,6 +77,11 @@ pub const THEMES: &[ThemeDef] = &[
     ThemeDef {
         id: "system",
         name: "SimpleClip",
+        pal: Some(DARK),
+    },
+    ThemeDef {
+        id: "auto",
+        name: "Auto",
         pal: None,
     },
     ThemeDef {
@@ -222,7 +227,7 @@ pub const THEMES: &[ThemeDef] = &[
 ];
 
 pub const ACCENTS: &[(&str, &str)] = &[
-    ("#0a84ff", "Blue"),
+    ("#1f6bff", "Blue"),
     ("#8b5cf6", "Purple"),
     ("#e84576", "Pink"),
     ("#ff453a", "Red"),

@@ -27,41 +27,31 @@ pub fn caption(ui: &mut Ui, text: &str) {
     let p = pal_ui(ui);
     ui.add_space(6.0);
     ui.label(
-        RichText::new(text.to_uppercase())
-            .font(FontId::new(12.0, theme::semibold()))
-            .color(p.text_2),
+        RichText::new(text)
+            .font(FontId::new(15.0, theme::semibold()))
+            .color(p.text),
     );
     ui.add_space(-2.0);
 }
 
 pub fn toggle(ui: &mut Ui, on: &mut bool) -> Response {
     let p = pal_ui(ui);
-    let (rect, mut resp) = ui.allocate_exact_size(vec2(51.0, 31.0), Sense::click());
+    let (rect, mut resp) = ui.allocate_exact_size(vec2(40.0, 23.0), Sense::click());
     if resp.clicked() {
         *on = !*on;
         resp.mark_changed();
     }
-    let t = ui.ctx().animate_bool_with_time(resp.id, *on, 0.2);
-    let off_col = if p.dark {
-        Color32::from_rgb(0x39, 0x39, 0x3d)
-    } else {
-        Color32::from_rgb(0xe3, 0xe3, 0xe8)
-    };
-    let track = mix(off_col, p.green, t);
+    let t = ui.ctx().animate_bool_with_time(resp.id, *on, 0.12);
+    let off = mix(p.card_hi, p.text, 0.12);
     let radius = rect.height() / 2.0;
     ui.painter()
-        .rect_filled(rect, Rounding::same(radius), track);
-    let knob_r = radius - 2.0;
+        .rect_filled(rect, Rounding::same(radius), mix(off, p.accent, t));
     let knob = pos2(
         egui::lerp((rect.left() + radius)..=(rect.right() - radius), t),
         rect.center().y,
     );
-    ui.painter().circle_filled(
-        knob + vec2(0.0, 1.5),
-        knob_r + 0.5,
-        Color32::from_black_alpha(34),
-    );
-    ui.painter().circle_filled(knob, knob_r, Color32::WHITE);
+    let knob_col = mix(Color32::WHITE, theme::on_accent(&p), t);
+    ui.painter().circle_filled(knob, radius - 3.0, knob_col);
     if resp.hovered() {
         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
     }
@@ -86,7 +76,12 @@ pub fn segmented<T: PartialEq + Copy>(ui: &mut Ui, value: &mut T, options: &[(T,
     let (rect, outer) = ui.allocate_exact_size(vec2(total, 32.0), Sense::hover());
     let base = outer.id;
     ui.painter()
-        .rect_filled(rect, Rounding::same(theme::radius::CONTROL), p.card_hi);
+        .rect_filled(rect, Rounding::same(theme::radius::CONTROL), p.card);
+    ui.painter().rect_stroke(
+        rect,
+        Rounding::same(theme::radius::CONTROL),
+        Stroke::new(1.0_f32, p.line),
+    );
     let mut starts = Vec::with_capacity(widths.len());
     let mut at = rect.left() + 2.0;
     for w in &widths {
@@ -100,18 +95,8 @@ pub fn segmented<T: PartialEq + Copy>(ui: &mut Ui, value: &mut T, options: &[(T,
             .ctx()
             .animate_value_with_time(id.with("w"), widths[i], 0.18);
         let seg = Rect::from_min_size(pos2(x, rect.top() + 2.0), vec2(w, 28.0));
-        let fill = if p.dark {
-            Color32::from_rgb(0x63, 0x63, 0x66)
-        } else {
-            Color32::WHITE
-        };
-        let r = Rounding::same(theme::radius::SMALL);
-        ui.painter().rect_filled(
-            seg.translate(vec2(0.0, 1.0)),
-            r,
-            Color32::from_black_alpha(if p.dark { 60 } else { 24 }),
-        );
-        ui.painter().rect_filled(seg, r, fill);
+        ui.painter()
+            .rect_filled(seg, Rounding::same(theme::radius::SMALL), p.text);
     }
     let mut x = rect.left() + 2.0;
     for ((val, label), w) in options.iter().zip(widths) {
@@ -123,7 +108,7 @@ pub fn segmented<T: PartialEq + Copy>(ui: &mut Ui, value: &mut T, options: &[(T,
             Align2::CENTER_CENTER,
             label,
             font.clone(),
-            if selected { p.text } else { p.text_2 },
+            if selected { p.bg } else { p.text_2 },
         );
         if resp.clicked() && !selected {
             *value = *val;
