@@ -2,6 +2,26 @@
 
 Versions: a big update raises the first number, a minor update the middle one, and a bug fix the last one.
 
+## 8.0.0
+
+### Changed
+- New look across the app: black by default, Geist type, white for the chosen option and your accent for the page you are on.
+- New logo: "SC" on three stepped frames, with no tile behind it. The C takes the accent colour, in the app, the tray and the taskbar.
+- Home shows a live picture of the screen being recorded and how much of it is ready to keep.
+- Clip details open as a panel beside your clips. Thumbnails show the clip length.
+- New setup guide, tray icons and save card.
+- The default theme is now black; "Auto" follows Windows light and dark.
+- Success and failure show a tick or a cross on the logo’s three frames, in messages, share windows and the save card.
+
+### Added
+- "Stack", a save sound made for SimpleClip: three rising notes. Choose it in Settings under Save card; the camera shutter is still the default.
+
+### Fixed
+- Clip names no longer jump when the pointer is over a clip.
+- Sliders are visible on the black theme.
+- The taskbar and tray icons keep both fading frames.
+- Placeholder text in boxes is faint again, and corner buttons and a few hints are no longer cut off.
+
 ## 7.9.0
 
 ### Added
