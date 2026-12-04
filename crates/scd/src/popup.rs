@@ -1,4 +1,5 @@
 use sc_core::config::{GeneralSettings, PopupPosition};
+use sc_core::logo;
 use sc_core::look::{look, Look};
 use std::sync::mpsc::{channel, Sender};
 use std::sync::{Mutex, OnceLock};
@@ -6,13 +7,11 @@ use std::time::{Duration, Instant};
 use windows::core::{w, PCWSTR};
 use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM};
 use windows::Win32::Graphics::Gdi::{
-    CreateCompatibleBitmap, CreateCompatibleDC, CreateDIBSection, CreateFontW, CreatePen,
-    CreateSolidBrush, DeleteDC, DeleteObject, DrawTextW, Ellipse, FillRect, GdiFlush, GetDC,
-    ReleaseDC, SelectObject, SetBkMode, SetBrushOrgEx, SetStretchBltMode, SetTextColor, StretchBlt,
+    CreateCompatibleDC, CreateDIBSection, CreateFontW, CreateSolidBrush, DeleteDC, DeleteObject,
+    DrawTextW, FillRect, GdiFlush, GetDC, ReleaseDC, SelectObject, SetBkMode, SetTextColor,
     AC_SRC_ALPHA, AC_SRC_OVER, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, BLENDFUNCTION,
-    CLEARTYPE_QUALITY, DIB_RGB_COLORS, DT_CALCRECT, DT_CENTER, DT_END_ELLIPSIS, DT_LEFT,
-    DT_NOPREFIX, DT_SINGLELINE, DT_VCENTER, FF_DONTCARE, FW_NORMAL, FW_SEMIBOLD, HALFTONE, HDC,
-    HGDIOBJ, PS_SOLID, SRCCOPY, TRANSPARENT,
+    CLEARTYPE_QUALITY, DIB_RGB_COLORS, DT_CALCRECT, DT_END_ELLIPSIS, DT_LEFT, DT_NOPREFIX,
+    DT_SINGLELINE, DT_VCENTER, FF_DONTCARE, FW_NORMAL, FW_SEMIBOLD, HDC, HGDIOBJ, TRANSPARENT,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Registry::{RegGetValueW, HKEY_CURRENT_USER, RRF_RT_REG_DWORD};
@@ -109,34 +108,6 @@ fn rgb(c: [u8; 3]) -> COLORREF {
 fn mix(a: [u8; 3], b: [u8; 3], t: f32) -> [u8; 3] {
     let f = |x: u8, y: u8| (x as f32 + (y as f32 - x as f32) * t).round() as u8;
     [f(a[0], b[0]), f(a[1], b[1]), f(a[2], b[2])]
-}
-
-fn luminance(c: [u8; 3]) -> f32 {
-    let lin = |v: u8| {
-        let v = v as f32 / 255.0;
-        if v <= 0.03928 {
-            v / 12.92
-        } else {
-            ((v + 0.055) / 1.055).powf(2.4)
-        }
-    };
-    0.2126 * lin(c[0]) + 0.7152 * lin(c[1]) + 0.0722 * lin(c[2])
-}
-
-fn on_color(c: [u8; 3]) -> [u8; 3] {
-    if luminance(c) > 0.42 {
-        [20, 20, 22]
-    } else {
-        [255, 255, 255]
-    }
-}
-
-fn kind_color(kind: Kind, l: &Look) -> [u8; 3] {
-    match kind {
-        Kind::Saved => l.green,
-        Kind::Error => l.red,
-        Kind::Info => l.accent,
-    }
 }
 
 fn system_dark() -> bool {
@@ -354,88 +325,6 @@ unsafe fn paint_card(popup: &Popup, look: &Look, s: f32, width: i32, height: i32
 
     let pad = (18.0 * s) as i32;
     let badge = (BADGE * s) as i32;
-    let color = kind_color(popup.kind, look);
-    let row_h = (30.0 * s) as i32;
-    let top = if popup.compact {
-        (height - badge) / 2
-    } else {
-        (16.0 * s) as i32 + (row_h - badge) / 2
-    };
-    let ss = 4;
-    let big = badge * ss;
-    let mem = CreateCompatibleDC(Some(hdc));
-    let bmp = CreateCompatibleBitmap(hdc, big, big);
-    let old_bmp = SelectObject(mem, HGDIOBJ(bmp.0));
-    let bg2 = CreateSolidBrush(rgb(look.card));
-    FillRect(
-        mem,
-        &RECT {
-            left: 0,
-            top: 0,
-            right: big,
-            bottom: big,
-        },
-        bg2,
-    );
-    let _ = DeleteObject(HGDIOBJ(bg2.0));
-    let fill = CreateSolidBrush(rgb(color));
-    let none = CreatePen(PS_SOLID, 0, rgb(color));
-    let ob = SelectObject(mem, HGDIOBJ(fill.0));
-    let op = SelectObject(mem, HGDIOBJ(none.0));
-    let _ = Ellipse(mem, 0, 0, big, big);
-    SelectObject(mem, ob);
-    SelectObject(mem, op);
-    let _ = DeleteObject(HGDIOBJ(fill.0));
-    let _ = DeleteObject(HGDIOBJ(none.0));
-
-    SetBkMode(mem, TRANSPARENT);
-    let big_font = font(
-        w!("Segoe UI Symbol"),
-        11.0 * ss as f32,
-        FW_SEMIBOLD.0 as i32,
-    );
-    let old_font = SelectObject(mem, HGDIOBJ(big_font.0));
-    SetTextColor(mem, rgb(on_color(color)));
-    let glyph = match popup.kind {
-        Kind::Saved => "\u{2713}",
-        Kind::Error => "\u{2715}",
-        Kind::Info => "\u{25B6}",
-    };
-    let mut g: Vec<u16> = glyph.encode_utf16().collect();
-    let mut gr = RECT {
-        left: 0,
-        top: 0,
-        right: big,
-        bottom: big,
-    };
-    DrawTextW(
-        mem,
-        &mut g,
-        &mut gr,
-        DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
-    );
-    SelectObject(mem, old_font);
-    let _ = DeleteObject(HGDIOBJ(big_font.0));
-
-    SetStretchBltMode(hdc, HALFTONE);
-    let _ = SetBrushOrgEx(hdc, 0, 0, None);
-    let _ = StretchBlt(
-        hdc,
-        pad,
-        top,
-        badge,
-        badge,
-        Some(mem),
-        0,
-        0,
-        big,
-        big,
-        SRCCOPY,
-    );
-    SelectObject(mem, old_bmp);
-    let _ = DeleteObject(HGDIOBJ(bmp.0));
-    let _ = DeleteDC(mem);
-
     let old = SelectObject(hdc, HGDIOBJ(title_font.0));
     let text_x = pad + badge + (14.0 * s) as i32;
     let first = mix(look.text, look.text_2, 0.35);
@@ -499,6 +388,41 @@ unsafe fn paint_card(popup: &Popup, look: &Look, s: f32, width: i32, height: i32
     let _ = DeleteObject(HGDIOBJ(title_font.0));
     let _ = DeleteObject(HGDIOBJ(body_font.0));
     surface.read()
+}
+
+/// The logo where the badge goes: a tick once something was saved, a cross
+/// when it was not.
+fn draw_mark(card: &mut [u8], popup: &Popup, look: &Look, s: f32, width: i32, height: i32) {
+    let size = ((BADGE + 6.0) * s) as i32;
+    let badge = (BADGE * s) as i32;
+    let left = (18.0 * s) as i32 - (size - badge) / 2;
+    let top = if popup.compact {
+        (height - size) / 2
+    } else {
+        (16.0 * s) as i32 + ((30.0 * s) as i32 - size) / 2
+    };
+    let glyph = match popup.kind {
+        Kind::Saved => logo::Glyph::Tick,
+        Kind::Error => logo::Glyph::Cross,
+        Kind::Info => logo::Glyph::Letters,
+    };
+    let colors = logo::for_glyph(glyph, logo::themed(look.accent, look.dark));
+    let mark = match glyph {
+        logo::Glyph::Letters => logo::render(size as u32, &colors),
+        _ => logo::render_glyph(size as u32, &colors, glyph),
+    };
+    for (i, px) in mark.chunks(4).enumerate() {
+        let (x, y) = (left + i as i32 % size, top + i as i32 / size);
+        if x < 0 || y < 0 || x >= width || y >= height {
+            continue;
+        }
+        let at = ((y * width + x) * 4) as usize;
+        let a = px[3] as u32;
+        // The card is stored blue first.
+        for (k, v) in [px[2], px[1], px[0]].into_iter().enumerate() {
+            card[at + k] = ((v as u32 * a + card[at + k] as u32 * (255 - a)) / 255) as u8;
+        }
+    }
 }
 
 unsafe fn present(hwnd: HWND, surface: &Surface, x: i32, y: i32, alpha: u8) {
@@ -566,7 +490,8 @@ unsafe fn run_one(
         PopupPosition::Center => (0, travel / 2),
     };
 
-    let card = paint_card(popup, &look, s, cw, ch);
+    let mut card = paint_card(popup, &look, s, cw, ch);
+    draw_mark(&mut card, popup, &look, s, cw, ch);
     let pixels = composite(&card, cw, ch, shadow, &look, s);
     let Some(surface) = Surface::new(w, h, Some(&pixels)) else {
         return;
@@ -647,4 +572,40 @@ fn restash(next: Popup) -> bool {
 
 unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     DefWindowProcW(hwnd, msg, wp, lp)
+}
+
+#[cfg(test)]
+mod card_pictures {
+    use super::*;
+
+    /// Writes the cards as raw BGRA when SC_CARD_DUMP names a folder.
+    #[test]
+    fn dump() {
+        let Some(dir) = std::env::var_os("SC_CARD_DUMP").map(std::path::PathBuf::from) else {
+            return;
+        };
+        let look = look("system", None, true);
+        let saved = Popup {
+            kind: Kind::Saved,
+            title: "Clip saved".into(),
+            lines: vec!["sc-apex.mp4".into(), "45 s, 11 MB".into()],
+            compact: false,
+        };
+        let line = Popup {
+            compact: true,
+            ..saved.clone()
+        };
+        let failed = Popup {
+            kind: Kind::Error,
+            title: "Couldn't save the clip".into(),
+            lines: vec!["The disk is full.".into()],
+            ..saved.clone()
+        };
+        for (name, popup) in [("detailed", saved), ("minimal", line), ("failed", failed)] {
+            let (w, h) = size_of(&popup, 1.0);
+            let mut card = unsafe { paint_card(&popup, &look, 1.0, w, h) };
+            draw_mark(&mut card, &popup, &look, 1.0, w, h);
+            std::fs::write(dir.join(format!("{name}-{w}x{h}.bgra")), card).unwrap();
+        }
+    }
 }

@@ -1,5 +1,7 @@
 use crate::state::Daemon;
 use sc_core::capture::CaptureState;
+use sc_core::logo;
+use sc_core::look::look;
 use std::path::PathBuf;
 use std::process::Command;
 use std::time::Duration;
@@ -407,6 +409,7 @@ pub fn init_dpi() {
 }
 
 static SAVE_WAV: &[u8] = include_bytes!("../../../assets/sounds/save.wav");
+static STACK_WAV: &[u8] = include_bytes!("../../../assets/sounds/stack.wav");
 static UPDATE_WAV: &[u8] = include_bytes!("../../../assets/sounds/update.wav");
 
 pub fn play_update_sound() {
@@ -475,8 +478,12 @@ pub fn play_save_sound(g: &sc_core::config::GeneralSettings) {
                 return;
             }
         }
+        let built_in = match g.save_sound_style {
+            sc_core::config::SaveSound::Shutter => SAVE_WAV,
+            sc_core::config::SaveSound::Stack => STACK_WAV,
+        };
         let _ = PlaySoundW(
-            windows::core::PCWSTR(SAVE_WAV.as_ptr() as *const u16),
+            windows::core::PCWSTR(built_in.as_ptr() as *const u16),
             None,
             SND_MEMORY | SND_ASYNC | SND_NODEFAULT,
         );
@@ -512,21 +519,19 @@ pub fn set_autostart(on: bool) {
     }
 }
 
-fn tray_icon_image(active: bool) -> tray_icon::Icon {
+/// Drawn on the spot so that it carries the current accent.
+fn tray_icon_image(accent: [u8; 3], active: bool) -> tray_icon::Icon {
     const N: u32 = 32;
-    static LOGO: &[u8] = include_bytes!("../../../assets/tray-32.rgba");
-    let mut px = LOGO.to_vec();
+    let mut colors = logo::system(accent);
     if !active {
-        for i in (0..px.len()).step_by(4) {
-            let grey =
-                (px[i] as f32 * 0.30 + px[i + 1] as f32 * 0.59 + px[i + 2] as f32 * 0.11) as u8;
-            px[i] = grey;
-            px[i + 1] = grey;
-            px[i + 2] = grey;
-            px[i + 3] = (px[i + 3] as f32 * 0.7) as u8;
-        }
+        colors = logo::paused(colors);
     }
-    tray_icon::Icon::from_rgba(px, N, N).expect("valid icon")
+    tray_icon::Icon::from_rgba(logo::render(N, &colors), N, N).expect("valid icon")
+}
+
+fn accent_of(daemon: &Daemon) -> [u8; 3] {
+    let g = &daemon.config.read().unwrap().general;
+    look(&g.theme, g.accent.as_deref(), true).accent
 }
 
 fn raise_gui() -> bool {
@@ -613,7 +618,7 @@ pub fn run_tray(daemon: Daemon) {
         .with_menu(Box::new(menu))
         .with_menu_on_left_click(false)
         .with_tooltip("SimpleClip - buffering")
-        .with_icon(tray_icon_image(true))
+        .with_icon(tray_icon_image(accent_of(&daemon), true))
         .build()
         .expect("tray icon");
 
@@ -666,6 +671,7 @@ pub fn run_tray(daemon: Daemon) {
 
     let mut msg = MSG::default();
     let mut shown_paused = false;
+    let mut shown_accent = accent_of(&daemon);
     loop {
         while unsafe { PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE) }.as_bool() {
             if msg.message == windows::Win32::UI::WindowsAndMessaging::WM_QUIT {
@@ -677,9 +683,11 @@ pub fn run_tray(daemon: Daemon) {
             }
         }
         let paused = daemon.capture_state() == CaptureState::Paused;
-        if paused != shown_paused {
+        let accent = accent_of(&daemon);
+        if paused != shown_paused || accent != shown_accent {
             shown_paused = paused;
-            let _ = tray.set_icon(Some(tray_icon_image(!paused)));
+            shown_accent = accent;
+            let _ = tray.set_icon(Some(tray_icon_image(accent, !paused)));
             let _ = tray.set_tooltip(Some(if paused {
                 "SimpleClip - paused"
             } else {
