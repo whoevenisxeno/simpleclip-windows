@@ -10,6 +10,16 @@ pub enum Container {
     Mkv,
 }
 
+/// The built-in sounds for a saved clip.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum SaveSound {
+    #[default]
+    Shutter,
+    /// SimpleClip's own: three rising notes, one for each frame of the logo.
+    Stack,
+}
+
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum PopupStyle {
@@ -216,6 +226,7 @@ pub struct GeneralSettings {
     pub save_sound: bool,
     pub update_sound: bool,
     pub save_sound_file: Option<PathBuf>,
+    pub save_sound_style: SaveSound,
     pub popup_style: PopupStyle,
     pub popup_position: PopupPosition,
     pub popup_animation: bool,
@@ -407,6 +418,7 @@ impl Default for GeneralSettings {
             save_sound: true,
             update_sound: true,
             save_sound_file: None,
+            save_sound_style: SaveSound::Shutter,
             popup_style: PopupStyle::Detailed,
             popup_position: PopupPosition::TopRight,
             popup_animation: true,
