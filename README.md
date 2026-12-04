@@ -119,7 +119,7 @@ accent colour on top: the buttons, the sidebar and the C in the logo follow it.
 | | |
 |---|---|
 | **Hardware encoding** | NVENC, AMF or QuickSync, then software x264, then Media Foundation. The first that works. |
-| **Light on your PC** | On AMD and NVIDIA cards the picture never leaves the graphics card. HEVC makes clips smaller still. |
+| **Light on your PC** | On AMD and NVIDIA cards the picture never leaves the graphics card. HEVC makes clips smaller still. A still screen is barely encoded, and it can record only while a game is open. |
 | **Audio** | Game and app sound plus an optional microphone, mixed or on its own track, with a sound timing control. |
 | **Hotkeys** | <kbd>Alt</kbd>+<kbd>F10</kbd> save, <kbd>Alt</kbd>+<kbd>F9</kbd> screenshot, <kbd>Alt</kbd>+<kbd>F8</kbd> open or minimise. Any key works, the backtick included. |
 | **Frame rates** | 30, 60, 120, 144, 165 and 240. |
@@ -299,6 +299,10 @@ Recording cost on one AMD test PC, 1280x800 at 60 fps, measured on the backgroun
 | 8.1.0, HEVC | 1.6% | 97 MB |
 
 The video encoder on the graphics card does the same work in all three (about 8%).
+
+While the screen is not changing it is encoded only twice a second, so on a still desktop the
+video encoder is close to idle. With **Record only while a game is open** (Settings, Capture)
+it rests entirely until a game starts.
 
 </details>
 
