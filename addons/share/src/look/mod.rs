@@ -4,18 +4,13 @@ pub mod theme;
 pub mod themes;
 pub mod widgets;
 
-use std::path::PathBuf;
-
 /// The theme and accent from SimpleClip's settings. Read only.
 pub fn app_choice() -> (String, Option<String>) {
     if let Ok(theme) = std::env::var("SC_SHARE_THEME") {
         return (theme, None);
     }
-    let text = std::env::var_os("APPDATA")
-        .map(PathBuf::from)
-        .and_then(|d| {
-            std::fs::read_to_string(d.join("SimpleClip").join("config").join("config.toml")).ok()
-        })
+    let text = crate::data::app_roaming()
+        .and_then(|d| std::fs::read_to_string(d.join("config").join("config.toml")).ok())
         .unwrap_or_default();
     parse(&text)
 }
