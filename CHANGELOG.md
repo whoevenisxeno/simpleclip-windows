@@ -2,6 +2,20 @@
 
 Versions: a big update raises the first number, a minor update the middle one, and a bug fix the last one.
 
+## 8.1.0
+
+### Added
+- HEVC recording. Choose it under Settings > Video format. Clips and the replay buffer come out about a third smaller or more. H.264 stays the default because it plays everywhere.
+
+### Changed
+- Recording is far lighter. On AMD and NVIDIA cards the picture now stays on the graphics card from the screen to the encoder, scaling included. On the test PC (AMD) the recorder went from 28.5% of one processor core to 1.5% at native size, and used about 40 MB less memory.
+- Windows is only asked for as many screen frames as are recorded, so a fast monitor no longer costs extra.
+- Tabs, filter chips and the second main button follow your accent colour (or the theme's own) instead of white.
+- The "Lower CPU use" switch is now "Record on the graphics card".
+
+### Fixed
+- The ready time on Home was worked out from memory used, so it read low. It now counts seconds, and video older than your replay length is let go at once.
+
 ## 8.0.1
 
 ### Fixed
