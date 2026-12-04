@@ -2,6 +2,18 @@
 
 Versions: a big update raises the first number, a minor update the middle one, and a bug fix the last one.
 
+## 8.2.0
+
+### Added
+- Record only while a game is open, under Settings > Capture (off by default). On the desktop the video encoder rests. Alt-tabbing out of a game keeps recording until the game closes, and what was recorded can still be saved until the next game starts. If a game isn't recognised, add its program in the same place.
+
+### Changed
+- While the screen is not changing, it is only encoded twice a second instead of at the full frame rate. In a game, where it changes all the time, nothing is different.
+- After a pause, recording starts fresh, so a clip can't contain a jump across the time you were paused.
+
+### Fixed
+- Resuming after a long pause could use a great deal of memory for a moment, filling the sound with silence for the whole pause.
+
 ## 8.1.0
 
 ### Added
