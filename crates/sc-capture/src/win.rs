@@ -34,6 +34,8 @@ enum Keep {
 #[derive(Default)]
 struct Slot {
     keep: Keep,
+    /// Counts the pictures Windows has delivered, which it only does on change.
+    serial: u64,
     data: Vec<u8>,
     width: u32,
     height: u32,
@@ -97,6 +99,7 @@ impl GraphicsCaptureApiHandler for Grabber {
         s.height = h;
         s.stride = w * 4;
         s.has_frame = true;
+        s.serial += 1;
         Ok(())
     }
 }
@@ -206,8 +209,9 @@ impl CaptureHandle {
                 .name("sc-venc".into())
                 .spawn(move || {
                     let mut warned = false;
+                    let mut changes = Changes::new(fps);
                     ticks(&stop, fps, || {
-                        if !same_size(&slot, width, height, &mut warned) {
+                        if !same_size(&slot, width, height, &mut warned) || !changes.due(&slot) {
                             return;
                         }
                         sink(&mut GpuFrame {
@@ -422,6 +426,45 @@ fn ticks(stop: &AtomicBool, fps: u32, mut tick: impl FnMut()) {
     }
 }
 
+/// A still screen is only encoded this often.
+const STILL_EVERY: Duration = Duration::from_millis(500);
+
+/// Decides whether a tick of the clock has anything worth encoding.
+struct Changes {
+    seen: u64,
+    sent: Option<Instant>,
+    still_every: Duration,
+}
+
+impl Changes {
+    fn new(fps: u32) -> Self {
+        Self {
+            seen: 0,
+            sent: None,
+            // Half a period early, so the tick it falls on is not missed.
+            still_every: STILL_EVERY
+                .saturating_sub(Duration::from_nanos(500_000_000 / u64::from(fps.max(1)))),
+        }
+    }
+
+    fn due(&mut self, slot: &Mutex<Slot>) -> bool {
+        let serial = slot.lock().unwrap().serial;
+        self.take(serial, Instant::now())
+    }
+
+    fn take(&mut self, serial: u64, now: Instant) -> bool {
+        let changed = serial != self.seen;
+        let stale = self
+            .sent
+            .is_none_or(|at| now.duration_since(at) >= self.still_every);
+        if changed || stale {
+            self.seen = serial;
+            self.sent = Some(now);
+        }
+        changed || stale
+    }
+}
+
 fn same_size(slot: &Mutex<Slot>, width: u32, height: u32, warned: &mut bool) -> bool {
     let s = slot.lock().unwrap();
     let same = s.width & !1 == width && s.height & !1 == height;
@@ -449,9 +492,10 @@ fn pace_memory(
 ) {
     let pool = FramePool::new(1);
     let mut warned = false;
+    let mut changes = Changes::new(fps);
     let (mut sent, mut dropped, mut report) = (0u32, 0u32, Instant::now());
     ticks(&stop, fps, || {
-        if !same_size(&slot, width, height, &mut warned) {
+        if !same_size(&slot, width, height, &mut warned) || !changes.due(&slot) {
             return;
         }
         let frame = {
@@ -760,6 +804,26 @@ mod tests {
     use super::*;
 
     const R: u64 = RATE as u64;
+
+    #[test]
+    fn a_still_screen_is_encoded_twice_a_second() {
+        let start = Instant::now();
+        let mut c = Changes::new(60);
+        let sent = (0..600u64)
+            .filter(|i| c.take(1, start + Duration::from_nanos(i * 16_666_667)))
+            .count();
+        assert!((20..=22).contains(&sent), "{sent}");
+    }
+
+    #[test]
+    fn a_moving_screen_is_encoded_every_tick() {
+        let start = Instant::now();
+        let mut c = Changes::new(60);
+        let sent = (0..600u64)
+            .filter(|i| c.take(i + 1, start + Duration::from_nanos(i * 16_666_667)))
+            .count();
+        assert_eq!(sent, 600);
+    }
 
     #[test]
     fn a_steady_stream_needs_no_correction() {
