@@ -1,11 +1,15 @@
+use crate::gpu::{self, Scaler};
 use crate::{Error, Options, Result};
 use sc_core::audio::{AudioBuffer, AudioDevice, AudioRole};
 use sc_core::capture::{FramePool, MonitorInfo, PixelFormat, VideoFrame};
 use sc_core::time::Timestamp;
+use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
+use windows::core::Interface;
+use windows::Win32::Graphics::Direct3D11::{ID3D11Device, ID3D11DeviceContext, ID3D11Texture2D};
 use windows_capture::capture::{CaptureControl, Context, GraphicsCaptureApiHandler};
 use windows_capture::frame::Frame;
 use windows_capture::graphics_capture_api::InternalCaptureControl;
@@ -17,14 +21,31 @@ use windows_capture::settings::{
 
 type BoxErr = Box<dyn std::error::Error + Send + Sync>;
 
+/// Where frames are kept. Until the encoder is chosen both copies are made,
+/// because a still screen may send nothing more for a long while.
+#[derive(Clone, Copy, PartialEq, Default)]
+enum Keep {
+    #[default]
+    Both,
+    Memory,
+    Card,
+}
+
 #[derive(Default)]
 struct Slot {
+    keep: Keep,
     data: Vec<u8>,
     width: u32,
     height: u32,
     stride: u32,
     has_frame: bool,
+    device: Option<ID3D11Device>,
+    context: Option<ID3D11DeviceContext>,
+    texture: Option<ID3D11Texture2D>,
 }
+
+// The device is switched to multithread protected before anything shares it.
+unsafe impl Send for Slot {}
 
 struct Grabber {
     slot: Arc<Mutex<Slot>>,
@@ -36,6 +57,12 @@ impl GraphicsCaptureApiHandler for Grabber {
     type Error = BoxErr;
 
     fn new(ctx: Context<Self::Flags>) -> std::result::Result<Self, Self::Error> {
+        gpu::share_between_threads(&ctx.device_context);
+        {
+            let mut s = ctx.flags.lock().unwrap();
+            s.device = Some(ctx.device.clone());
+            s.context = Some(ctx.device_context.clone());
+        }
         Ok(Self {
             slot: ctx.flags,
             scratch: Vec::new(),
@@ -47,12 +74,25 @@ impl GraphicsCaptureApiHandler for Grabber {
         frame: &mut Frame,
         _control: InternalCaptureControl,
     ) -> std::result::Result<(), Self::Error> {
-        let fb = frame.buffer()?;
-        let (w, h) = (fb.width(), fb.height());
-        let bytes = fb.as_nopadding_buffer(&mut self.scratch);
+        let (w, h) = (frame.width(), frame.height());
+        let keep = self.slot.lock().unwrap().keep;
+        if keep != Keep::Card {
+            let fb = frame.buffer()?;
+            let bytes = fb.as_nopadding_buffer(&mut self.scratch);
+            let mut s = self.slot.lock().unwrap();
+            s.data.clear();
+            s.data.extend_from_slice(bytes);
+        }
         let mut s = self.slot.lock().unwrap();
-        s.data.clear();
-        s.data.extend_from_slice(bytes);
+        if keep != Keep::Memory {
+            if s.texture.is_none() || s.width != w || s.height != h {
+                let device = s.device.as_ref().ok_or("no graphics device")?;
+                s.texture = Some(gpu::spare_texture(device, frame.desc())?);
+            }
+            if let (Some(context), Some(texture)) = (&s.context, &s.texture) {
+                unsafe { context.CopyResource(texture, frame.as_raw_texture()) };
+            }
+        }
         s.width = w;
         s.height = h;
         s.stride = w * 4;
@@ -66,6 +106,8 @@ type Control = CaptureControl<Grabber, BoxErr>;
 pub struct CaptureHandle {
     pub width: u32,
     pub height: u32,
+    fps: u32,
+    epoch: Instant,
     stop: Arc<AtomicBool>,
     slot: Arc<Mutex<Slot>>,
     control: Option<Control>,
@@ -73,20 +115,141 @@ pub struct CaptureHandle {
     audio: Vec<JoinHandle<()>>,
 }
 
+/// One tick of the recording clock while frames stay on the graphics card.
+pub struct GpuFrame<'a> {
+    pub timestamp_ns: i64,
+    slot: &'a Mutex<Slot>,
+    scaler: &'a mut Scaler,
+}
+
+impl GpuFrame<'_> {
+    /// Converts and scales the newest screen picture into `texture`, an NV12
+    /// `ID3D11Texture2D` on the capture's device.
+    pub fn draw(&mut self, texture: *mut c_void, slice: usize) -> bool {
+        let s = self.slot.lock().unwrap();
+        let Some(source) = &s.texture else {
+            return false;
+        };
+        let Some(target) = (unsafe { ID3D11Texture2D::from_raw_borrowed(&texture) }) else {
+            return false;
+        };
+        match self.scaler.draw(source, target, slice as u32) {
+            Ok(()) => true,
+            Err(e) => {
+                tracing::debug!(error = %e, "drawing the frame on the card failed");
+                false
+            }
+        }
+    }
+}
+
 impl CaptureHandle {
+    /// The capture's `ID3D11Device`, for an encoder that shares it.
+    pub fn d3d_device(&self) -> Option<*mut c_void> {
+        self.slot
+            .lock()
+            .unwrap()
+            .device
+            .as_ref()
+            .map(Interface::as_raw)
+    }
+
+    /// Sends frames in ordinary memory at the recording rate.
+    pub fn feed_memory(&mut self, frames: crossbeam_channel::Sender<VideoFrame>) -> Result<()> {
+        {
+            let mut s = self.slot.lock().unwrap();
+            s.keep = Keep::Memory;
+            s.texture = None;
+        }
+        let (slot, stop) = (self.slot.clone(), self.stop.clone());
+        let (epoch, fps, width, height) = (self.epoch, self.fps, self.width, self.height);
+        self.pacer = Some(
+            std::thread::Builder::new()
+                .name("sc-capture-pacer".into())
+                .spawn(move || pace_memory(slot, frames, stop, epoch, fps, width, height))
+                .map_err(werr)?,
+        );
+        Ok(())
+    }
+
+    /// Calls `sink` at the recording rate with a frame it can draw at
+    /// `out_width` by `out_height`. Nothing is copied into ordinary memory.
+    pub fn feed_card(
+        &mut self,
+        out_width: u32,
+        out_height: u32,
+        mut sink: impl FnMut(&mut GpuFrame) + Send + 'static,
+    ) -> Result<()> {
+        let mut scaler = {
+            let s = self.slot.lock().unwrap();
+            let (Some(device), Some(context)) = (&s.device, &s.context) else {
+                return Err(werr("no graphics device"));
+            };
+            Scaler::new(
+                device,
+                context,
+                (self.width, self.height),
+                (out_width, out_height),
+                self.fps,
+            )
+            .map_err(werr)?
+        };
+        {
+            let mut s = self.slot.lock().unwrap();
+            s.keep = Keep::Card;
+            s.data = Vec::new();
+        }
+        let (slot, stop) = (self.slot.clone(), self.stop.clone());
+        let (epoch, fps, width, height) = (self.epoch, self.fps, self.width, self.height);
+        self.pacer = Some(
+            std::thread::Builder::new()
+                .name("sc-venc".into())
+                .spawn(move || {
+                    let mut warned = false;
+                    ticks(&stop, fps, || {
+                        if !same_size(&slot, width, height, &mut warned) {
+                            return;
+                        }
+                        sink(&mut GpuFrame {
+                            timestamp_ns: epoch.elapsed().as_nanos() as i64,
+                            slot: &slot,
+                            scaler: &mut scaler,
+                        });
+                    });
+                })
+                .map_err(werr)?,
+        );
+        Ok(())
+    }
+
     pub fn latest_frame(&self) -> Option<VideoFrame> {
         let s = self.slot.lock().unwrap();
         if !s.has_frame {
             return None;
         }
         let (width, height) = (s.width & !1, s.height & !1);
+        let (data, stride) = if s.keep == Keep::Card {
+            // Only a screenshot or a game check needs the pixels, so they are
+            // fetched from the card when asked for.
+            let (device, context, texture) =
+                (s.device.as_ref()?, s.context.as_ref()?, s.texture.as_ref()?);
+            match gpu::read_back(device, context, texture) {
+                Ok(read) => read,
+                Err(e) => {
+                    tracing::warn!(error = %e, "reading the screen back failed");
+                    return None;
+                }
+            }
+        } else {
+            (s.data.clone(), s.stride)
+        };
         Some(VideoFrame {
             width,
             height,
-            stride: s.stride,
+            stride,
             format: PixelFormat::Bgra8,
             timestamp: Timestamp::from_nanos(0),
-            data: s.data[..(s.stride * height) as usize].to_vec().into(),
+            data: data.get(..(stride * height) as usize)?.to_vec().into(),
         })
     }
 }
@@ -94,13 +257,13 @@ impl CaptureHandle {
 impl Drop for CaptureHandle {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Relaxed);
+        if let Some(t) = self.pacer.take() {
+            let _ = t.join();
+        }
         if let Some(c) = self.control.take() {
             if let Err(e) = c.stop() {
                 tracing::warn!(error = %e, "stopping graphics capture");
             }
-        }
-        if let Some(t) = self.pacer.take() {
-            let _ = t.join();
         }
         for t in self.audio.drain(..) {
             let _ = t.join();
@@ -127,36 +290,65 @@ pub fn start(
     audio: Option<crossbeam_channel::Sender<AudioBuffer>>,
     opts: &Options,
 ) -> Result<CaptureHandle> {
+    let mut handle = start_idle(audio, opts)?;
+    handle.feed_memory(frames)?;
+    Ok(handle)
+}
+
+/// Starts capturing without choosing yet where the frames go.
+pub fn start_idle(
+    audio: Option<crossbeam_channel::Sender<AudioBuffer>>,
+    opts: &Options,
+) -> Result<CaptureHandle> {
     let epoch = Instant::now();
     let monitor = pick_monitor(&opts.monitor_id)?;
     let slot = Arc::new(Mutex::new(Slot::default()));
+    let fps = opts.fps.clamp(1, 240);
 
     let cursor = if opts.show_cursor {
         CursorCaptureSettings::WithCursor
     } else {
         CursorCaptureSettings::WithoutCursor
     };
-    let make_settings = |border| {
+    // No point being handed a 144 Hz screen when 60 frames a second are kept.
+    // A little under one period, so a frame is never missed by a hair.
+    let paced =
+        MinimumUpdateIntervalSettings::Custom(Duration::from_nanos(900_000_000 / u64::from(fps)));
+    let make_settings = |border, interval| {
         Settings::new(
             monitor,
             cursor,
             border,
             SecondaryWindowSettings::Default,
-            MinimumUpdateIntervalSettings::Default,
+            interval,
             DirtyRegionSettings::Default,
             ColorFormat::Bgra8,
             slot.clone(),
         )
     };
-    let control =
-        match Grabber::start_free_threaded(make_settings(DrawBorderSettings::WithoutBorder)) {
-            Ok(c) => c,
-            Err(e) => {
-                tracing::debug!(error = %e, "capture without border failed; retrying with default");
-                Grabber::start_free_threaded(make_settings(DrawBorderSettings::Default))
-                    .map_err(werr)?
+    // Older Windows can refuse either of these, so each is dropped in turn.
+    let usual = MinimumUpdateIntervalSettings::Default;
+    let attempts = [
+        (DrawBorderSettings::WithoutBorder, paced),
+        (DrawBorderSettings::Default, paced),
+        (DrawBorderSettings::WithoutBorder, usual),
+        (DrawBorderSettings::Default, usual),
+    ];
+    let mut control: Option<Control> = None;
+    let mut refused = String::new();
+    for (border, interval) in attempts {
+        match Grabber::start_free_threaded(make_settings(border, interval)) {
+            Ok(c) => {
+                control = Some(c);
+                break;
             }
-        };
+            Err(e) => {
+                tracing::debug!(error = %e, "capture settings refused; trying plainer ones");
+                refused = e.to_string();
+            }
+        }
+    }
+    let control = control.ok_or_else(|| werr(refused))?;
 
     let deadline = Instant::now() + Duration::from_secs(5);
     let (width, height) = loop {
@@ -174,15 +366,6 @@ pub fn start(
     };
 
     let stop = Arc::new(AtomicBool::new(false));
-    let fps = opts.fps.clamp(1, 240);
-
-    let pacer = {
-        let (slot, stop) = (slot.clone(), stop.clone());
-        std::thread::Builder::new()
-            .name("sc-capture-pacer".into())
-            .spawn(move || pace(slot, frames, stop, epoch, fps, width, height))
-            .map_err(werr)?
-    };
 
     let mut audio_threads = Vec::new();
     if let Some(tx) = audio {
@@ -213,28 +396,20 @@ pub fn start(
     Ok(CaptureHandle {
         width,
         height,
+        fps,
+        epoch,
         stop,
         slot,
         control: Some(control),
-        pacer: Some(pacer),
+        pacer: None,
         audio: audio_threads,
     })
 }
 
-fn pace(
-    slot: Arc<Mutex<Slot>>,
-    tx: crossbeam_channel::Sender<VideoFrame>,
-    stop: Arc<AtomicBool>,
-    epoch: Instant,
-    fps: u32,
-    width: u32,
-    height: u32,
-) {
+/// Runs `tick` `fps` times a second until told to stop.
+fn ticks(stop: &AtomicBool, fps: u32, mut tick: impl FnMut()) {
     let period = Duration::from_nanos(1_000_000_000 / fps as u64);
     let mut next = Instant::now();
-    let pool = FramePool::new(1);
-    let mut warned = false;
-    let (mut sent, mut dropped, mut report) = (0u32, 0u32, Instant::now());
     while !stop.load(Ordering::Relaxed) {
         next += period;
         let now = Instant::now();
@@ -243,28 +418,54 @@ fn pace(
         } else if now - next > period * 4 {
             next = now;
         }
+        tick();
+    }
+}
+
+fn same_size(slot: &Mutex<Slot>, width: u32, height: u32, warned: &mut bool) -> bool {
+    let s = slot.lock().unwrap();
+    let same = s.width & !1 == width && s.height & !1 == height;
+    if !same && !*warned {
+        tracing::warn!(
+            "capture size changed ({}x{} -> {}x{}); frames paused until restart",
+            width,
+            height,
+            s.width,
+            s.height
+        );
+        *warned = true;
+    }
+    same
+}
+
+fn pace_memory(
+    slot: Arc<Mutex<Slot>>,
+    tx: crossbeam_channel::Sender<VideoFrame>,
+    stop: Arc<AtomicBool>,
+    epoch: Instant,
+    fps: u32,
+    width: u32,
+    height: u32,
+) {
+    let pool = FramePool::new(1);
+    let mut warned = false;
+    let (mut sent, mut dropped, mut report) = (0u32, 0u32, Instant::now());
+    ticks(&stop, fps, || {
+        if !same_size(&slot, width, height, &mut warned) {
+            return;
+        }
         let frame = {
             let s = slot.lock().unwrap();
-            if s.width & !1 != width || s.height & !1 != height {
-                if !warned {
-                    tracing::warn!(
-                        "capture size changed ({}x{} -> {}x{}); frames paused until restart",
-                        width,
-                        height,
-                        s.width,
-                        s.height
-                    );
-                    warned = true;
-                }
-                continue;
-            }
+            let Some(data) = s.data.get(..(s.stride * height) as usize) else {
+                return;
+            };
             VideoFrame {
                 width,
                 height,
                 stride: s.stride,
                 format: PixelFormat::Bgra8,
                 timestamp: Timestamp::from_nanos(epoch.elapsed().as_nanos() as i64),
-                data: pool.copy_of(&s.data[..(s.stride * height) as usize]),
+                data: pool.copy_of(data),
             }
         };
         match tx.try_send(frame) {
@@ -275,7 +476,7 @@ fn pace(
             tracing::debug!(sent, dropped, "capture pacer, last 5s");
             (sent, dropped, report) = (0, 0, Instant::now());
         }
-    }
+    });
 }
 
 const RATE: u32 = 48_000;

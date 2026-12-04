@@ -37,7 +37,7 @@ pub use thumb::{frame_at, thumbnail};
 pub use trim::{probe_duration, trim_copy, with_sound_of};
 
 use ffmpeg_next as ff;
-use sc_core::encode::EncoderKind;
+use sc_core::encode::{Codec, EncoderKind};
 
 pub type Result<T> = std::result::Result<T, Error>;
 
@@ -89,6 +89,33 @@ pub(crate) const H264_CANDIDATES: &[(EncoderKind, &str)] = &[
 pub(crate) const ENCODE_ORDER: &[(EncoderKind, &str)] = &[(EncoderKind::Vaapi, "h264_vaapi")];
 #[cfg(windows)]
 pub(crate) const ENCODE_ORDER: &[(EncoderKind, &str)] = H264_CANDIDATES;
+
+/// H.265. Hardware only: encoding it on the processor would cost far more than
+/// it saves.
+#[cfg(windows)]
+const HEVC_ORDER: &[(EncoderKind, &str)] = &[
+    (EncoderKind::Nvenc, "hevc_nvenc"),
+    (EncoderKind::Amf, "hevc_amf"),
+    (EncoderKind::Qsv, "hevc_qsv"),
+];
+#[cfg(not(windows))]
+const HEVC_ORDER: &[(EncoderKind, &str)] = &[];
+
+pub(crate) fn encode_order(codec: Codec) -> &'static [(EncoderKind, &'static str)] {
+    match codec {
+        Codec::H264 => ENCODE_ORDER,
+        Codec::Hevc => HEVC_ORDER,
+        Codec::Av1 => &[],
+    }
+}
+
+pub(crate) fn codec_name(codec: Codec) -> &'static str {
+    match codec {
+        Codec::H264 => "h264",
+        Codec::Hevc => "hevc",
+        Codec::Av1 => "av1",
+    }
+}
 
 pub fn detect_h264_encoder() -> Option<(EncoderKind, &'static str)> {
     H264_CANDIDATES

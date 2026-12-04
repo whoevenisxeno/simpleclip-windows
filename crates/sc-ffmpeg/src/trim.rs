@@ -112,7 +112,7 @@ pub fn trim_copy(src: &Path, dst: &Path, start_secs: f64, end_secs: f64) -> Resu
                     ctx: "avcodec_parameters_copy",
                 });
             }
-            (*(*ost).codecpar).codec_tag = 0;
+            retag((*ost).codecpar);
             (*ost).time_base = (*st).time_base;
             map[i] = (*ost).index;
             if ty == ffi::AVMediaType::AVMEDIA_TYPE_VIDEO && video_in.is_none() {
@@ -318,6 +318,16 @@ impl Drop for Feed {
     }
 }
 
+/// Lets the MP4 muxer pick the tag for a copied stream, except for HEVC, where
+/// its own choice is one that several players refuse.
+unsafe fn retag(par: *mut ffi::AVCodecParameters) {
+    (*par).codec_tag = if (*par).codec_id == ffi::AVCodecID::AV_CODEC_ID_HEVC {
+        u32::from_le_bytes(*b"hvc1")
+    } else {
+        0
+    };
+}
+
 unsafe fn copy_stream(oc: *mut ffi::AVFormatContext, st: *mut ffi::AVStream) -> Result<i32> {
     let ost = ffi::avformat_new_stream(oc, ptr::null());
     if ost.is_null() {
@@ -332,7 +342,7 @@ unsafe fn copy_stream(oc: *mut ffi::AVFormatContext, st: *mut ffi::AVStream) -> 
             ctx: "avcodec_parameters_copy",
         });
     }
-    (*(*ost).codecpar).codec_tag = 0;
+    retag((*ost).codecpar);
     (*ost).time_base = (*st).time_base;
     (*ost).disposition = (*st).disposition;
     if !(*st).metadata.is_null() {

@@ -20,6 +20,17 @@ pub enum EncoderKind {
     Software,
 }
 
+/// What a video encoder is asked to make.
+#[derive(Debug, Clone, Copy)]
+pub struct Wanted {
+    pub codec: Codec,
+    pub width: u32,
+    pub height: u32,
+    pub fps: u32,
+    pub bitrate_kbps: u32,
+    pub gop_frames: u32,
+}
+
 #[derive(Debug, Clone)]
 pub struct EncoderConfig {
     pub codec: Codec,

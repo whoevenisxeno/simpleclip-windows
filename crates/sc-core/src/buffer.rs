@@ -6,6 +6,7 @@ pub struct PacketRing {
     packets: VecDeque<EncodedPacket>,
     bytes: usize,
     max_bytes: usize,
+    window_ns: Option<i64>,
 }
 
 impl PacketRing {
@@ -14,6 +15,16 @@ impl PacketRing {
             packets: VecDeque::new(),
             bytes: 0,
             max_bytes,
+            window_ns: None,
+        }
+    }
+
+    /// A ring that also lets go of anything older than the last `secs` seconds,
+    /// however few bytes that took.
+    pub fn lasting(max_bytes: usize, secs: u64) -> Self {
+        Self {
+            window_ns: Some(secs as i64 * 1_000_000_000),
+            ..Self::new(max_bytes)
         }
     }
 
@@ -29,11 +40,24 @@ impl PacketRing {
         self.bytes
     }
 
+    /// How much of its window the ring holds, from 0 to 1. Measured in time
+    /// where there is a window, because a quiet screen takes very few bytes.
     pub fn fill(&self) -> f32 {
-        if self.max_bytes == 0 {
+        let (held, most) = match self.window_ns {
+            Some(window) => (self.span_ns() as f32, window as f32),
+            None => (self.bytes as f32, self.max_bytes as f32),
+        };
+        if most <= 0.0 {
             return 0.0;
         }
-        (self.bytes as f32 / self.max_bytes as f32).min(1.0)
+        (held / most).clamp(0.0, 1.0)
+    }
+
+    fn span_ns(&self) -> i64 {
+        match (self.packets.front(), self.packets.back()) {
+            (Some(a), Some(b)) => b.timestamp.as_nanos() - a.timestamp.as_nanos(),
+            _ => 0,
+        }
     }
 }
 
@@ -45,7 +69,11 @@ impl PacketRing {
     }
 
     fn evict(&mut self) {
-        while self.bytes > self.max_bytes {
+        loop {
+            let over = self.bytes > self.max_bytes;
+            if !over && self.window_ns.is_none() {
+                break;
+            }
             let second_gop = self
                 .packets
                 .iter()
@@ -54,6 +82,16 @@ impl PacketRing {
                 .find(|(_, p)| p.keyframe)
                 .map(|(i, _)| i);
             let Some(cut) = second_gop else { break };
+            // The first group can go once the next one alone covers the window.
+            let stale = match (self.window_ns, self.latest()) {
+                (Some(window), Some(latest)) => {
+                    latest.as_nanos() - self.packets[cut].timestamp.as_nanos() >= window
+                }
+                _ => false,
+            };
+            if !over && !stale {
+                break;
+            }
             for _ in 0..cut {
                 let p = self.packets.pop_front().unwrap();
                 self.bytes -= p.data.len();
@@ -115,6 +153,24 @@ mod tests {
         assert!(!ring.is_empty());
         assert!(ring.packets.front().unwrap().keyframe);
         assert!(ring.bytes() <= 300 + 4 * 100);
+    }
+
+    #[test]
+    fn a_ring_with_a_window_measures_time_and_drops_what_is_older() {
+        let mut ring = PacketRing::lasting(1_000_000, 2);
+        for i in 0..=10 {
+            ring.push(pkt(i * 100, i % 5 == 0, 10));
+        }
+        assert!((ring.fill() - 0.5).abs() < 0.01, "{}", ring.fill());
+        for i in 11..200 {
+            ring.push(pkt(i * 100, i % 5 == 0, 10));
+        }
+        assert_eq!(ring.fill(), 1.0);
+        assert!(ring.len() <= 26, "{}", ring.len());
+        assert!(ring.packets.front().unwrap().keyframe);
+        let snap = ring.snapshot(2);
+        let covered = snap.last().unwrap().timestamp.as_nanos() - snap[0].timestamp.as_nanos();
+        assert!(covered >= 2_000_000_000);
     }
 
     #[test]

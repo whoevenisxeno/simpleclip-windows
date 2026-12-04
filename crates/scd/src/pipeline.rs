@@ -2,8 +2,8 @@ use crate::audio_mix::{apply_volume, Mixer, Track};
 use anyhow::{bail, Context, Result};
 use sc_core::audio::{AudioBuffer, AudioRole};
 use sc_core::buffer::PacketRing;
-use sc_core::config::{AudioTracks, Config};
-use sc_core::encode::EncodedPacket;
+use sc_core::config::{AudioTracks, Config, EncodeSettings};
+use sc_core::encode::{Codec, EncodedPacket, Wanted};
 use sc_ffmpeg::{AacEncoder, Bgra2Nv12, CodecParams, Encoder, Mp4Muxer};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, Ordering};
@@ -21,8 +21,7 @@ pub struct Pipeline {
     volumes: Arc<Volumes>,
     sync_ns: AtomicI64,
     _capture: sc_capture::CaptureHandle,
-    _video_convert: JoinHandle<()>,
-    _video_encode: JoinHandle<()>,
+    _video: Vec<JoinHandle<()>>,
     _audio_encode: JoinHandle<()>,
 }
 
@@ -96,6 +95,58 @@ fn ring_bytes(kbps: u64, secs: u64) -> usize {
     (bytes + bytes / 2) as usize
 }
 
+/// Puts encoded video in the replay buffer and notes how recording is going.
+struct Keeper {
+    ring: Arc<Mutex<PacketRing>>,
+    frames_in: u32,
+    packets_out: u32,
+    errors: u32,
+    spent: std::time::Duration,
+    report: std::time::Instant,
+}
+
+impl Keeper {
+    fn new(ring: Arc<Mutex<PacketRing>>) -> Self {
+        Self {
+            ring,
+            frames_in: 0,
+            packets_out: 0,
+            errors: 0,
+            spent: std::time::Duration::ZERO,
+            report: std::time::Instant::now(),
+        }
+    }
+
+    fn take(&mut self, pushed: sc_ffmpeg::Result<Vec<EncodedPacket>>, since: std::time::Instant) {
+        self.frames_in += 1;
+        match pushed {
+            Ok(packets) => {
+                self.packets_out += packets.len() as u32;
+                let mut ring = self.ring.lock().unwrap();
+                for p in packets {
+                    ring.push(p);
+                }
+            }
+            Err(e) => {
+                self.errors += 1;
+                tracing::debug!(error = %e, "video encode failed");
+            }
+        }
+        self.spent += since.elapsed();
+        if self.report.elapsed() >= std::time::Duration::from_secs(5) {
+            tracing::debug!(
+                frames_in = self.frames_in,
+                packets_out = self.packets_out,
+                errors = self.errors,
+                avg_ms = self.spent.as_secs_f64() * 1000.0 / self.frames_in.max(1) as f64,
+                "video encode, last 5s"
+            );
+            (self.frames_in, self.packets_out, self.errors) = (0, 0, 0);
+            (self.spent, self.report) = (std::time::Duration::ZERO, std::time::Instant::now());
+        }
+    }
+}
+
 impl Pipeline {
     pub fn start(cfg: &Config) -> Result<Self> {
         let (vtx, vrx) = crossbeam_channel::bounded(4);
@@ -112,7 +163,10 @@ impl Pipeline {
             mic_enabled: cfg!(windows) && cfg.audio.mic_enabled,
             mic_device: cfg.audio.mic_device.clone().unwrap_or_default(),
         };
-        let cap = sc_capture::start(vtx, audio_tx, &opts).context("starting capture")?;
+        #[cfg(windows)]
+        let mut cap = sc_capture::start_idle(audio_tx, &opts).context("starting capture")?;
+        #[cfg(not(windows))]
+        let cap = sc_capture::start(vtx.clone(), audio_tx, &opts).context("starting capture")?;
         let (src_w, src_h) = (cap.width, cap.height);
         let (width, height) = output_size(src_w, src_h, cfg.encode.max_height);
         let scaling = (width, height) != (src_w, src_h);
@@ -120,97 +174,143 @@ impl Pipeline {
         let fps = cfg.capture.target_fps.max(1);
         let secs = cfg.buffer.replay_duration_secs as u64;
 
-        let mut venc = Encoder::new(
+        // The chosen format first, then H.264, which every card can do.
+        let mut codecs = vec![cfg.encode.codec];
+        if cfg.encode.codec != Codec::H264 {
+            codecs.push(Codec::H264);
+        }
+        let wanted = |codec| Wanted {
+            codec,
             width,
             height,
             fps,
-            cfg.encode.bitrate_kbps,
-            cfg.encode.gop_frames,
-            cfg.encode.gpu_convert && !scaling,
-        )
-        .context("opening video encoder")?;
+            bitrate_kbps: EncodeSettings {
+                codec,
+                ..cfg.encode.clone()
+            }
+            .video_kbps(),
+            gop_frames: cfg.encode.gop_frames,
+        };
+
+        // Best case: frames never leave the graphics card.
+        #[cfg(windows)]
+        let on_card = cap
+            .d3d_device()
+            .filter(|_| cfg.encode.gpu_convert)
+            .and_then(|device| {
+                codecs.iter().find_map(|&codec| {
+                    // SAFETY: the device belongs to the running capture.
+                    unsafe { Encoder::on_gpu(device, wanted(codec)) }
+                        .ok()
+                        .map(|e| (e, codec))
+                })
+            });
+        #[cfg(not(windows))]
+        let on_card: Option<(Encoder, Codec)> = None;
+        let card = on_card.is_some();
+
+        let (venc, codec) = match on_card {
+            Some(found) => found,
+            None => {
+                let mut found = Err(None);
+                for &codec in &codecs {
+                    match Encoder::in_memory(wanted(codec), cfg.encode.gpu_convert && !scaling) {
+                        Ok(e) => {
+                            found = Ok((e, codec));
+                            break;
+                        }
+                        Err(e) => found = Err(Some(e)),
+                    }
+                }
+                match found {
+                    Ok(f) => f,
+                    Err(Some(e)) => return Err(e).context("opening video encoder"),
+                    Err(None) => bail!("no video encoder"),
+                }
+            }
+        };
+        if codec != cfg.encode.codec {
+            tracing::warn!("this graphics card can't record HEVC; using H.264");
+        }
         let encoder_kind = venc.kind();
         let gpu_convert = venc.takes_bgra();
         let video_params = Arc::new(venc.codec_params().context("video params")?);
-        let video_ring = Arc::new(Mutex::new(PacketRing::new(ring_bytes(
-            cfg.encode.bitrate_kbps as u64,
+        let video_ring = Arc::new(Mutex::new(PacketRing::lasting(
+            ring_bytes(wanted(codec).bitrate_kbps as u64, secs),
             secs,
-        ))));
-        let mut conv = if gpu_convert {
-            None
-        } else {
-            Some(Bgra2Nv12::new_scaled(src_w, src_h, width, height).context("converter")?)
-        };
-        let vring = video_ring.clone();
-        let vpaused = paused.clone();
+        )));
+        let mut threads = Vec::new();
+        let mut venc = Some(venc);
 
-        let (ntx, nrx) = crossbeam_channel::bounded::<(sc_core::capture::FrameBuf, i64, usize)>(2);
-        let video_convert = std::thread::Builder::new()
-            .name("sc-vconv".into())
-            .spawn(move || {
-                for frame in vrx.iter() {
-                    if vpaused.load(Ordering::Relaxed) {
-                        continue;
-                    }
-                    let ts = frame.timestamp.as_nanos();
-                    let item = match conv.as_mut() {
-                        Some(c) => match c.convert(&frame.data, frame.stride as usize) {
-                            Ok(nv12) => (nv12.into(), ts, 0),
-                            Err(e) => {
-                                tracing::debug!(error = %e, "frame convert failed");
-                                continue;
-                            }
-                        },
-                        None => (frame.data, ts, frame.stride as usize),
-                    };
-                    if ntx.send(item).is_err() {
-                        break;
-                    }
+        #[cfg(windows)]
+        if card {
+            let mut venc = venc.take().context("video encoder")?;
+            let mut keep = Keeper::new(video_ring.clone());
+            let vpaused = paused.clone();
+            cap.feed_card(width, height, move |frame| {
+                if vpaused.load(Ordering::Relaxed) {
+                    return;
                 }
+                let t = std::time::Instant::now();
+                let pushed =
+                    venc.push_texture(frame.timestamp_ns, |tex, slice| frame.draw(tex, slice));
+                keep.take(pushed, t);
             })
-            .context("video convert thread")?;
-        let video_encode = std::thread::Builder::new()
-            .name("sc-venc".into())
-            .spawn(move || {
-                let (mut frames_in, mut packets_out, mut errors) = (0u32, 0u32, 0u32);
-                let mut spent = std::time::Duration::ZERO;
-                let mut report = std::time::Instant::now();
-                for (pixels, ts, stride) in nrx.iter() {
-                    let t = std::time::Instant::now();
-                    frames_in += 1;
-                    let pushed = if stride == 0 {
-                        venc.push_nv12(&pixels, ts)
-                    } else {
-                        venc.push_bgra(&pixels, stride, ts)
-                    };
-                    match pushed {
-                        Ok(pkts) => {
-                            packets_out += pkts.len() as u32;
-                            let mut r = vring.lock().unwrap();
-                            for p in pkts {
-                                r.push(p);
-                            }
+            .context("recording on the graphics card")?;
+        }
+
+        if let Some(mut venc) = venc {
+            #[cfg(windows)]
+            cap.feed_memory(vtx).context("starting frames")?;
+            let mut conv = if gpu_convert {
+                None
+            } else {
+                Some(Bgra2Nv12::new_scaled(src_w, src_h, width, height).context("converter")?)
+            };
+            let vpaused = paused.clone();
+            let (ntx, nrx) =
+                crossbeam_channel::bounded::<(sc_core::capture::FrameBuf, i64, usize)>(2);
+            let convert = std::thread::Builder::new()
+                .name("sc-vconv".into())
+                .spawn(move || {
+                    for frame in vrx.iter() {
+                        if vpaused.load(Ordering::Relaxed) {
+                            continue;
                         }
-                        Err(e) => {
-                            errors += 1;
-                            tracing::debug!(error = %e, "video encode failed");
+                        let ts = frame.timestamp.as_nanos();
+                        let item = match conv.as_mut() {
+                            Some(c) => match c.convert(&frame.data, frame.stride as usize) {
+                                Ok(nv12) => (nv12.into(), ts, 0),
+                                Err(e) => {
+                                    tracing::debug!(error = %e, "frame convert failed");
+                                    continue;
+                                }
+                            },
+                            None => (frame.data, ts, frame.stride as usize),
+                        };
+                        if ntx.send(item).is_err() {
+                            break;
                         }
                     }
-                    spent += t.elapsed();
-                    if report.elapsed() >= std::time::Duration::from_secs(5) {
-                        tracing::debug!(
-                            frames_in,
-                            packets_out,
-                            errors,
-                            avg_ms = spent.as_secs_f64() * 1000.0 / frames_in.max(1) as f64,
-                            "video encode, last 5s"
-                        );
-                        (frames_in, packets_out, errors) = (0, 0, 0);
-                        (spent, report) = (std::time::Duration::ZERO, std::time::Instant::now());
+                })
+                .context("video convert thread")?;
+            let mut keep = Keeper::new(video_ring.clone());
+            let encode = std::thread::Builder::new()
+                .name("sc-venc".into())
+                .spawn(move || {
+                    for (pixels, ts, stride) in nrx.iter() {
+                        let t = std::time::Instant::now();
+                        let pushed = if stride == 0 {
+                            venc.push_nv12(&pixels, ts)
+                        } else {
+                            venc.push_bgra(&pixels, stride, ts)
+                        };
+                        keep.take(pushed, t);
                     }
-                }
-            })
-            .context("video encode thread")?;
+                })
+                .context("video encode thread")?;
+            threads.extend([convert, encode]);
+        }
 
         let audio_tracks: Vec<Arc<AudioTrack>> = (0..mode.track_count())
             .map(|_| {
@@ -234,6 +334,8 @@ impl Pipeline {
             width,
             height,
             fps,
+            card,
+            codec = ?codec,
             audio_tracks = audio_tracks.len(),
             mic = cfg!(windows) && cfg.audio.mic_enabled,
             "capture pipeline running"
@@ -249,8 +351,7 @@ impl Pipeline {
             volumes,
             sync_ns: AtomicI64::new(cfg.audio.sync_offset_ms as i64 * 1_000_000),
             _capture: cap,
-            _video_convert: video_convert,
-            _video_encode: video_encode,
+            _video: threads,
             _audio_encode: audio_encode,
         })
     }
