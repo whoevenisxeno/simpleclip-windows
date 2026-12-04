@@ -19,8 +19,8 @@ use windows::Win32::Graphics::Direct3D11::{
     D3D11_VPIV_DIMENSION_TEXTURE2D, D3D11_VPOV_DIMENSION_TEXTURE2DARRAY,
 };
 use windows::Win32::Graphics::Dxgi::Common::{
-    DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709, DXGI_COLOR_SPACE_YCBCR_STUDIO_G22_LEFT_P709,
-    DXGI_RATIONAL,
+    DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709, DXGI_COLOR_SPACE_TYPE,
+    DXGI_COLOR_SPACE_YCBCR_STUDIO_G22_LEFT_P709, DXGI_RATIONAL,
 };
 
 /// Capture, drawing and encoding use the one device from different threads.
@@ -103,6 +103,41 @@ impl Scaler {
         to: (u32, u32),
         fps: u32,
     ) -> Result<Self> {
+        Self::build(
+            device,
+            context,
+            from,
+            to,
+            fps,
+            DXGI_COLOR_SPACE_YCBCR_STUDIO_G22_LEFT_P709,
+        )
+    }
+
+    /// Only changes the size: BGRA in, BGRA out, into a plain texture.
+    pub fn picture(
+        device: &ID3D11Device,
+        context: &ID3D11DeviceContext,
+        from: (u32, u32),
+        to: (u32, u32),
+    ) -> Result<Self> {
+        Self::build(
+            device,
+            context,
+            from,
+            to,
+            60,
+            DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709,
+        )
+    }
+
+    fn build(
+        device: &ID3D11Device,
+        context: &ID3D11DeviceContext,
+        from: (u32, u32),
+        to: (u32, u32),
+        fps: u32,
+        out: DXGI_COLOR_SPACE_TYPE,
+    ) -> Result<Self> {
         let device: ID3D11VideoDevice = device.cast()?;
         let context: ID3D11VideoContext = context.cast()?;
         let rate = DXGI_RATIONAL {
@@ -134,10 +169,7 @@ impl Scaler {
                 0,
                 DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709,
             );
-            colours.VideoProcessorSetOutputColorSpace1(
-                &processor,
-                DXGI_COLOR_SPACE_YCBCR_STUDIO_G22_LEFT_P709,
-            );
+            colours.VideoProcessorSetOutputColorSpace1(&processor, out);
             // Drivers like to "improve" video. This is a screen, leave it be.
             context.VideoProcessorSetStreamAutoProcessingMode(&processor, 0, false);
             context.VideoProcessorSetStreamSourceRect(&processor, 0, true, Some(&rect(from)));
@@ -220,5 +252,82 @@ impl Scaler {
         };
         unsafe { ManuallyDrop::drop(&mut stream.pInputSurface) };
         done
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use windows::Win32::Foundation::HMODULE;
+    use windows::Win32::Graphics::Direct3D::D3D_DRIVER_TYPE_HARDWARE;
+    use windows::Win32::Graphics::Direct3D11::{
+        D3D11CreateDevice, D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_SDK_VERSION,
+        D3D11_SUBRESOURCE_DATA,
+    };
+    use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SAMPLE_DESC};
+
+    #[test]
+    fn a_smaller_picture_is_stretched_to_the_recorded_size() {
+        let (mut device, mut context) = (None, None);
+        let made = unsafe {
+            D3D11CreateDevice(
+                None,
+                D3D_DRIVER_TYPE_HARDWARE,
+                HMODULE::default(),
+                D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+                None,
+                D3D11_SDK_VERSION,
+                Some(&mut device),
+                None,
+                Some(&mut context),
+            )
+        };
+        let (Ok(()), Some(device), Some(context)) = (made, device, context) else {
+            return; // no graphics card here
+        };
+        let desc = D3D11_TEXTURE2D_DESC {
+            Width: 320,
+            Height: 240,
+            MipLevels: 1,
+            ArraySize: 1,
+            Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+            SampleDesc: DXGI_SAMPLE_DESC {
+                Count: 1,
+                Quality: 0,
+            },
+            Usage: D3D11_USAGE_DEFAULT,
+            BindFlags: D3D11_BIND_RENDER_TARGET.0 as u32,
+            ..Default::default()
+        };
+        let pixels: Vec<u8> = [10u8, 200, 90, 255].repeat(320 * 240);
+        let data = D3D11_SUBRESOURCE_DATA {
+            pSysMem: pixels.as_ptr().cast(),
+            SysMemPitch: 320 * 4,
+            SysMemSlicePitch: 0,
+        };
+        let mut small = None;
+        unsafe { device.CreateTexture2D(&desc, Some(&data), Some(&mut small)) }.unwrap();
+        let small = small.unwrap();
+        let wide = D3D11_TEXTURE2D_DESC {
+            Width: 640,
+            Height: 360,
+            ..desc
+        };
+        let big = spare_texture(&device, &wide).unwrap();
+        let Ok(mut scaler) = Scaler::picture(&device, &context, (320, 240), (640, 360)) else {
+            return; // a card without a video processor
+        };
+        scaler.draw(&small, &big, 0).unwrap();
+        let (out, stride) = read_back(&device, &context, &big).unwrap();
+        for (x, y) in [(2, 2), (320, 180), (637, 357)] {
+            let at = y * stride as usize + x * 4;
+            for (c, want) in [10u8, 200, 90].into_iter().enumerate() {
+                assert!(
+                    out[at + c].abs_diff(want) <= 3,
+                    "{x},{y}: {:?}",
+                    &out[at..at + 4]
+                );
+            }
+        }
     }
 }
