@@ -1,5 +1,10 @@
 # Clip sharing changelog
 
+## 2.6.1
+
+### Changed
+- The chosen tab follows your accent colour instead of white.
+
 ## 2.6.0
 
 ### Changed

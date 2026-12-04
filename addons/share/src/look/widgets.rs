@@ -96,7 +96,7 @@ pub fn segmented<T: PartialEq + Copy>(ui: &mut Ui, value: &mut T, options: &[(T,
             .animate_value_with_time(id.with("w"), widths[i], 0.18);
         let seg = Rect::from_min_size(pos2(x, rect.top() + 2.0), vec2(w, 28.0));
         ui.painter()
-            .rect_filled(seg, Rounding::same(theme::radius::SMALL), p.text);
+            .rect_filled(seg, Rounding::same(theme::radius::SMALL), p.accent);
     }
     let mut x = rect.left() + 2.0;
     for ((val, label), w) in options.iter().zip(widths) {
@@ -108,7 +108,11 @@ pub fn segmented<T: PartialEq + Copy>(ui: &mut Ui, value: &mut T, options: &[(T,
             Align2::CENTER_CENTER,
             label,
             font.clone(),
-            if selected { p.bg } else { p.text_2 },
+            if selected {
+                theme::on_accent(&p)
+            } else {
+                p.text_2
+            },
         );
         if resp.clicked() && !selected {
             *value = *val;
