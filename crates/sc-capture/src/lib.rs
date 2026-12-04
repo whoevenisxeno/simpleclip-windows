@@ -3,6 +3,8 @@
 #[cfg(target_os = "linux")]
 mod audio;
 #[cfg(windows)]
+mod exclusive;
+#[cfg(windows)]
 mod gpu;
 #[cfg(target_os = "linux")]
 mod portal;

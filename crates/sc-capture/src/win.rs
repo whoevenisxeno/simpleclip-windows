@@ -24,7 +24,7 @@ type BoxErr = Box<dyn std::error::Error + Send + Sync>;
 /// Where frames are kept. Until the encoder is chosen both copies are made,
 /// because a still screen may send nothing more for a long while.
 #[derive(Clone, Copy, PartialEq, Default)]
-enum Keep {
+pub(crate) enum Keep {
     #[default]
     Both,
     Memory,
@@ -32,18 +32,21 @@ enum Keep {
 }
 
 #[derive(Default)]
-struct Slot {
-    keep: Keep,
-    /// Counts the pictures Windows has delivered, which it only does on change.
-    serial: u64,
-    data: Vec<u8>,
-    width: u32,
-    height: u32,
-    stride: u32,
-    has_frame: bool,
-    device: Option<ID3D11Device>,
-    context: Option<ID3D11DeviceContext>,
-    texture: Option<ID3D11Texture2D>,
+pub(crate) struct Slot {
+    pub(crate) keep: Keep,
+    /// Counts the pictures delivered, which only happens on change.
+    pub(crate) serial: u64,
+    /// Set while Graphics Capture only has old pictures to give, so that they
+    /// do not overwrite the ones taken in its place.
+    pub(crate) frozen: bool,
+    pub(crate) data: Vec<u8>,
+    pub(crate) width: u32,
+    pub(crate) height: u32,
+    pub(crate) stride: u32,
+    pub(crate) has_frame: bool,
+    pub(crate) device: Option<ID3D11Device>,
+    pub(crate) context: Option<ID3D11DeviceContext>,
+    pub(crate) texture: Option<ID3D11Texture2D>,
 }
 
 // The device is switched to multithread protected before anything shares it.
@@ -77,7 +80,13 @@ impl GraphicsCaptureApiHandler for Grabber {
         _control: InternalCaptureControl,
     ) -> std::result::Result<(), Self::Error> {
         let (w, h) = (frame.width(), frame.height());
-        let keep = self.slot.lock().unwrap().keep;
+        let (keep, frozen) = {
+            let s = self.slot.lock().unwrap();
+            (s.keep, s.frozen)
+        };
+        if frozen {
+            return Ok(());
+        }
         if keep != Keep::Card {
             let fb = frame.buffer()?;
             let bytes = fb.as_nopadding_buffer(&mut self.scratch);
@@ -115,6 +124,7 @@ pub struct CaptureHandle {
     slot: Arc<Mutex<Slot>>,
     control: Option<Control>,
     pacer: Option<JoinHandle<()>>,
+    fullscreen: Option<JoinHandle<()>>,
     audio: Vec<JoinHandle<()>>,
 }
 
@@ -264,6 +274,9 @@ impl Drop for CaptureHandle {
         if let Some(t) = self.pacer.take() {
             let _ = t.join();
         }
+        if let Some(t) = self.fullscreen.take() {
+            let _ = t.join();
+        }
         if let Some(c) = self.control.take() {
             if let Err(e) = c.stop() {
                 tracing::warn!(error = %e, "stopping graphics capture");
@@ -397,6 +410,16 @@ pub fn start_idle(
         }
     }
 
+    let fullscreen = {
+        let (slot, stop) = (slot.clone(), stop.clone());
+        let screen = monitor.as_raw_hmonitor() as isize;
+        let size = (width, height);
+        std::thread::Builder::new()
+            .name("sc-capture-fullscreen".into())
+            .spawn(move || crate::exclusive::watch(slot, stop, screen, size, fps))
+            .map_err(werr)?
+    };
+
     Ok(CaptureHandle {
         width,
         height,
@@ -406,6 +429,7 @@ pub fn start_idle(
         slot,
         control: Some(control),
         pacer: None,
+        fullscreen: Some(fullscreen),
         audio: audio_threads,
     })
 }
