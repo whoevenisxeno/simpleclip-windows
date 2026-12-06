@@ -941,6 +941,7 @@ const SHOT_PLAN: &[(&str, bool)] = &[
     ("editor-rotate", true),
     ("editor-fades", true),
     ("editor-sound", true),
+    ("editor-text", true),
     ("editor-save", true),
     ("wizard1", true),
     ("wizard2", true),
@@ -1169,7 +1170,7 @@ impl ScApp {
                 "star" => Screen::Dashboard,
                 n if n.starts_with("settings") || n.starts_with("look") => Screen::Settings,
                 "editor" | "editor-crop" | "editor-rotate" | "editor-fades" | "editor-sound"
-                | "editor-save" => {
+                | "editor-text" | "editor-save" => {
                     let first = self.gallery.first_video();
                     first.map(Screen::Edit).unwrap_or(Screen::Gallery)
                 }

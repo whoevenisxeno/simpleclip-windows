@@ -3590,7 +3590,7 @@ dependencies = [
 
 [[package]]
 name = "sc"
-version = "8.4.0"
+version = "8.5.0"
 dependencies = [
  "anyhow",
  "clap",
@@ -3602,7 +3602,7 @@ dependencies = [
 
 [[package]]
 name = "sc-capture"
-version = "8.4.0"
+version = "8.5.0"
 dependencies = [
  "ashpd",
  "crossbeam-channel",
@@ -3621,7 +3621,7 @@ dependencies = [
 
 [[package]]
 name = "sc-core"
-version = "8.4.0"
+version = "8.5.0"
 dependencies = [
  "crossbeam-channel",
  "directories",
@@ -3651,8 +3651,9 @@ dependencies = [
 
 [[package]]
 name = "sc-ffmpeg"
-version = "8.4.0"
+version = "8.5.0"
 dependencies = [
+ "ab_glyph",
  "crossbeam-channel",
  "ffmpeg-next",
  "sc-core",
@@ -3662,7 +3663,7 @@ dependencies = [
 
 [[package]]
 name = "sc-gui"
-version = "8.4.0"
+version = "8.5.0"
 dependencies = [
  "anyhow",
  "clipboard-win",
@@ -3735,7 +3736,7 @@ dependencies = [
 
 [[package]]
 name = "scd"
-version = "8.4.0"
+version = "8.5.0"
 dependencies = [
  "anyhow",
  "clap",
