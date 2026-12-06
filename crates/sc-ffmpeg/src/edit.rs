@@ -1205,4 +1205,20 @@ mod tests {
         assert!(loud > 0.4, "{loud}");
         assert!(quiet < 0.001, "{quiet}");
     }
+
+    #[test]
+    fn a_smaller_export_size_shrinks_the_saved_picture() {
+        let dir = workdir("scale");
+        let src = dir.join("source.mp4");
+        if !make_clip(&src, 2, 320, 180, true) {
+            return;
+        }
+        let mut plan = Plan::whole(2.0);
+        plan.scale_height = Some(90);
+        let dst = dir.join("small.mp4");
+        render(&src, &dst, &plan, &Progress::default()).unwrap();
+        let info = crate::media_info(&dst).unwrap();
+        assert_eq!((info.width, info.height), (160, 90));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

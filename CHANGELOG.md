@@ -2,6 +2,16 @@
 
 Versions: a big update raises the first number, a minor update the middle one, and a bug fix the last one.
 
+## 8.6.0
+
+### Added
+- The editor timeline shows the sound as a waveform, so you can see where the noise and the quiet are.
+- Zoom the timeline with the mouse wheel over it (Shift and wheel to slide, Fit to see it all again). It follows the playhead.
+- Comma and period step one frame back or forward, Home and End jump to the start and end.
+- Save frame: saves the picture at the playhead as a PNG next to the clip.
+- Sound tool: Normalize lifts the loudest moment to about 95%, and Cut silence removes every quiet stretch longer than a second (keeping a little margin) in one click.
+- Save dialog: pick a smaller size (1080p, 720p or 480p) for a smaller file. It never enlarges.
+
 ## 8.5.0
 
 ### Added

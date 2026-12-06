@@ -20,8 +20,8 @@ mod trim;
 
 pub use audio_encoder::AacEncoder;
 pub use compress::{
-    compress, compress_watched, plan_compress, source_facts, source_fps, CompressPlan, Compressed,
-    Source,
+    audio_peaks, compress, compress_watched, plan_compress, source_facts, source_fps, CompressPlan,
+    Compressed, Source, PEAK_SECS,
 };
 pub use convert::Bgra2Nv12;
 pub use edit::{
