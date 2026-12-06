@@ -16,6 +16,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 const RULER: f32 = 18.0;
+const FRAME: f64 = 1.0 / 30.0;
 const TRACK: f32 = 58.0;
 const STRIP_TILES: usize = 14;
 const SEEK_EVERY: Duration = Duration::from_millis(110);
@@ -125,6 +126,12 @@ pub struct EditorState {
     job: Option<Job>,
     player: Option<Player>,
     cap_sel: usize,
+    zoom: f64,
+    toast: Option<(String, bool)>,
+    view_start: f64,
+    seen_pos: f64,
+    peaks: Vec<f32>,
+    peaks_rx: Option<Receiver<Vec<f32>>>,
     cap_tex: std::collections::HashMap<usize, (u64, egui::TextureHandle)>,
 }
 
@@ -209,6 +216,16 @@ impl EditorState {
                 self.plan = Plan::whole(i.duration);
                 player.set_segments(vec![(0.0, i.duration, 1.0)]);
                 self.strip = Some(spawn_strip(path, i.duration));
+                self.zoom = 1.0;
+                if i.audio_streams > 0 {
+                    let (tx, rx) = crossbeam_channel::bounded(1);
+                    let owned = path.to_path_buf();
+                    let tracks = i.audio_streams;
+                    std::thread::spawn(move || {
+                        let _ = tx.send(sc_ffmpeg::audio_peaks(&owned, tracks));
+                    });
+                    self.peaks_rx = Some(rx);
+                }
                 self.player = Some(player);
             }
             Ok(_) => self.error = Some("This clip has no length to edit.".into()),
@@ -317,6 +334,44 @@ impl EditorState {
         }
     }
 
+    fn save_frame(&mut self) {
+        let at = self.position();
+        let (w, _) = self
+            .player
+            .as_ref()
+            .map(Player::size)
+            .unwrap_or((1920, 1080));
+        let stem = self
+            .path
+            .file_stem()
+            .and_then(|n| n.to_str())
+            .unwrap_or("clip")
+            .to_string();
+        let dst = self
+            .path
+            .with_file_name(format!("{stem} frame {at:.1}s.png"));
+        let result = sc_ffmpeg::frame_at(&self.path, at, w.max(16))
+            .map_err(|e| e.to_string())
+            .and_then(|(fw, fh, rgb)| {
+                let file = std::fs::File::create(&dst).map_err(|e| e.to_string())?;
+                let mut enc = png::Encoder::new(std::io::BufWriter::new(file), fw, fh);
+                enc.set_color(png::ColorType::Rgb);
+                enc.set_depth(png::BitDepth::Eight);
+                let mut writer = enc.write_header().map_err(|e| e.to_string())?;
+                writer.write_image_data(&rgb).map_err(|e| e.to_string())
+            });
+        self.toast = Some(match result {
+            Ok(()) => (
+                format!(
+                    "Saved {}",
+                    dst.file_name().and_then(|n| n.to_str()).unwrap_or("frame")
+                ),
+                true,
+            ),
+            Err(e) => (format!("Couldn\u{2019}t save the frame: {e}"), false),
+        });
+    }
+
     fn do_keep_from(&mut self) -> bool {
         let at = self.position();
         if self.plan.keep_from(at) {
@@ -396,6 +451,9 @@ impl EditorState {
         if self.plan.has_piece_volume() && self.has_audio {
             out.push("piece volume changed".into());
         }
+        if let Some(h) = self.plan.scale_height {
+            out.push(format!("{h}p"));
+        }
         let texts = self
             .plan
             .captions
@@ -429,6 +487,42 @@ impl EditorState {
         }
         out
     }
+}
+
+/// Stretches where the sound stays under `thr` for at least `min` seconds, shortened by `pad`
+/// on each side so the cut keeps a little breathing room.
+fn silent_ranges(peaks: &[f32], thr: f32, min: f64, pad: f64) -> Vec<(f64, f64)> {
+    let per = sc_ffmpeg::PEAK_SECS;
+    let mut out = Vec::new();
+    let mut from: Option<usize> = None;
+    for i in 0..=peaks.len() {
+        let quiet = peaks.get(i).is_some_and(|v| *v < thr);
+        match (quiet, from) {
+            (true, None) => from = Some(i),
+            (false, Some(a)) => {
+                from = None;
+                let (t0, t1) = (a as f64 * per, i as f64 * per);
+                if t1 - t0 >= min && t1 - t0 - 2.0 * pad > 0.05 {
+                    out.push((t0 + pad, t1 - pad));
+                }
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
+fn kept_peak(st: &EditorState) -> f32 {
+    let per = sc_ffmpeg::PEAK_SECS;
+    st.plan
+        .segments
+        .iter()
+        .flat_map(|s| {
+            let a = (s.start / per) as usize;
+            let b = ((s.end / per) as usize + 1).min(st.peaks.len());
+            st.peaks[a.min(b)..b].iter().copied()
+        })
+        .fold(0.0, f32::max)
 }
 
 fn trim_num(v: f64) -> String {
@@ -469,6 +563,20 @@ fn spawn_strip(path: &Path, duration: f64) -> Strip {
     }
 }
 
+fn poll_peaks(st: &mut EditorState, ctx: &egui::Context) {
+    if let Some(rx) = &st.peaks_rx {
+        match rx.try_recv() {
+            Ok(peaks) => {
+                st.peaks = peaks;
+                st.peaks_rx = None;
+                ctx.request_repaint();
+            }
+            Err(TryRecvError::Empty) => ctx.request_repaint_after(Duration::from_millis(150)),
+            Err(TryRecvError::Disconnected) => st.peaks_rx = None,
+        }
+    }
+}
+
 fn poll_strip(st: &mut EditorState, ctx: &egui::Context) {
     let Some(strip) = st.strip.as_mut() else {
         return;
@@ -503,6 +611,7 @@ pub fn view(app: &mut ScApp, ui: &mut Ui, path: &Path) {
     let ctx = ui.ctx().clone();
     poll_job(app, &ctx);
     poll_strip(&mut app.editor, &ctx);
+    poll_peaks(&mut app.editor, &ctx);
 
     let name = path
         .file_name()
@@ -623,6 +732,9 @@ pub fn view(app: &mut ScApp, ui: &mut Ui, path: &Path) {
     if let Some(message) = transport(&mut app.editor, ui) {
         app.toast(message, ToastKind::Warn);
     }
+    if let Some((text, ok)) = app.editor.toast.take() {
+        app.toast(text, if ok { ToastKind::Ok } else { ToastKind::Error });
+    }
     ui.add_space(8.0);
     tools(&mut app.editor, ui);
     if result_notice(&mut app.editor, ui) {
@@ -652,26 +764,58 @@ fn handle_keys(st: &mut EditorState, ctx: &egui::Context) -> Option<&'static str
     if ctx.wants_keyboard_input() {
         return None;
     }
-    let (undo, redo, save, space, split, delete, left, right, shift, from_here, until_here) = ctx
-        .input_mut(|i| {
-            let redo = i.consume_key(Modifiers::COMMAND | Modifiers::SHIFT, Key::Z)
-                || i.consume_key(Modifiers::COMMAND, Key::Y);
-            let undo = i.consume_key(Modifiers::COMMAND, Key::Z);
-            let save = i.consume_key(Modifiers::COMMAND, Key::S);
-            (
-                undo,
-                redo,
-                save,
-                i.key_pressed(Key::Space),
-                i.key_pressed(Key::S) && !i.modifiers.any(),
-                i.key_pressed(Key::Delete) || i.key_pressed(Key::Backspace),
-                i.key_pressed(Key::ArrowLeft),
-                i.key_pressed(Key::ArrowRight),
-                i.modifiers.shift,
-                i.key_pressed(Key::OpenBracket),
-                i.key_pressed(Key::CloseBracket),
-            )
-        });
+    let (
+        undo,
+        redo,
+        save,
+        space,
+        split,
+        delete,
+        left,
+        right,
+        shift,
+        from_here,
+        until_here,
+        back,
+        fwd,
+        home,
+        end,
+    ) = ctx.input_mut(|i| {
+        let redo = i.consume_key(Modifiers::COMMAND | Modifiers::SHIFT, Key::Z)
+            || i.consume_key(Modifiers::COMMAND, Key::Y);
+        let undo = i.consume_key(Modifiers::COMMAND, Key::Z);
+        let save = i.consume_key(Modifiers::COMMAND, Key::S);
+        (
+            undo,
+            redo,
+            save,
+            i.key_pressed(Key::Space),
+            i.key_pressed(Key::S) && !i.modifiers.any(),
+            i.key_pressed(Key::Delete) || i.key_pressed(Key::Backspace),
+            i.key_pressed(Key::ArrowLeft),
+            i.key_pressed(Key::ArrowRight),
+            i.modifiers.shift,
+            i.key_pressed(Key::OpenBracket),
+            i.key_pressed(Key::CloseBracket),
+            i.key_pressed(Key::Comma),
+            i.key_pressed(Key::Period),
+            i.key_pressed(Key::Home),
+            i.key_pressed(Key::End),
+        )
+    });
+    if back || fwd || home || end {
+        let to = if home {
+            0.0
+        } else if end {
+            st.duration
+        } else {
+            st.position() + if back { -FRAME } else { FRAME }
+        };
+        if let Some(p) = st.player.as_mut() {
+            p.pause();
+        }
+        st.seek(to.clamp(0.0, st.duration));
+    }
     if (from_here && !st.do_keep_from()) || (until_here && !st.do_keep_until()) {
         return Some("Move the playhead inside a piece first");
     }
@@ -727,6 +871,8 @@ fn transport(st: &mut EditorState, ui: &mut Ui) -> Option<&'static str> {
     let mut split = false;
     let mut delete = false;
     let mut from_here = false;
+    let mut frame_png = false;
+    let mut fit = false;
     let mut until_here = false;
     let pos = st.scrub.unwrap_or_else(|| st.position());
     let playing = st.player.as_ref().is_some_and(Player::is_playing);
@@ -753,6 +899,14 @@ fn transport(st: &mut EditorState, ui: &mut Ui) -> Option<&'static str> {
                             widgets::quiet_button(ui, Some(icon::DELETE), "Delete piece").clicked();
                     });
                     split = widgets::quiet_button(ui, Some(icon::CUT), "Split here").clicked();
+                    frame_png = widgets::quiet_button(ui, None, "Save frame")
+                        .on_hover_text("Save the picture at the playhead as a PNG")
+                        .clicked();
+                    if st.zoom > 1.01 {
+                        fit = widgets::quiet_button(ui, None, "Fit")
+                            .on_hover_text("Show the whole clip")
+                            .clicked();
+                    }
                     until_here = widgets::quiet_button(ui, None, "End here")
                         .on_hover_text("Drop everything after the playhead ( ] )")
                         .clicked();
@@ -795,7 +949,7 @@ fn transport(st: &mut EditorState, ui: &mut Ui) -> Option<&'static str> {
             ));
         }
         let msg = if parts.is_empty() {
-            "Click to move the playhead. S splits, Delete removes the selected piece, [ and ] trim the start and end.".to_string()
+            "Click to move the playhead. S splits, Delete removes the piece, [ and ] trim the ends, comma and period step a frame, the wheel zooms.".to_string()
         } else {
             format!("{}.", parts.join(". "))
         };
@@ -805,6 +959,12 @@ fn transport(st: &mut EditorState, ui: &mut Ui) -> Option<&'static str> {
         if let Some(pl) = st.player.as_mut() {
             pl.toggle();
         }
+    }
+    if fit {
+        st.zoom = 1.0;
+    }
+    if frame_png {
+        st.save_frame();
     }
     if (from_here && !st.do_keep_from()) || (until_here && !st.do_keep_until()) {
         Some("Move the playhead inside a piece first")
@@ -822,24 +982,69 @@ impl EditorState {
         let p = pal_ui(ui);
         let dur = self.duration.max(0.1);
         let w = ui.available_width();
-        let (outer, _) = ui.allocate_exact_size(vec2(w, RULER + TRACK + 6.0), Sense::hover());
+        let (outer, outer_resp) =
+            ui.allocate_exact_size(vec2(w, RULER + TRACK + 6.0), Sense::hover());
         let track = Rect::from_min_max(
             pos2(outer.left() + 9.0, outer.top() + RULER),
             pos2(outer.right() - 9.0, outer.top() + RULER + TRACK),
         );
-        let x_of = |t: f64| track.left() + (t / dur) as f32 * track.width();
-        let t_of =
-            |x: f32| (((x - track.left()) / track.width().max(1.0)) as f64 * dur).clamp(0.0, dur);
+        let max_zoom = (dur / 0.5).clamp(1.0, 80.0);
+        self.zoom = self.zoom.clamp(1.0, max_zoom);
+        if outer_resp.hovered() {
+            let (scroll, shift, hover) = ui.input(|i| {
+                (
+                    i.smooth_scroll_delta,
+                    i.modifiers.shift,
+                    i.pointer.hover_pos(),
+                )
+            });
+            let span = dur / self.zoom;
+            if shift || scroll.x.abs() > scroll.y.abs() {
+                let d = if scroll.x.abs() > scroll.y.abs() {
+                    scroll.x
+                } else {
+                    scroll.y
+                };
+                self.view_start -= d as f64 / track.width().max(1.0) as f64 * span;
+            } else if scroll.y != 0.0 {
+                let frac = hover
+                    .map(|h| ((h.x - track.left()) / track.width().max(1.0)).clamp(0.0, 1.0))
+                    .unwrap_or(0.5) as f64;
+                let at = self.view_start + frac * span;
+                self.zoom = (self.zoom * (scroll.y as f64 * 0.006).exp()).clamp(1.0, max_zoom);
+                self.view_start = at - frac * dur / self.zoom;
+            }
+        }
+        let span = dur / self.zoom;
+        let here = self.scrub.unwrap_or(pos);
+        if (here - self.seen_pos).abs() > 1e-6 {
+            self.seen_pos = here;
+            if here < self.view_start || here > self.view_start + span {
+                self.view_start = here - span * 0.25;
+            }
+        }
+        self.view_start = self.view_start.clamp(0.0, (dur - span).max(0.0));
+        let (v0, v1) = (self.view_start, self.view_start + span);
+        let x_of = |t: f64| track.left() + ((t - v0) / span) as f32 * track.width();
+        let t_of = |x: f32| {
+            (v0 + ((x - track.left()) / track.width().max(1.0)) as f64 * span).clamp(0.0, dur)
+        };
         let painter = ui.painter().clone();
 
-        let steps = [0.5, 1.0, 2.0, 5.0, 10.0, 15.0, 30.0, 60.0, 120.0, 300.0];
+        let steps = [
+            0.1, 0.2, 0.5, 1.0, 2.0, 5.0, 10.0, 15.0, 30.0, 60.0, 120.0, 300.0,
+        ];
         let step = steps
             .iter()
             .copied()
-            .find(|s| s / dur * track.width() as f64 >= 64.0)
+            .find(|s| s / span * track.width() as f64 >= 64.0)
             .unwrap_or(300.0);
-        let mut k = 0.0;
-        while k <= dur + 1e-6 {
+        let mut k = (v0 / step).floor() * step;
+        while k <= v1 + 1e-6 {
+            if k < v0 - 1e-6 {
+                k += step;
+                continue;
+            }
             let x = x_of(k);
             painter.line_segment(
                 [pos2(x, track.top() - 6.0), pos2(x, track.top() - 2.0)],
@@ -854,19 +1059,24 @@ impl EditorState {
             );
             k += step;
         }
+        let painter = painter.with_clip_rect(Rect::from_min_max(
+            pos2(track.left() - 6.0, outer.top()),
+            pos2(track.right() + 6.0, outer.bottom()),
+        ));
 
         let round = Rounding::same(6.0);
         painter.rect_filled(track, round, p.card_hi);
         if let Some(strip) = &self.strip {
             let n = strip.tiles.len().max(1);
-            let tile_w = track.width() / n as f32;
             let clipped = painter.with_clip_rect(track);
             for (i, tile) in strip.tiles.iter().enumerate() {
                 let Some(tex) = tile else { continue };
-                let r = Rect::from_min_size(
-                    pos2(track.left() + tile_w * i as f32, track.top()),
-                    vec2(tile_w + 0.5, TRACK),
-                );
+                let a = x_of(i as f64 / n as f64 * dur);
+                let b = x_of((i + 1) as f64 / n as f64 * dur);
+                if b < track.left() || a > track.right() {
+                    continue;
+                }
+                let r = Rect::from_min_max(pos2(a, track.top()), pos2(b + 0.5, track.bottom()));
                 let [tw, th] = tex.size();
                 let ta = tw as f32 / th.max(1) as f32;
                 let ra = r.width() / r.height();
@@ -878,6 +1088,35 @@ impl EditorState {
                     Rect::from_min_max(pos2(0.0, (1.0 - keep) / 2.0), pos2(1.0, (1.0 + keep) / 2.0))
                 };
                 clipped.image(tex.id(), r, uv, Color32::WHITE);
+            }
+        }
+
+        if !self.peaks.is_empty() {
+            let clipped = painter.with_clip_rect(track);
+            clipped.rect_filled(
+                Rect::from_min_max(pos2(track.left(), track.bottom() - 22.0), track.max),
+                round,
+                Color32::from_black_alpha(90),
+            );
+            let per = sc_ffmpeg::PEAK_SECS;
+            let mut x = track.left();
+            while x < track.right() {
+                let a = (t_of(x) / per) as usize;
+                let b = ((t_of(x + 2.0) / per) as usize + 1).min(self.peaks.len());
+                let peak = self.peaks[a.min(b)..b]
+                    .iter()
+                    .fold(0.0f32, |m, v| m.max(*v));
+                if peak > 0.004 {
+                    let h = (peak.powf(0.6) * 20.0).max(1.5);
+                    clipped.line_segment(
+                        [
+                            pos2(x + 1.0, track.bottom() - 1.5),
+                            pos2(x + 1.0, track.bottom() - 1.5 - h),
+                        ],
+                        Stroke::new(1.6_f32, Color32::from_white_alpha(190)),
+                    );
+                }
+                x += 2.0;
             }
         }
 
@@ -893,7 +1132,11 @@ impl EditorState {
             gaps.push((cursor, dur));
         }
         for (a, b) in gaps {
-            let r = Rect::from_min_max(pos2(x_of(a), track.top()), pos2(x_of(b), track.bottom()));
+            let r = Rect::from_min_max(pos2(x_of(a), track.top()), pos2(x_of(b), track.bottom()))
+                .intersect(track);
+            if r.width() <= 0.0 {
+                continue;
+            }
             let g = painter.with_clip_rect(r);
             g.rect_filled(r, 0.0, Color32::from_black_alpha(205));
             let mut x = r.left() - TRACK;
@@ -948,6 +1191,9 @@ impl EditorState {
             };
             let edge = if is_start { seg.start } else { seg.end };
             let x = x_of(edge);
+            if x < track.left() - 8.0 || x > track.right() + 8.0 {
+                continue;
+            }
             let hit = Rect::from_center_size(pos2(x, track.center().y), vec2(18.0, TRACK + 8.0));
             let resp = ui.interact(hit, ui.id().with(("edge", sel, is_start)), Sense::drag());
             if resp.dragged() {
@@ -1202,6 +1448,52 @@ fn sound_tool(st: &mut EditorState, ui: &mut Ui) {
                     {
                         st.plan.set_piece_volume(sel, pct as f32 / 100.0);
                     }
+                },
+            );
+        }
+        if !st.peaks.is_empty() {
+            let peak = kept_peak(st);
+            if peak > 0.01 {
+                s.row(
+                    "Loudness",
+                    Some(&format!(
+                        "The loudest moment is at {:.0}%. Normalize lifts it to about 95%.",
+                        peak * st.plan.volume * 100.0
+                    )),
+                    |ui| {
+                        if widgets::quiet_button(ui, None, "Normalize").clicked() {
+                            st.plan.volume = (0.95 / peak).clamp(0.05, VOLUME_MAX);
+                            st.saved_volume = st.plan.volume;
+                        }
+                    },
+                );
+            }
+            let quiet: Vec<(f64, f64)> = silent_ranges(&st.peaks, 0.01, 1.0, 0.2)
+                .into_iter()
+                .filter(|(a, b)| st.plan.segments.iter().any(|s| s.start < *b && s.end > *a))
+                .collect();
+            let total: f64 = quiet.iter().map(|(a, b)| b - a).sum();
+            s.row(
+                "Silence",
+                Some(&if quiet.is_empty() {
+                    "No quiet stretch longer than a second.".to_string()
+                } else {
+                    format!(
+                        "{} quiet stretch{} of over a second, {:.0} s in all.",
+                        quiet.len(),
+                        if quiet.len() == 1 { "" } else { "es" },
+                        total
+                    )
+                }),
+                |ui| {
+                    ui.add_enabled_ui(!quiet.is_empty(), |ui| {
+                        if widgets::quiet_button(ui, Some(icon::CUT), "Cut silence").clicked() {
+                            for (a, b) in &quiet {
+                                st.plan.remove_range(*a, *b);
+                            }
+                            st.selected = 0;
+                        }
+                    });
                 },
             );
         }
@@ -1973,6 +2265,22 @@ fn save_dialog(
             });
             ui.add_space(12.0);
         }
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("Size").size(14.0).color(p.text));
+            ui.add_space(8.0);
+            widgets::segmented(
+                ui,
+                &mut st.plan.scale_height,
+                &[
+                    (None, "Original"),
+                    (Some(1080), "1080p"),
+                    (Some(720), "720p"),
+                    (Some(480), "480p"),
+                ],
+            );
+        });
+        widgets::secondary(ui, "Smaller pictures make smaller files. Never enlarges.");
+        ui.add_space(12.0);
         widgets::segmented(
             ui,
             &mut st.mode,
@@ -3159,5 +3467,22 @@ mod tests {
         assert!(st.precise);
         assert!(st.undo.is_empty() && st.redo.is_empty());
         assert!(st.summary().is_empty());
+    }
+
+    #[test]
+    fn long_quiet_stretches_are_found_and_keep_a_margin() {
+        let per = sc_ffmpeg::PEAK_SECS;
+        let n = |secs: f64| (secs / per) as usize;
+        let mut peaks = vec![0.5f32; n(2.0)];
+        peaks.extend(vec![0.0; n(3.0)]);
+        peaks.extend(vec![0.5; n(1.0)]);
+        peaks.extend(vec![0.0; n(0.5)]);
+        peaks.extend(vec![0.5; n(1.0)]);
+        let found = silent_ranges(&peaks, 0.01, 1.0, 0.2);
+        assert_eq!(found.len(), 1);
+        assert!(
+            (found[0].0 - 2.2).abs() < 0.03 && (found[0].1 - 4.8).abs() < 0.03,
+            "{found:?}"
+        );
     }
 }

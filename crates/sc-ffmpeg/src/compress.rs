@@ -171,6 +171,20 @@ pub fn plan_compress(src: &Source, opts: &CompressOptions) -> CompressPlan {
     }
 }
 
+/// Loudest sample in each `PEAK_SECS` slice of the clip's sound, 0 to 1. Empty without sound.
+pub const PEAK_SECS: f64 = 0.02;
+
+pub fn audio_peaks(path: &Path, tracks: usize) -> Vec<f32> {
+    if tracks == 0 {
+        return Vec::new();
+    }
+    let mix = decode_audio_mix(path, tracks);
+    let per = (crate::AUDIO_RATE as f64 * PEAK_SECS) as usize * 2;
+    mix.chunks(per.max(2))
+        .map(|c| c.iter().fold(0.0f32, |m, v| m.max(v.abs())))
+        .collect()
+}
+
 pub(crate) fn decode_audio_mix(path: &Path, tracks: usize) -> Vec<f32> {
     let stop = Arc::new(AtomicBool::new(false));
     let streams: Vec<Vec<f32>> = (0..tracks)

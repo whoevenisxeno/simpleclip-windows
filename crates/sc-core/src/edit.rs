@@ -150,6 +150,7 @@ pub struct Plan {
     pub flip_v: bool,
     pub overlay: Option<std::sync::Arc<Overlay>>,
     pub captions: Vec<Caption>,
+    pub scale_height: Option<u32>,
 }
 
 impl Default for Plan {
@@ -172,6 +173,7 @@ impl Plan {
             flip_v: false,
             overlay: None,
             captions: Vec::new(),
+            scale_height: None,
         }
     }
 
@@ -237,6 +239,35 @@ impl Plan {
         }
         self.segments.truncate(i + 1);
         true
+    }
+
+    /// Removes the source interval from `a` to `b` from every piece, splitting where needed.
+    /// The last remaining piece is never removed. Returns how many seconds were cut.
+    pub fn remove_range(&mut self, a: f64, b: f64) -> f64 {
+        if b - a <= 0.0 {
+            return 0.0;
+        }
+        let mut cut = 0.0;
+        let mut out: Vec<Segment> = Vec::new();
+        for s in &self.segments {
+            let (lo, hi) = (a.max(s.start), b.min(s.end));
+            if hi - lo <= 0.0 {
+                out.push(*s);
+                continue;
+            }
+            cut += hi - lo;
+            if lo - s.start >= MIN_SEGMENT {
+                out.push(Segment { end: lo, ..*s });
+            }
+            if s.end - hi >= MIN_SEGMENT {
+                out.push(Segment { start: hi, ..*s });
+            }
+        }
+        if out.is_empty() {
+            return 0.0;
+        }
+        self.segments = out;
+        cut
     }
 
     pub fn has_speed_change(&self) -> bool {
@@ -367,6 +398,7 @@ impl Plan {
             && !self.has_speed_change()
             && !self.has_piece_volume()
             && self.captions.is_empty()
+            && self.scale_height.is_none()
             && (self.volume - 1.0).abs() < 1e-6
             && !self.has_audio_shift()
             && self.fade_in <= 0.0
@@ -409,7 +441,14 @@ impl Plan {
 
     pub fn output_size(&self, w: u32, h: u32) -> (u32, u32) {
         let (_, _, cw, ch) = self.crop_pixels(w, h);
-        (cw, ch)
+        match self.scale_height {
+            Some(target) if target >= 2 && target < ch => {
+                let nh = (target & !1).max(2);
+                let nw = ((cw as f64 * nh as f64 / ch as f64).round() as u32 & !1).max(2);
+                (nw, nh)
+            }
+            _ => (cw, ch),
+        }
     }
 
     pub fn fade_gain(&self, out_t: f64, out_total: f64) -> f32 {
@@ -691,6 +730,28 @@ mod tests {
         let (twice, _, _) = orient(&flipped, w, h, 90, false, false);
         let (once, _, _) = orient(&src, 3, 2, 90, true, false);
         assert_eq!(reds(&once), reds(&twice));
+    }
+
+    #[test]
+    fn removing_a_range_splits_and_trims_pieces() {
+        let mut p = Plan::whole(10.0);
+        let cut = p.remove_range(3.0, 5.0);
+        assert!((cut - 2.0).abs() < 1e-9);
+        assert_eq!(p.segments.len(), 2);
+        assert_eq!((p.segments[0].end, p.segments[1].start), (3.0, 5.0));
+        assert!((p.kept_secs() - 8.0).abs() < 1e-9);
+        assert_eq!(p.remove_range(0.0, 10.0), 0.0);
+        assert!((p.kept_secs() - 8.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn scaling_the_height_keeps_the_proportions_and_never_enlarges() {
+        let mut p = Plan::whole(1.0);
+        p.scale_height = Some(720);
+        assert_eq!(p.output_size(1920, 1080), (1280, 720));
+        assert_eq!(p.output_size(1280, 720), (1280, 720));
+        assert_eq!(p.output_size(640, 360), (640, 360));
+        assert!(!p.is_plain_cut());
     }
 
     #[test]
