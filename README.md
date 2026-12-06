@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="docs/screenshots/banner.png?v=2" alt="SimpleClip, instant replay for Windows. It already happened. Keep it anyway." width="100%">
+  <img src="docs/screenshots/banner.png?v=3" alt="SimpleClip, instant replay for Windows. Why go extra, when you can go simple." width="100%">
 </p>
 
 <p align="center">
