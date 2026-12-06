@@ -11,6 +11,7 @@ pub struct Segment {
     pub start: f64,
     pub end: f64,
     pub speed: f64,
+    pub volume: f32,
 }
 
 impl Segment {
@@ -19,6 +20,7 @@ impl Segment {
             start,
             end,
             speed: 1.0,
+            volume: 1.0,
         }
     }
 
@@ -87,6 +89,54 @@ pub struct Overlay {
     pub rgba: Vec<u8>,
 }
 
+pub const CAPTION_SIZE_MIN: f32 = 0.025;
+pub const CAPTION_SIZE_MAX: f32 = 0.2;
+pub const CAPTION_MAX_CHARS: usize = 200;
+
+/// Text drawn over the picture between two moments of the original clip.
+/// `x` and `y` are the centre of the text as a fraction of the saved picture,
+/// `size` is the text height as a fraction of the picture height.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Caption {
+    pub text: String,
+    pub start: f64,
+    pub end: f64,
+    pub x: f32,
+    pub y: f32,
+    pub size: f32,
+    pub color: [u8; 3],
+    pub boxed: bool,
+}
+
+impl Caption {
+    pub fn new(start: f64, end: f64) -> Self {
+        Self {
+            text: "Your text".into(),
+            start,
+            end,
+            x: 0.5,
+            y: 0.88,
+            size: 0.06,
+            color: [255, 255, 255],
+            boxed: true,
+        }
+    }
+
+    pub fn shown_at(&self, t: f64) -> bool {
+        t >= self.start && t < self.end && !self.text.trim().is_empty()
+    }
+
+    fn clamped(mut self, duration: f64) -> Self {
+        self.text = self.text.chars().take(CAPTION_MAX_CHARS).collect();
+        self.start = self.start.clamp(0.0, duration);
+        self.end = self.end.clamp(self.start, duration);
+        self.x = self.x.clamp(0.0, 1.0);
+        self.y = self.y.clamp(0.0, 1.0);
+        self.size = self.size.clamp(CAPTION_SIZE_MIN, CAPTION_SIZE_MAX);
+        self
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct Plan {
     pub segments: Vec<Segment>,
@@ -99,6 +149,7 @@ pub struct Plan {
     pub flip_h: bool,
     pub flip_v: bool,
     pub overlay: Option<std::sync::Arc<Overlay>>,
+    pub captions: Vec<Caption>,
 }
 
 impl Default for Plan {
@@ -120,6 +171,7 @@ impl Plan {
             flip_h: false,
             flip_v: false,
             overlay: None,
+            captions: Vec::new(),
         }
     }
 
@@ -151,6 +203,40 @@ impl Plan {
 
     pub fn has_audio_shift(&self) -> bool {
         self.audio_shift.abs() > 1e-6
+    }
+
+    pub fn has_piece_volume(&self) -> bool {
+        self.segments.iter().any(|s| (s.volume - 1.0).abs() > 1e-6)
+    }
+
+    pub fn set_piece_volume(&mut self, index: usize, volume: f32) {
+        if let Some(s) = self.segments.get_mut(index) {
+            s.volume = volume.clamp(0.0, VOLUME_MAX);
+        }
+    }
+
+    /// Drops everything before `t`. False when `t` is outside the kept pieces.
+    pub fn keep_from(&mut self, t: f64) -> bool {
+        let Some(i) = self.segment_at(t) else {
+            return false;
+        };
+        if t - self.segments[i].start >= MIN_SEGMENT {
+            self.segments[i].start = t;
+        }
+        self.segments.drain(..i);
+        true
+    }
+
+    /// Drops everything after `t`. False when `t` is outside the kept pieces.
+    pub fn keep_until(&mut self, t: f64) -> bool {
+        let Some(i) = self.segment_at(t) else {
+            return false;
+        };
+        if self.segments[i].end - t >= MIN_SEGMENT {
+            self.segments[i].end = t;
+        }
+        self.segments.truncate(i + 1);
+        true
     }
 
     pub fn has_speed_change(&self) -> bool {
@@ -188,6 +274,7 @@ impl Plan {
                 start: at,
                 end: s.end,
                 speed: s.speed,
+                volume: s.volume,
             },
         );
         Some(i + 1)
@@ -227,13 +314,18 @@ impl Plan {
             s.start = s.start.clamp(0.0, duration);
             s.end = s.end.clamp(0.0, duration);
             s.speed = s.speed.clamp(SPEED_MIN, SPEED_MAX);
+            s.volume = s.volume.clamp(0.0, VOLUME_MAX);
         }
         self.segments.retain(|s| s.len() >= MIN_SEGMENT * 0.5);
         self.segments.sort_by(|a, b| a.start.total_cmp(&b.start));
         let mut merged: Vec<Segment> = Vec::new();
         for mut s in self.segments.drain(..) {
             match merged.last_mut() {
-                Some(last) if s.start <= last.end + 1e-6 && (s.speed - last.speed).abs() < 1e-9 => {
+                Some(last)
+                    if s.start <= last.end + 1e-6
+                        && (s.speed - last.speed).abs() < 1e-9
+                        && (s.volume - last.volume).abs() < 1e-6 =>
+                {
                     last.end = last.end.max(s.end)
                 }
                 Some(last) => {
@@ -254,6 +346,12 @@ impl Plan {
         self.fade_in = self.fade_in.clamp(0.0, FADE_MAX);
         self.fade_out = self.fade_out.clamp(0.0, FADE_MAX);
         self.turn %= 360;
+        let captions = std::mem::take(&mut self.captions);
+        self.captions = captions
+            .into_iter()
+            .map(|c| c.clamped(duration))
+            .filter(|c| c.end - c.start >= 0.05)
+            .collect();
         self.crop = self.crop.map(Crop::clamped).filter(|c| !c.is_full());
     }
 
@@ -267,6 +365,8 @@ impl Plan {
     pub fn is_plain_cut(&self) -> bool {
         self.segments.len() == 1
             && !self.has_speed_change()
+            && !self.has_piece_volume()
+            && self.captions.is_empty()
             && (self.volume - 1.0).abs() < 1e-6
             && !self.has_audio_shift()
             && self.fade_in <= 0.0
@@ -591,5 +691,48 @@ mod tests {
         let (twice, _, _) = orient(&flipped, w, h, 90, false, false);
         let (once, _, _) = orient(&src, 3, 2, 90, true, false);
         assert_eq!(reds(&once), reds(&twice));
+    }
+
+    #[test]
+    fn keeping_from_and_until_a_moment_drops_the_rest() {
+        let mut p = Plan::whole(10.0);
+        p.split(3.0);
+        p.split(6.0);
+        assert!(p.keep_from(4.0));
+        assert_eq!(p.segments.len(), 2);
+        assert_eq!(p.bounds().0, 4.0);
+        assert!(p.keep_until(5.0));
+        assert_eq!(p.segments.len(), 1);
+        assert_eq!(p.bounds(), (4.0, 5.0));
+        assert!(!p.keep_from(9.0));
+    }
+
+    #[test]
+    fn a_piece_volume_is_not_a_plain_cut_and_stops_pieces_merging() {
+        let mut p = Plan::whole(10.0);
+        p.split(5.0);
+        p.set_piece_volume(1, 0.0);
+        assert!(p.has_piece_volume());
+        p.clamp_to(10.0);
+        assert_eq!(p.segments.len(), 2);
+        let mut q = Plan::whole(10.0);
+        q.set_piece_volume(0, 0.5);
+        assert!(!q.is_plain_cut());
+    }
+
+    #[test]
+    fn captions_are_clamped_and_make_the_cut_non_plain() {
+        let mut p = Plan::whole(10.0);
+        let mut c = Caption::new(-3.0, 40.0);
+        c.size = 5.0;
+        c.x = -1.0;
+        p.captions = vec![c, Caption::new(2.0, 2.0)];
+        assert!(!p.is_plain_cut());
+        p.clamp_to(10.0);
+        assert_eq!(p.captions.len(), 1);
+        let c = &p.captions[0];
+        assert_eq!((c.start, c.end, c.x), (0.0, 10.0, 0.0));
+        assert_eq!(c.size, CAPTION_SIZE_MAX);
+        assert!(c.shown_at(1.0) && !c.shown_at(10.0));
     }
 }

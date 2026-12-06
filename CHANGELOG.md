@@ -2,6 +2,13 @@
 
 Versions: a big update raises the first number, a minor update the middle one, and a bug fix the last one.
 
+## 8.5.0
+
+### Added
+- Text in the editor. A new Text tool puts words on the picture for as long as you choose: type it, drag it into place, pick the size and colour, and add a dark box behind it if the picture is busy. Add as many as you like. They show in the preview and are saved into the clip.
+- A volume for each piece. After splitting a clip, the Sound tool can make just the selected piece louder, quieter or silent. Silent pieces are marked on the timeline.
+- Start here and End here, next to Split here (or the [ and ] keys), drop everything before or after the playhead in one click.
+
 ## 8.4.0
 
 ### Added

@@ -1,6 +1,7 @@
 #![cfg(any(target_os = "linux", windows))]
 
 mod audio_encoder;
+pub mod caption;
 mod compress;
 mod convert;
 mod edit;

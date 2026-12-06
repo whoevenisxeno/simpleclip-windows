@@ -202,6 +202,11 @@ fn edit_audio(mix: &[f32], plan: &Plan) -> Vec<f32> {
         let a = ((seg.start * AUDIO_RATE as f64) as usize * 2).min(mix.len()) & !1;
         let b = ((seg.end * AUDIO_RATE as f64) as usize * 2).min(mix.len()) & !1;
         let mut piece = mix[a..b.max(a)].to_vec();
+        if (seg.volume - 1.0).abs() > 1e-6 {
+            for v in piece.iter_mut() {
+                *v = (*v * seg.volume).clamp(-1.0, 1.0);
+            }
+        }
         let frames = piece.len() / 2;
         let ramp = JOIN_FADE.min(frames / 2);
         for f in 0..ramp {
@@ -505,7 +510,10 @@ pub fn render_painted(
     let kbps = video_kbps(src, info.duration, scale);
     let total_out = plan.output_secs().max(0.1);
 
-    let audio = if info.audio_streams > 0 && plan.volume > 0.001 {
+    let audio = if info.audio_streams > 0
+        && plan.volume > 0.001
+        && plan.segments.iter().any(|s| s.volume > 0.001)
+    {
         let mix = decode_audio_mix(src, info.audio_streams);
         let mut edited = edit_audio(&mix, &plan);
         edited.truncate(((total_out * AUDIO_RATE as f64) as usize * 2).min(edited.len()) & !1);
@@ -562,6 +570,21 @@ pub fn render_painted(
     };
     let mut conv = Converter::new(out);
     let pixels = plan.needs_pixels();
+    let captions: Vec<(f64, f64, i64, i64, Stamp)> = plan
+        .captions
+        .iter()
+        .filter_map(|c| {
+            let b = crate::caption::bitmap(c, out.0 as usize, out.1 as usize)?;
+            let (x, y) = crate::caption::origin(c, &b, out.0 as usize, out.1 as usize);
+            Some((
+                c.start,
+                c.end,
+                x,
+                y,
+                Stamp::from_rgba(b.width, b.height, &b.rgba),
+            ))
+        })
+        .collect();
     let mut last_out = f64::NEG_INFINITY;
     let mut first_out: Option<f64> = None;
     let mut frame = ff::frame::Video::empty();
@@ -592,6 +615,18 @@ pub fn render_painted(
         } else {
             conv.plain(frame)?
         };
+        if !captions.is_empty() {
+            let mut canvas = Canvas {
+                width: out.0 as usize,
+                height: out.1 as usize,
+                nv12: &mut nv12,
+            };
+            for (a, b, x, y, stamp) in &captions {
+                if t >= *a && t < *b {
+                    canvas.stamp(*x, *y, stamp);
+                }
+            }
+        }
         if let Some(paint) = paint.as_mut() {
             paint(
                 t,
@@ -698,6 +733,7 @@ mod tests {
                 start: *a,
                 end: *b,
                 speed: *s,
+                volume: 1.0,
             })
             .collect();
         plan
@@ -1119,5 +1155,54 @@ mod tests {
     fn bitrate_follows_the_source_and_stays_in_range() {
         let kbps = video_kbps(Path::new("missing.mp4"), 10.0, 1.0);
         assert_eq!(kbps, MIN_KBPS);
+    }
+
+    #[test]
+    fn a_caption_lights_up_its_area_only_while_it_is_shown() {
+        let dir = workdir("caption");
+        let src = dir.join("source.mp4");
+        if !make_clip(&src, 4, 320, 180, true) {
+            return;
+        }
+        let mut plan = Plan::whole(4.0);
+        let mut c = sc_core::edit::Caption::new(0.0, 2.0);
+        c.text = "HELLO".into();
+        c.boxed = true;
+        c.color = [255, 255, 255];
+        c.y = 0.85;
+        plan.captions = vec![c];
+        let dst = dir.join("caption.mp4");
+        render(&src, &dst, &plan, &Progress::default()).unwrap();
+        let (_, _, was) = crate::frame_at(&src, 1.0, 320).unwrap();
+        let (_, _, on) = crate::frame_at(&dst, 1.0, 320).unwrap();
+        let (_, _, off) = crate::frame_at(&dst, 3.0, 320).unwrap();
+        let (_, _, was_off) = crate::frame_at(&src, 3.0, 320).unwrap();
+        let diff = |a: &[u8], b: &[u8]| {
+            a.iter()
+                .zip(b)
+                .map(|(x, y)| (*x as i32 - *y as i32).unsigned_abs() as u64)
+                .sum::<u64>()
+        };
+        assert!(
+            diff(&on, &was) > 20_000,
+            "caption not drawn: {}",
+            diff(&on, &was)
+        );
+        assert!(diff(&off, &was_off) < diff(&on, &was) / 4);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_silent_piece_has_no_sound_and_others_keep_theirs() {
+        let rate = AUDIO_RATE as usize;
+        let mix = vec![0.5f32; rate * 4 * 2];
+        let mut plan = Plan::whole(4.0);
+        plan.split(2.0);
+        plan.set_piece_volume(1, 0.0);
+        let out = edit_audio(&mix, &plan);
+        let loud = out[rate * 2].abs();
+        let quiet = out[rate * 2 * 3].abs();
+        assert!(loud > 0.4, "{loud}");
+        assert!(quiet < 0.001, "{quiet}");
     }
 }

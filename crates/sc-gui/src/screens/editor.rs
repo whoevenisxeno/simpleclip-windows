@@ -3,8 +3,13 @@ use crate::player::{Player, View};
 use crate::theme::{self, icon, pal_ui};
 use crate::widgets;
 use crossbeam_channel::{Receiver, TryRecvError};
-use egui::{pos2, vec2, Color32, Key, Modifiers, Rect, RichText, Rounding, Sense, Stroke, Ui};
-use sc_core::edit::{Crop, Plan, AUDIO_SHIFT_MAX, MIN_CROP};
+use egui::{
+    pos2, vec2, Color32, Key, Modifiers, Rect, RichText, Rounding, Sense, Stroke, Ui, Vec2,
+};
+use sc_core::edit::{
+    Caption, Crop, Plan, AUDIO_SHIFT_MAX, CAPTION_MAX_CHARS, CAPTION_SIZE_MAX, CAPTION_SIZE_MIN,
+    MIN_CROP, VOLUME_MAX,
+};
 use sc_ffmpeg::EditProgress;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -36,6 +41,7 @@ pub enum Tool {
     #[default]
     Speed,
     Sound,
+    Text,
     Fades,
     Crop,
     Rotate,
@@ -118,6 +124,8 @@ pub struct EditorState {
     strip: Option<Strip>,
     job: Option<Job>,
     player: Option<Player>,
+    cap_sel: usize,
+    cap_tex: std::collections::HashMap<usize, (u64, egui::TextureHandle)>,
 }
 
 impl EditorState {
@@ -144,6 +152,7 @@ impl EditorState {
         self.plan.fade_in = 0.0;
         self.plan.fade_out = 0.0;
         self.plan.audio_shift = 0.0;
+        self.plan.captions.clear();
         self.tool = Tool::Speed;
         self.save_open = false;
         match name {
@@ -153,6 +162,13 @@ impl EditorState {
             "editor-sound" => {
                 self.tool = Tool::Sound;
                 self.plan.audio_shift = 0.12;
+            }
+            "editor-text" => {
+                self.tool = Tool::Text;
+                let mut c = Caption::new(0.0, d);
+                c.text = "Clutch of the night".into();
+                self.plan.captions = vec![c];
+                self.cap_sel = 0;
             }
             "editor-fades" => {
                 self.tool = Tool::Fades;
@@ -301,6 +317,33 @@ impl EditorState {
         }
     }
 
+    fn do_keep_from(&mut self) -> bool {
+        let at = self.position();
+        if self.plan.keep_from(at) {
+            self.selected = 0;
+            true
+        } else {
+            false
+        }
+    }
+
+    fn do_keep_until(&mut self) -> bool {
+        let at = self.position();
+        if self.plan.keep_until(at) {
+            self.selected = self.plan.segments.len() - 1;
+            true
+        } else {
+            false
+        }
+    }
+
+    fn piece_gain(&self) -> f32 {
+        self.plan
+            .segment_at(self.position())
+            .map(|i| self.plan.segments[i].volume)
+            .unwrap_or(1.0)
+    }
+
     fn do_delete(&mut self) -> bool {
         if self.plan.remove(self.selected) {
             self.selected = self.selected.min(self.plan.segments.len() - 1);
@@ -349,6 +392,22 @@ impl EditorState {
             } else if (self.plan.volume - 1.0).abs() > 1e-6 {
                 out.push(format!("{:.0}% volume", self.plan.volume * 100.0));
             }
+        }
+        if self.plan.has_piece_volume() && self.has_audio {
+            out.push("piece volume changed".into());
+        }
+        let texts = self
+            .plan
+            .captions
+            .iter()
+            .filter(|c| !c.text.trim().is_empty())
+            .count();
+        if texts > 0 {
+            out.push(if texts == 1 {
+                "1 text".into()
+            } else {
+                format!("{texts} texts")
+            });
         }
         if self.plan.fade_in > 0.0 {
             out.push(format!("{}s fade in", trim_num(self.plan.fade_in)));
@@ -525,7 +584,7 @@ pub fn view(app: &mut ScApp, ui: &mut Ui, path: &Path) {
                 .iter()
                 .map(|s| (s.start, s.end, s.speed))
                 .collect(),
-            st.plan.volume * st.fade_now(),
+            st.plan.volume * st.piece_gain() * st.fade_now(),
         )
     };
     let shift = app.editor.plan.audio_shift;
@@ -548,6 +607,7 @@ pub fn view(app: &mut ScApp, ui: &mut Ui, path: &Path) {
         } else if resp.clicked() {
             toggle_play = true;
         }
+        caption_layer(st, ui, rect);
         let rate = st.player.as_ref().map(Player::rate).unwrap_or(1.0);
         if (rate - 1.0).abs() > 1e-6 {
             speed_badge(ui, rect, rate);
@@ -592,23 +652,29 @@ fn handle_keys(st: &mut EditorState, ctx: &egui::Context) -> Option<&'static str
     if ctx.wants_keyboard_input() {
         return None;
     }
-    let (undo, redo, save, space, split, delete, left, right, shift) = ctx.input_mut(|i| {
-        let redo = i.consume_key(Modifiers::COMMAND | Modifiers::SHIFT, Key::Z)
-            || i.consume_key(Modifiers::COMMAND, Key::Y);
-        let undo = i.consume_key(Modifiers::COMMAND, Key::Z);
-        let save = i.consume_key(Modifiers::COMMAND, Key::S);
-        (
-            undo,
-            redo,
-            save,
-            i.key_pressed(Key::Space),
-            i.key_pressed(Key::S) && !i.modifiers.any(),
-            i.key_pressed(Key::Delete) || i.key_pressed(Key::Backspace),
-            i.key_pressed(Key::ArrowLeft),
-            i.key_pressed(Key::ArrowRight),
-            i.modifiers.shift,
-        )
-    });
+    let (undo, redo, save, space, split, delete, left, right, shift, from_here, until_here) = ctx
+        .input_mut(|i| {
+            let redo = i.consume_key(Modifiers::COMMAND | Modifiers::SHIFT, Key::Z)
+                || i.consume_key(Modifiers::COMMAND, Key::Y);
+            let undo = i.consume_key(Modifiers::COMMAND, Key::Z);
+            let save = i.consume_key(Modifiers::COMMAND, Key::S);
+            (
+                undo,
+                redo,
+                save,
+                i.key_pressed(Key::Space),
+                i.key_pressed(Key::S) && !i.modifiers.any(),
+                i.key_pressed(Key::Delete) || i.key_pressed(Key::Backspace),
+                i.key_pressed(Key::ArrowLeft),
+                i.key_pressed(Key::ArrowRight),
+                i.modifiers.shift,
+                i.key_pressed(Key::OpenBracket),
+                i.key_pressed(Key::CloseBracket),
+            )
+        });
+    if (from_here && !st.do_keep_from()) || (until_here && !st.do_keep_until()) {
+        return Some("Move the playhead inside a piece first");
+    }
     if undo {
         st.undo();
     }
@@ -660,6 +726,8 @@ fn transport(st: &mut EditorState, ui: &mut Ui) -> Option<&'static str> {
     let mut play = false;
     let mut split = false;
     let mut delete = false;
+    let mut from_here = false;
+    let mut until_here = false;
     let pos = st.scrub.unwrap_or_else(|| st.position());
     let playing = st.player.as_ref().is_some_and(Player::is_playing);
     let can_delete = st.plan.segments.len() > 1;
@@ -685,6 +753,12 @@ fn transport(st: &mut EditorState, ui: &mut Ui) -> Option<&'static str> {
                             widgets::quiet_button(ui, Some(icon::DELETE), "Delete piece").clicked();
                     });
                     split = widgets::quiet_button(ui, Some(icon::CUT), "Split here").clicked();
+                    until_here = widgets::quiet_button(ui, None, "End here")
+                        .on_hover_text("Drop everything after the playhead ( ] )")
+                        .clicked();
+                    from_here = widgets::quiet_button(ui, None, "Start here")
+                        .on_hover_text("Drop everything before the playhead ( [ )")
+                        .clicked();
                 });
             });
         });
@@ -721,7 +795,7 @@ fn transport(st: &mut EditorState, ui: &mut Ui) -> Option<&'static str> {
             ));
         }
         let msg = if parts.is_empty() {
-            "Click to move the playhead. S splits, Delete removes the selected piece.".to_string()
+            "Click to move the playhead. S splits, Delete removes the selected piece, [ and ] trim the start and end.".to_string()
         } else {
             format!("{}.", parts.join(". "))
         };
@@ -732,7 +806,9 @@ fn transport(st: &mut EditorState, ui: &mut Ui) -> Option<&'static str> {
             pl.toggle();
         }
     }
-    if split && !st.do_split() {
+    if (from_here && !st.do_keep_from()) || (until_here && !st.do_keep_until()) {
+        Some("Move the playhead inside a piece first")
+    } else if split && !st.do_split() {
         Some("Move the playhead inside a piece to split it")
     } else if delete && !st.do_delete() {
         Some("A clip needs at least one piece")
@@ -950,6 +1026,37 @@ impl EditorState {
             }
         }
 
+        for (i, c) in self.plan.captions.iter().enumerate() {
+            let bar = Rect::from_min_max(
+                pos2(x_of(c.start), track.bottom() - 5.0),
+                pos2(x_of(c.end).max(x_of(c.start) + 3.0), track.bottom() - 1.0),
+            );
+            let on = self.tool == Tool::Text && i == self.cap_sel;
+            painter.rect_filled(
+                bar,
+                Rounding::same(2.0),
+                if on {
+                    p.accent
+                } else {
+                    Color32::from_white_alpha(200)
+                },
+            );
+        }
+        for seg in &self.plan.segments {
+            if seg.volume < 0.001 && self.has_audio {
+                let x = x_of(seg.start) + 8.0;
+                if x_of(seg.end) - x > 40.0 {
+                    painter.text(
+                        pos2(x, track.bottom() - 10.0),
+                        egui::Align2::LEFT_BOTTOM,
+                        "muted",
+                        egui::FontId::new(10.5, theme::semibold()),
+                        Color32::WHITE,
+                    );
+                }
+            }
+        }
+
         let head = x_of(self.scrub.unwrap_or(pos).clamp(0.0, dur));
         painter.line_segment(
             [
@@ -979,6 +1086,7 @@ fn tools(st: &mut EditorState, ui: &mut Ui) {
             &[
                 (Tool::Speed, "Speed"),
                 (Tool::Sound, "Sound"),
+                (Tool::Text, "Text"),
                 (Tool::Fades, "Fades"),
                 (Tool::Crop, "Crop"),
                 (Tool::Rotate, "Rotate"),
@@ -989,6 +1097,7 @@ fn tools(st: &mut EditorState, ui: &mut Ui) {
     ui.add_enabled_ui(!busy, |ui| match st.tool {
         Tool::Speed => speed_tool(st, ui),
         Tool::Sound => sound_tool(st, ui),
+        Tool::Text => text_tool(st, ui),
         Tool::Fades => fade_tool(st, ui),
         Tool::Crop => crop_tool(st, ui),
         Tool::Rotate => rotate_tool(st, ui),
@@ -1073,6 +1182,29 @@ fn sound_tool(st: &mut EditorState, ui: &mut Ui) {
                 }
             },
         );
+        let pieces = st.plan.segments.len();
+        if pieces > 1 {
+            let sel = st.selected.min(pieces - 1);
+            s.row(
+                &format!("Piece {} of {}", sel + 1, pieces),
+                Some("Louder, quieter or silent for just the selected piece."),
+                |ui| {
+                    let mut pct = (st.plan.segments[sel].volume * 100.0).round() as u32;
+                    widgets::value_label(
+                        ui,
+                        &if pct == 0 {
+                            "Silent".to_string()
+                        } else {
+                            format!("{pct}%")
+                        },
+                    );
+                    if widgets::percent_slider(ui, &mut pct, (VOLUME_MAX * 100.0) as u32).changed()
+                    {
+                        st.plan.set_piece_volume(sel, pct as f32 / 100.0);
+                    }
+                },
+            );
+        }
         s.row(
             "Mute",
             Some("Removes all sound from the saved clip."),
@@ -1195,6 +1327,283 @@ fn rotate_tool(st: &mut EditorState, ui: &mut Ui) {
     if before != (st.plan.turn, st.plan.flip_h, st.plan.flip_v) {
         st.plan.crop = None;
         st.shape = None;
+    }
+}
+
+fn caption_hash(c: &Caption, w: u32, h: u32) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    c.text.hash(&mut hasher);
+    c.size.to_bits().hash(&mut hasher);
+    c.color.hash(&mut hasher);
+    c.boxed.hash(&mut hasher);
+    (w, h).hash(&mut hasher);
+    hasher.finish()
+}
+
+fn caption_layer(st: &mut EditorState, ui: &mut Ui, rect: Rect) {
+    if st.plan.captions.is_empty() {
+        return;
+    }
+    let p = pal_ui(ui);
+    let (sw, sh) = st.player.as_ref().map(Player::size).unwrap_or((16, 9));
+    let (ow, oh) = st.plan.output_size(sw.max(2), sh.max(2));
+    let region = match st.plan.crop {
+        Some(c) => {
+            let c = c.clamped();
+            Rect::from_min_size(
+                rect.min + vec2(c.x as f32 * rect.width(), c.y as f32 * rect.height()),
+                vec2(c.w as f32 * rect.width(), c.h as f32 * rect.height()),
+            )
+        }
+        None => rect,
+    };
+    let scale = region.width() / ow.max(1) as f32;
+    let pos = st.position();
+    let editing = st.tool == Tool::Text;
+    let painter = ui.painter().with_clip_rect(region);
+    st.cap_sel = st.cap_sel.min(st.plan.captions.len() - 1);
+    let mut moved: Option<(usize, Vec2)> = None;
+    let mut picked = None;
+    for i in 0..st.plan.captions.len() {
+        let c = st.plan.captions[i].clone();
+        let selected = editing && i == st.cap_sel;
+        if !(c.shown_at(pos) || (selected && !c.text.trim().is_empty())) {
+            continue;
+        }
+        let key = caption_hash(&c, ow, oh);
+        if st.cap_tex.get(&i).map(|(k, _)| *k) != Some(key) {
+            st.cap_tex.remove(&i);
+            if let Some(b) = sc_ffmpeg::caption::bitmap(&c, ow as usize, oh as usize) {
+                let img = egui::ColorImage::from_rgba_unmultiplied([b.width, b.height], &b.rgba);
+                let tex = ui.ctx().load_texture(
+                    format!("caption-{i}"),
+                    img,
+                    egui::TextureOptions::LINEAR,
+                );
+                st.cap_tex.insert(i, (key, tex));
+            }
+        }
+        let Some((_, tex)) = st.cap_tex.get(&i) else {
+            continue;
+        };
+        let [bw, bh] = tex.size();
+        let (x, y) = sc_ffmpeg::caption::origin(
+            &c,
+            &sc_ffmpeg::caption::Bitmap {
+                width: bw,
+                height: bh,
+                rgba: Vec::new(),
+            },
+            ow as usize,
+            oh as usize,
+        );
+        let shown = Rect::from_min_size(
+            region.min + vec2(x as f32 * scale, y as f32 * scale),
+            vec2(bw as f32 * scale, bh as f32 * scale),
+        );
+        let faded = selected && !c.shown_at(pos);
+        painter.image(
+            tex.id(),
+            shown,
+            Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)),
+            if faded {
+                Color32::from_white_alpha(120)
+            } else {
+                Color32::WHITE
+            },
+        );
+        if editing {
+            let resp = ui.interact(shown, ui.id().with(("caption", i)), Sense::click_and_drag());
+            if selected {
+                painter.rect_stroke(
+                    shown.expand(2.0),
+                    Rounding::same(4.0),
+                    Stroke::new(1.5_f32, p.accent),
+                );
+            }
+            if resp.hovered() || resp.dragged() {
+                ui.ctx().set_cursor_icon(egui::CursorIcon::Grab);
+            }
+            if resp.clicked() || resp.drag_started() {
+                picked = Some(i);
+            }
+            if resp.dragged() {
+                moved = Some((i, resp.drag_delta()));
+            }
+        }
+    }
+    if let Some(i) = picked {
+        st.cap_sel = i;
+    }
+    if let Some((i, d)) = moved {
+        let c = &mut st.plan.captions[i];
+        c.x = (c.x + d.x / region.width().max(1.0)).clamp(0.0, 1.0);
+        c.y = (c.y + d.y / region.height().max(1.0)).clamp(0.0, 1.0);
+    }
+}
+
+const CAPTION_COLORS: [[u8; 3]; 6] = [
+    [255, 255, 255],
+    [255, 221, 51],
+    [255, 94, 94],
+    [90, 220, 140],
+    [90, 170, 255],
+    [10, 10, 10],
+];
+
+fn text_tool(st: &mut EditorState, ui: &mut Ui) {
+    let pos = st.position();
+    let dur = st.duration;
+    if st.plan.captions.is_empty() {
+        let mut add = false;
+        widgets::section(ui, None, |s| {
+            s.row(
+                "Add text",
+                Some("Put words on the picture for as long as you want. Drag them into place."),
+                |ui| {
+                    add = widgets::primary_button(ui, None, "Add text").clicked();
+                },
+            );
+        });
+        if add {
+            let end = (pos + 3.0).min(dur);
+            let start = if end - pos < 1.0 {
+                (dur - 3.0).max(0.0)
+            } else {
+                pos
+            };
+            st.plan
+                .captions
+                .push(Caption::new(start, (start + 3.0).min(dur)));
+            st.cap_sel = 0;
+        }
+        return;
+    }
+    let sel = st.cap_sel.min(st.plan.captions.len() - 1);
+    st.cap_sel = sel;
+    let labels: Vec<String> = st
+        .plan
+        .captions
+        .iter()
+        .enumerate()
+        .map(|(i, c)| {
+            let t: String = c
+                .text
+                .lines()
+                .next()
+                .unwrap_or("")
+                .chars()
+                .take(14)
+                .collect();
+            format!(
+                "{} {}",
+                i + 1,
+                if t.trim().is_empty() {
+                    "(empty)"
+                } else {
+                    t.trim()
+                }
+            )
+        })
+        .collect();
+    let (mut add, mut remove) = (false, false);
+    let mut pick = sel;
+    let mut picked = false;
+    widgets::section(ui, None, |s| {
+        s.row(
+            "Texts",
+            Some("Click one on the picture or here to change it."),
+            |ui| {
+                remove = widgets::quiet_button(ui, Some(icon::DELETE), "Remove").clicked();
+                add = widgets::quiet_button(ui, None, "Add").clicked();
+                if st.plan.captions.len() > 1 {
+                    let opts: Vec<(usize, &str)> = labels
+                        .iter()
+                        .enumerate()
+                        .map(|(i, l)| (i, l.as_str()))
+                        .collect();
+                    picked = widgets::segmented(ui, &mut pick, &opts);
+                }
+            },
+        );
+        let c = &mut st.plan.captions[sel];
+        s.row("Words", Some("Press Enter for a new line."), |ui| {
+            ui.add(
+                egui::TextEdit::multiline(&mut c.text)
+                    .desired_rows(2)
+                    .desired_width(300.0)
+                    .char_limit(CAPTION_MAX_CHARS),
+            );
+        });
+        s.row(
+            "Size",
+            Some("Relative to the height of the picture."),
+            |ui| {
+                let mut v = ((c.size - CAPTION_SIZE_MIN) / 0.005).round() as u32;
+                let max = ((CAPTION_SIZE_MAX - CAPTION_SIZE_MIN) / 0.005).round() as u32;
+                widgets::value_label(ui, &format!("{}%", (c.size * 100.0).round() as u32));
+                if widgets::step_slider(ui, &mut v, max, 7).changed() {
+                    c.size = CAPTION_SIZE_MIN + v as f32 * 0.005;
+                }
+            },
+        );
+        s.row(
+            "Look",
+            Some("Colour, and a dark box behind it for busy pictures."),
+            |ui| {
+                widgets::toggle(ui, &mut c.boxed);
+                ui.label(RichText::new("Box").size(12.0).color(pal_ui(ui).text_3));
+                ui.add_space(8.0);
+                if let Some(i) = widgets::swatches(ui, &CAPTION_COLORS, Some(c.color)) {
+                    c.color = CAPTION_COLORS[i];
+                }
+            },
+        );
+        s.row("Spot", Some("Or drag the text on the picture."), |ui| {
+            for (label, y) in [("Bottom", 0.88), ("Middle", 0.5), ("Top", 0.12)] {
+                if widgets::quiet_button(ui, None, label).clicked() {
+                    c.x = 0.5;
+                    c.y = y;
+                }
+            }
+        });
+        s.row(
+            "Shown",
+            Some("From and to, in the original clip. Move the playhead, then set it."),
+            |ui| {
+                ui.label(
+                    RichText::new(format!("{} to {}", clock(c.start), clock(c.end)))
+                        .size(13.0)
+                        .color(pal_ui(ui).text_2),
+                );
+                if widgets::quiet_button(ui, None, "Whole clip").clicked() {
+                    c.start = 0.0;
+                    c.end = dur;
+                }
+                if widgets::quiet_button(ui, None, "End here").clicked() && pos > c.start + 0.1 {
+                    c.end = pos;
+                }
+                if widgets::quiet_button(ui, None, "Start here").clicked() && pos < c.end - 0.1 {
+                    c.start = pos;
+                }
+            },
+        );
+    });
+    if picked {
+        st.cap_sel = pick;
+    }
+    if add {
+        let start = pos.min((dur - 0.5).max(0.0));
+        st.plan
+            .captions
+            .push(Caption::new(start, (start + 3.0).min(dur)));
+        st.cap_sel = st.plan.captions.len() - 1;
+    }
+    if remove {
+        st.plan.captions.remove(sel);
+        st.cap_tex.clear();
+        st.cap_sel = sel.saturating_sub(1);
     }
 }
 
@@ -2681,11 +3090,13 @@ mod tests {
                 start: 0.5,
                 end: 3.0,
                 speed: 0.5,
+                volume: 1.0,
             },
             sc_core::edit::Segment {
                 start: 4.0,
                 end: 8.0,
                 speed: 2.0,
+                volume: 1.0,
             },
         ];
         plan.volume = 1.5;
