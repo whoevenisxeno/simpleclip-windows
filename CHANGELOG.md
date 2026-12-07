@@ -2,6 +2,11 @@
 
 Versions: a big update raises the first number, a minor update the middle one, and a bug fix the last one.
 
+## Unreleased
+
+### Changed
+- The Discord status now looks like a clipping app's: the game's own picture with the SimpleClip logo in its corner, "Clipping <game>" and "with SimpleClip". Games Discord does not know show the SimpleClip logo alone.
+
 ## 8.6.0
 
 ### Added
