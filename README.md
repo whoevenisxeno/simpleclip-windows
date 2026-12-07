@@ -128,7 +128,7 @@ accent colour on top: the buttons, the sidebar and the C in the logo follow it.
 | **Storage warning** | Home tells you when your clips pass the size you choose. It never deletes anything. |
 | **Duplicate cleanup** | Finds extra versions of a clip and shows exactly what stays before anything moves to the Recycle Bin. |
 | **More clip folders** | Add as many extra folders to your library as you like. |
-| **Discord status** | While you are in a game, your profile can show it. Only games, through the Discord app on your PC, and you can turn it off. |
+| **Discord status** | While you are in a game, your profile can show "Clipping <game> with SimpleClip", with the game's picture. Only games, through the Discord app on your PC, and you can turn it off. |
 | **Updates** | The app checks GitHub, shows the changelog, and updates in place. You can turn the check off. |
 | **Tray, autostart, `sc`** | A tray icon, start with Windows, and a command line tool. Optional at install. |
 
