@@ -32,18 +32,11 @@ fn encode(op: u32, json: &str) -> Vec<u8> {
 #[derive(Clone, PartialEq, Debug)]
 struct Presence {
     game: String,
+    /// Where Discord keeps the game's picture, when it knows the game.
+    game_picture: Option<String>,
     paused: bool,
     started: u64,
-    replay_secs: u32,
     accent: [u8; 3],
-}
-
-/// The replay length in words.
-fn length(secs: u32) -> String {
-    match secs {
-        s if s >= 120 && s % 60 == 0 => format!("{} minutes", s / 60),
-        s => format!("{s} seconds"),
-    }
 }
 
 fn picture(p: &Presence) -> String {
@@ -57,14 +50,25 @@ fn picture(p: &Presence) -> String {
 
 fn activity_message(presence: Option<&Presence>, pid: u32, nonce: u64) -> String {
     let activity = presence.map(|p| {
+        // The game's own picture with the SimpleClip mark in its corner, or
+        // the mark alone when the game is not one Discord knows.
+        let assets = match &p.game_picture {
+            Some(game) => serde_json::json!({
+                "large_image": game,
+                "large_text": p.game,
+                "small_image": picture(p),
+                "small_text": "SimpleClip",
+            }),
+            None => serde_json::json!({ "large_image": picture(p), "large_text": "SimpleClip" }),
+        };
         serde_json::json!({
-            "details": format!("Playing {}", p.game),
+            "details": format!("Clipping {}", p.game),
             "state": if p.paused {
-                "Replay paused".to_string()
+                "with SimpleClip (paused)"
             } else {
-                format!("Keeping the last {}", length(p.replay_secs))
+                "with SimpleClip"
             },
-            "assets": { "large_image": picture(p), "large_text": "SimpleClip" },
+            "assets": assets,
             "timestamps": { "start": p.started },
             "buttons": [{ "label": BUTTON_LABEL, "url": REPO_URL }],
         })
@@ -142,26 +146,30 @@ pub fn spawn(daemon: Daemon) {
 
 struct Session {
     game: String,
+    game_picture: Option<String>,
     started: u64,
     last_seen: Instant,
 }
 
 fn next_session(
     current: Option<Session>,
-    seen: Option<String>,
+    seen: Option<(String, Option<String>)>,
     now: Instant,
     unix: u64,
 ) -> Option<Session> {
     match (current, seen) {
-        (Some(mut s), Some(g)) if s.game == g => {
+        (Some(mut s), Some((g, picture))) if s.game == g => {
             s.last_seen = now;
+            s.game_picture = picture.or(s.game_picture);
             Some(s)
         }
-        (_, Some(g)) => Some(Session {
+        (_, Some((g, picture))) => Session {
             game: g,
+            game_picture: picture,
             started: unix,
             last_seen: now,
-        }),
+        }
+        .into(),
         (Some(s), None) if now.duration_since(s.last_seen) < GRACE => Some(s),
         (_, None) => None,
     }
@@ -175,12 +183,11 @@ fn run(daemon: Daemon) {
     let mut warned = false;
     loop {
         std::thread::sleep(POLL);
-        let (enabled, replay_secs, accent) = {
+        let (enabled, accent) = {
             let cfg = daemon.config.read().unwrap();
             let g = &cfg.general;
             (
                 g.discord_presence,
-                cfg.buffer.replay_duration_secs,
                 sc_core::look::look(&g.theme, g.accent.as_deref(), true).accent,
             )
         };
@@ -188,8 +195,14 @@ fn run(daemon: Daemon) {
         let clipping = matches!(state, CaptureState::Active | CaptureState::Paused);
 
         let seen = if enabled && clipping {
-            crate::win::foreground_exe()
-                .and_then(|exe| crate::games::detect(&exe, crate::win::exclusive_fullscreen()))
+            crate::win::foreground_exe().and_then(|exe| {
+                let found = crate::games::detect(&exe, crate::win::exclusive_fullscreen())?;
+                // Discord's own name and picture, when it knows the game.
+                Some(match crate::gamelist::find(&exe) {
+                    Some(g) => (g.name, Some(g.picture)),
+                    None => (found, None),
+                })
+            })
         } else {
             None
         };
@@ -200,9 +213,9 @@ fn run(daemon: Daemon) {
         };
         let want = session.as_ref().map(|s| Presence {
             game: s.game.clone(),
+            game_picture: s.game_picture.clone(),
             paused: state == CaptureState::Paused,
             started: s.started,
-            replay_secs,
             accent,
         });
 
@@ -268,9 +281,9 @@ mod tests {
     fn presence_shows_game_and_start_time() {
         let p = Presence {
             game: "Valorant".into(),
+            game_picture: None,
             paused: false,
             started: 1_700_000_000,
-            replay_secs: 60,
             accent: [0xec, 0x48, 0x99],
         };
         let v: serde_json::Value =
@@ -278,11 +291,8 @@ mod tests {
         assert_eq!(v["cmd"], "SET_ACTIVITY");
         assert_eq!(v["args"]["pid"], 42);
         assert_eq!(v["nonce"], "7");
-        assert_eq!(v["args"]["activity"]["details"], "Playing Valorant");
-        assert_eq!(
-            v["args"]["activity"]["state"],
-            "Keeping the last 60 seconds"
-        );
+        assert_eq!(v["args"]["activity"]["details"], "Clipping Valorant");
+        assert_eq!(v["args"]["activity"]["state"], "with SimpleClip");
         let image = v["args"]["activity"]["assets"]["large_image"]
             .as_str()
             .unwrap();
@@ -298,9 +308,9 @@ mod tests {
     fn status_has_one_button_to_the_repo() {
         let p = Presence {
             game: "Apex Legends".into(),
+            game_picture: None,
             paused: false,
             started: 1,
-            replay_secs: 60,
             accent: [0xec, 0x48, 0x99],
         };
         let v: serde_json::Value = serde_json::from_str(&activity_message(Some(&p), 1, 1)).unwrap();
@@ -315,21 +325,55 @@ mod tests {
     fn paused_reads_sensibly() {
         let p = Presence {
             game: "Apex Legends".into(),
+            game_picture: None,
             paused: true,
             started: 1,
-            replay_secs: 60,
             accent: [0xec, 0x48, 0x99],
         };
         let v: serde_json::Value = serde_json::from_str(&activity_message(Some(&p), 1, 1)).unwrap();
-        assert_eq!(v["args"]["activity"]["state"], "Replay paused");
+        assert_eq!(v["args"]["activity"]["state"], "with SimpleClip (paused)");
         assert!(picture(&p).ends_with("/paused.png"));
     }
 
     #[test]
-    fn long_replays_are_told_in_minutes() {
-        assert_eq!(length(30), "30 seconds");
-        assert_eq!(length(90), "90 seconds");
-        assert_eq!(length(300), "5 minutes");
+    fn a_known_game_shows_its_picture_with_the_simpleclip_mark_in_the_corner() {
+        let p = Presence {
+            game: "Counter-Strike 2".into(),
+            game_picture: Some("https://cdn.discordapp.com/app-icons/1/abc.png".into()),
+            paused: false,
+            started: 1,
+            accent: [0xec, 0x48, 0x99],
+        };
+        let v: serde_json::Value = serde_json::from_str(&activity_message(Some(&p), 1, 1)).unwrap();
+        let assets = &v["args"]["activity"]["assets"];
+        assert_eq!(
+            assets["large_image"],
+            "https://cdn.discordapp.com/app-icons/1/abc.png"
+        );
+        assert_eq!(assets["large_text"], "Counter-Strike 2");
+        assert!(assets["small_image"]
+            .as_str()
+            .unwrap()
+            .ends_with("/pink.png"));
+        assert_eq!(assets["small_text"], "SimpleClip");
+    }
+
+    #[test]
+    fn an_unknown_game_shows_the_simpleclip_mark_alone() {
+        let p = Presence {
+            game: "Some Game".into(),
+            game_picture: None,
+            paused: false,
+            started: 1,
+            accent: [0xec, 0x48, 0x99],
+        };
+        let v: serde_json::Value = serde_json::from_str(&activity_message(Some(&p), 1, 1)).unwrap();
+        let assets = &v["args"]["activity"]["assets"];
+        assert!(assets["large_image"]
+            .as_str()
+            .unwrap()
+            .ends_with("/pink.png"));
+        assert!(assets["small_image"].is_null());
     }
 
     #[test]
@@ -350,6 +394,7 @@ mod tests {
     fn session(game: &str, started: u64, seen: Instant) -> Session {
         Session {
             game: game.into(),
+            game_picture: None,
             started,
             last_seen: seen,
         }
@@ -358,7 +403,7 @@ mod tests {
     #[test]
     fn a_session_starts_when_a_game_appears() {
         let now = Instant::now();
-        let s = next_session(None, Some("Valorant".into()), now, 100).unwrap();
+        let s = next_session(None, Some(("Valorant".into(), None)), now, 100).unwrap();
         assert_eq!((s.game.as_str(), s.started), ("Valorant", 100));
         assert!(next_session(None, None, now, 100).is_none());
     }
@@ -368,7 +413,7 @@ mod tests {
         let t0 = Instant::now();
         let s = next_session(
             Some(session("Valorant", 100, t0)),
-            Some("Valorant".into()),
+            Some(("Valorant".into(), None)),
             t0 + Duration::from_secs(60),
             160,
         )
@@ -395,7 +440,7 @@ mod tests {
         assert!(next_session(Some(session("Valorant", 100, t0)), None, away, 500).is_none());
         let other = next_session(
             Some(session("Valorant", 100, t0)),
-            Some("Minecraft".into()),
+            Some(("Minecraft".into(), None)),
             t0 + Duration::from_secs(5),
             105,
         )
@@ -417,10 +462,13 @@ mod tests {
     fn discord_accepts_the_presence() {
         let mut conn = Conn::open().expect("Discord is running and accepted the app id");
         let p = Presence {
-            game: "Test game".into(),
+            game: "Counter-Strike 2".into(),
+            game_picture: Some(
+                "https://cdn.discordapp.com/app-icons/1158877933042143272/558f5a26ecb3b17c3dea3d15c1df537a.png"
+                    .into(),
+            ),
             paused: false,
             started: unix_now(),
-            replay_secs: 60,
             accent: [0xec, 0x48, 0x99],
         };
         let reply = conn.set(Some(&p)).expect("presence sent");
