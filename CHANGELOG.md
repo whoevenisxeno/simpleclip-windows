@@ -2,6 +2,12 @@
 
 Versions: a big update raises the first number, a minor update the middle one, and a bug fix the last one.
 
+## 8.7.0
+
+### Added
+- Settings > System has a Debugging section. "Make report" gathers the version, your settings and the latest logs into one text file (your name and folders are hidden) and shows it in a folder, ready to send to whoever is helping. "Open folder" opens the logs, and "Detailed log" writes much more into them after the next start.
+- The log now starts with the machine: Windows version, graphics cards with their driver versions, screens and the capture settings. Full screen programs are logged with which program it was and whether the mouse cursor was showing, to track down problems like a game losing its cursor.
+
 ## 8.6.2
 
 ### Fixed
