@@ -353,6 +353,7 @@ pub fn start_idle(
     ];
     let mut control: Option<Control> = None;
     let mut refused = String::new();
+    let mut attempts_refused = 0u32;
     for (border, interval) in attempts {
         match Grabber::start_free_threaded(make_settings(border, interval)) {
             Ok(c) => {
@@ -362,10 +363,18 @@ pub fn start_idle(
             Err(e) => {
                 tracing::debug!(error = %e, "capture settings refused; trying plainer ones");
                 refused = e.to_string();
+                attempts_refused += 1;
             }
         }
     }
     let control = control.ok_or_else(|| werr(refused))?;
+    tracing::info!(
+        monitor = %opts.monitor_id,
+        cursor = opts.show_cursor,
+        fps,
+        attempts_refused = attempts_refused,
+        "graphics capture started"
+    );
 
     let deadline = Instant::now() + Duration::from_secs(5);
     let (width, height) = loop {

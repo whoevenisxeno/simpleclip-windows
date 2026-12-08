@@ -3,6 +3,8 @@
 #[cfg(target_os = "linux")]
 mod audio;
 #[cfg(windows)]
+pub mod diag;
+#[cfg(windows)]
 mod exclusive;
 #[cfg(windows)]
 mod gpu;

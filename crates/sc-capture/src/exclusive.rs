@@ -246,11 +246,34 @@ pub fn watch(
     let mut look_again = Instant::now();
     let mut losses = 0u32;
     let mut complained = false;
+    let mut was_taken = false;
+    let mut last_note = Instant::now();
     while !stop.load(Ordering::Relaxed) {
         let taken = screen_taken_over();
+        if taken != was_taken {
+            was_taken = taken;
+            if taken {
+                tracing::info!(
+                    front = %crate::diag::foreground(),
+                    cursor = %crate::diag::cursor(),
+                    "a program is using the screen in full screen"
+                );
+            } else {
+                tracing::info!(cursor = %crate::diag::cursor(), "the full screen program is gone");
+            }
+            last_note = Instant::now();
+        } else if taken && last_note.elapsed() >= Duration::from_secs(2) {
+            last_note = Instant::now();
+            tracing::debug!(
+                frozen,
+                duplicate_open = open.is_some(),
+                cursor = %crate::diag::cursor(),
+                "full screen program still running"
+            );
+        }
         if !taken {
             if frozen {
-                tracing::info!("graphics capture is back in charge");
+                tracing::info!(cursor = %crate::diag::cursor(), "graphics capture is back in charge");
                 slot.lock().unwrap().frozen = false;
                 frozen = false;
             }
@@ -265,10 +288,17 @@ pub fn watch(
         };
         let Some(dup) = &open else {
             match duplicate(&device, monitor) {
-                Ok(d) => open = Some(d),
+                Ok(d) => {
+                    tracing::debug!(cursor = %crate::diag::cursor(), "desktop duplication opened");
+                    open = Some(d);
+                }
                 Err(e) => {
                     if !complained {
-                        tracing::warn!(error = %e, "can't duplicate the screen for a fullscreen game");
+                        tracing::warn!(
+                            error = %e,
+                            front = %crate::diag::foreground(),
+                            "can't duplicate the screen for a fullscreen game"
+                        );
                         complained = true;
                     }
                     std::thread::sleep(Duration::from_millis(250));
@@ -298,9 +328,16 @@ pub fn watch(
                             (Some(capture), Some(screen)) => doubt.judge(capture, screen),
                             _ => Verdict::Unsure,
                         };
+                        tracing::debug!(
+                            ?verdict,
+                            strikes = doubt.strikes,
+                            "compared the two pictures"
+                        );
                         match verdict {
                             Verdict::Frozen => {
                                 tracing::info!(
+                                    front = %crate::diag::foreground(),
+                                    cursor = %crate::diag::cursor(),
                                     "a game has the screen to itself; duplicating the desktop"
                                 );
                                 frozen = true;
@@ -317,6 +354,7 @@ pub fn watch(
                 let _ = unsafe { dup.ReleaseFrame() };
                 if !frozen && look_again > Instant::now() + COMPARE {
                     // Trusted for now, so the duplicate is let go.
+                    tracing::debug!("desktop duplication let go; capture is trusted");
                     open = None;
                 }
                 std::thread::sleep(rest);
