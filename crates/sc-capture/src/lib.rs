@@ -43,6 +43,8 @@ pub enum Error {
 pub struct Options {
     pub monitor_id: String,
     pub show_cursor: bool,
+    /// `None` decides by the graphics card: off on NVIDIA, on elsewhere.
+    pub fullscreen_fallback: Option<bool>,
     pub fps: u32,
     pub desktop_audio: bool,
     pub audio_device: String,

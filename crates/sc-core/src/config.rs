@@ -54,12 +54,25 @@ pub enum AudioTracks {
     Separate,
 }
 
+/// Whether Desktop Duplication may stand in when a game takes the screen and
+/// Graphics Capture freezes. Automatic leaves it off on NVIDIA cards, where
+/// duplicating the screen can make a game lose its mouse cursor.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum FullscreenFallback {
+    #[default]
+    Auto,
+    On,
+    Off,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default, rename_all = "kebab-case")]
 pub struct CaptureSettings {
     pub monitor_id: String,
     pub show_cursor: bool,
     pub target_fps: u32,
+    pub fullscreen_fallback: FullscreenFallback,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -327,6 +340,7 @@ impl Default for CaptureSettings {
             monitor_id: String::new(),
             show_cursor: true,
             target_fps: 60,
+            fullscreen_fallback: FullscreenFallback::Auto,
         }
     }
 }

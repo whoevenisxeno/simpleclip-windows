@@ -13,6 +13,7 @@ fn main() {
         &sc_capture::Options {
             monitor_id: String::new(),
             show_cursor: true,
+            fullscreen_fallback: None,
             fps: 60,
             desktop_audio: false,
             audio_device: String::new(),
