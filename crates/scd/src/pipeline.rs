@@ -180,6 +180,11 @@ impl Pipeline {
         let opts = sc_capture::Options {
             monitor_id: cfg.capture.monitor_id.clone(),
             show_cursor: cfg.capture.show_cursor,
+            fullscreen_fallback: match cfg.capture.fullscreen_fallback {
+                sc_core::config::FullscreenFallback::Auto => None,
+                sc_core::config::FullscreenFallback::On => Some(true),
+                sc_core::config::FullscreenFallback::Off => Some(false),
+            },
             fps: cfg.capture.target_fps,
             desktop_audio: cfg.audio.desktop_enabled,
             audio_device: cfg.audio.desktop_device.clone(),

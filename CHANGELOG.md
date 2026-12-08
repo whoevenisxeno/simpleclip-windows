@@ -2,6 +2,11 @@
 
 Versions: a big update raises the first number, a minor update the middle one, and a bug fix the last one.
 
+## 8.6.2
+
+### Fixed
+- On some NVIDIA cards the mouse cursor vanished in games while SimpleClip was running (since 8.4.0). The fullscreen game fallback, which duplicates the screen, is the likely cause. It is now off by default on NVIDIA, and Settings > Recording has a "Fullscreen game fallback" choice (Automatic, On, Off). This is untested on NVIDIA hardware here. If a game freezes in the recording on NVIDIA, set it to On.
+
 ## 8.6.1
 
 ### Changed

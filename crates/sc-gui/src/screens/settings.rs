@@ -4,9 +4,9 @@ use crate::theme::{self, pal_ui};
 use crate::widgets::{self, section};
 use egui::{vec2, Align, Layout, RichText, Sense, Ui};
 use sc_core::config::{
-    describe_secs, AudioTracks, EventsSettings, ExtraHotkey, FolderPolicy, HotkeyAction,
-    HotkeySettings, PopupPosition, PopupStyle, SaveSound, MAX_EXTRA_HOTKEYS, MAX_VOLUME_PERCENT,
-    SAVE_LAST_CHOICES,
+    describe_secs, AudioTracks, EventsSettings, ExtraHotkey, FolderPolicy, FullscreenFallback,
+    HotkeyAction, HotkeySettings, PopupPosition, PopupStyle, SaveSound, MAX_EXTRA_HOTKEYS,
+    MAX_VOLUME_PERCENT, SAVE_LAST_CHOICES,
 };
 use sc_core::encode::Codec;
 use std::time::Duration;
@@ -494,6 +494,21 @@ fn recording(app: &mut ScApp, ui: &mut Ui) {
             widgets::toggle(ui, &mut app.cfg.capture.show_cursor);
         });
         if cfg!(windows) {
+            s.row(
+                "Fullscreen game fallback",
+                Some("Records games that freeze the normal capture. Automatic keeps it off on NVIDIA, where it can hide the game's cursor"),
+                |ui| {
+                    widgets::segmented(
+                        ui,
+                        &mut app.cfg.capture.fullscreen_fallback,
+                        &[
+                            (FullscreenFallback::Auto, "Automatic"),
+                            (FullscreenFallback::On, "On"),
+                            (FullscreenFallback::Off, "Off"),
+                        ],
+                    );
+                },
+            );
             s.row(
                 "Record only while a game is open",
                 Some("Rests on the desktop. Alt-tabbing out of a game keeps it going"),

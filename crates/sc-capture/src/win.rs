@@ -410,14 +410,22 @@ pub fn start_idle(
         }
     }
 
-    let fullscreen = {
+    let fallback = opts
+        .fullscreen_fallback
+        .unwrap_or_else(|| !crate::exclusive::on_nvidia(&slot));
+    tracing::info!(fallback, "fullscreen game fallback");
+    let fullscreen = if fallback {
         let (slot, stop) = (slot.clone(), stop.clone());
         let screen = monitor.as_raw_hmonitor() as isize;
         let size = (width, height);
-        std::thread::Builder::new()
-            .name("sc-capture-fullscreen".into())
-            .spawn(move || crate::exclusive::watch(slot, stop, screen, size, fps))
-            .map_err(werr)?
+        Some(
+            std::thread::Builder::new()
+                .name("sc-capture-fullscreen".into())
+                .spawn(move || crate::exclusive::watch(slot, stop, screen, size, fps))
+                .map_err(werr)?,
+        )
+    } else {
+        None
     };
 
     Ok(CaptureHandle {
@@ -429,7 +437,7 @@ pub fn start_idle(
         slot,
         control: Some(control),
         pacer: None,
-        fullscreen: Some(fullscreen),
+        fullscreen,
         audio: audio_threads,
     })
 }

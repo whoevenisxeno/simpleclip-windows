@@ -142,6 +142,20 @@ fn sample_capture(slot: &Mutex<Slot>) -> Option<u64> {
     }
 }
 
+/// True when the card doing the capture is an NVIDIA one.
+pub fn on_nvidia(slot: &Mutex<Slot>) -> bool {
+    const NVIDIA: u32 = 0x10DE;
+    let Some(device) = slot.lock().unwrap().device.clone() else {
+        return false;
+    };
+    let vendor = device
+        .cast::<IDXGIDevice>()
+        .and_then(|d| unsafe { d.GetAdapter() })
+        .and_then(|a| unsafe { a.GetDesc() })
+        .map(|d| d.VendorId);
+    vendor.is_ok_and(|v| v == NVIDIA)
+}
+
 fn screen_taken_over() -> bool {
     unsafe { SHQueryUserNotificationState() }.is_ok_and(|s| s == QUNS_RUNNING_D3D_FULL_SCREEN)
 }
