@@ -119,7 +119,7 @@ impl Conn {
             ));
         }
         let reply = String::from_utf8_lossy(&body).into_owned();
-        tracing::debug!(%reply, "discord reply");
+        tracing::debug!(summary = %summarize(&reply), "discord reply");
         Ok(reply)
     }
 
@@ -128,6 +128,27 @@ impl Conn {
         let msg = activity_message(presence, std::process::id(), self.nonce);
         self.send(OP_FRAME, &msg)
     }
+}
+
+/// What a reply is, without the account details Discord puts in it.
+fn summarize(reply: &str) -> String {
+    let Ok(v) = serde_json::from_str::<serde_json::Value>(reply) else {
+        return "unreadable".into();
+    };
+    let word = |key: &str| {
+        v.get(key)
+            .and_then(|x| x.as_str())
+            .unwrap_or("-")
+            .to_string()
+    };
+    let mut out = format!("cmd={} evt={}", word("cmd"), word("evt"));
+    if let Some(code) = v.pointer("/data/code") {
+        out.push_str(&format!(" code={code}"));
+    }
+    if let Some(m) = v.pointer("/data/message").and_then(|m| m.as_str()) {
+        out.push_str(&format!(" message={m}"));
+    }
+    out
 }
 
 fn unix_now() -> u64 {
@@ -480,5 +501,20 @@ mod tests {
             .unwrap_or(4);
         std::thread::sleep(Duration::from_secs(secs));
         conn.set(None).expect("presence cleared");
+    }
+}
+
+#[cfg(test)]
+mod summary_tests {
+    use super::summarize;
+
+    #[test]
+    fn a_reply_is_reduced_to_what_it_is_without_the_account() {
+        let reply =
+            r#"{"cmd":"DISPATCH","data":{"user":{"id":"1","username":"someone"}},"evt":"READY"}"#;
+        let text = summarize(reply);
+        assert_eq!(text, "cmd=DISPATCH evt=READY");
+        assert!(!text.contains("someone"));
+        assert_eq!(summarize("nope"), "unreadable");
     }
 }
