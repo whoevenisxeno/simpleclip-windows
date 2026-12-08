@@ -8,6 +8,7 @@ mod hosting;
 pub mod inbox;
 mod library;
 mod modal;
+mod peek;
 mod picker;
 mod player;
 mod reconnect;

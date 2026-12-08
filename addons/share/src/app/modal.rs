@@ -76,6 +76,29 @@ pub(super) fn frame(
     width: f32,
     body: impl FnOnce(&mut egui::Ui),
 ) {
+    sheet_window(ctx, title, width, 0.0, body, |_| {});
+}
+
+/// A dialog whose buttons stay in view: `body` scrolls when the window is
+/// too small, `footer` never does.
+pub(super) fn frame_with_footer(
+    ctx: &egui::Context,
+    title: &str,
+    width: f32,
+    body: impl FnOnce(&mut egui::Ui),
+    footer: impl FnOnce(&mut egui::Ui),
+) {
+    sheet_window(ctx, title, width, 64.0, body, footer);
+}
+
+fn sheet_window(
+    ctx: &egui::Context,
+    title: &str,
+    width: f32,
+    footer_room: f32,
+    body: impl FnOnce(&mut egui::Ui),
+    footer: impl FnOnce(&mut egui::Ui),
+) {
     let p = pal(ctx);
     let screen = ctx.screen_rect();
     egui::Area::new("shade".into())
@@ -108,8 +131,8 @@ pub(super) fn frame(
             let width = width.min(screen.width() - 60.0);
             ui.set_width(width);
             // A sheet grows to its contents, and only scrolls once it would
-            // not fit on screen.
-            let tallest = screen.height() - 90.0;
+            // not fit on screen. Room is kept for the footer below it.
+            let tallest = screen.height() - 90.0 - footer_room;
             egui::ScrollArea::vertical()
                 .max_height(tallest)
                 .min_scrolled_height(tallest)
@@ -125,6 +148,7 @@ pub(super) fn frame(
                     }
                     body(ui);
                 });
+            footer(ui);
         });
 }
 
@@ -160,7 +184,7 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
 }
 
 /// A choice in the invite sheet.
-fn choice(ui: &mut egui::Ui, on: bool, title: &str, text: &str) -> bool {
+fn choice(ui: &mut egui::Ui, on: bool, glyph: &str, title: &str, text: &str) -> bool {
     let p = pal_ui(ui);
     let response = egui::Frame::none()
         .fill(if on {
@@ -176,13 +200,18 @@ fn choice(ui: &mut egui::Ui, on: bool, title: &str, text: &str) -> bool {
         .inner_margin(egui::Margin::symmetric(14.0, 10.0))
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
-            ui.spacing_mut().item_spacing.y = 2.0;
-            ui.label(
-                RichText::new(title)
-                    .font(FontId::new(14.5, theme::semibold()))
-                    .color(p.text),
-            );
-            small(ui, text);
+            ui.horizontal(|ui| {
+                widgets::badge(ui, glyph, 38.0, if on { p.accent } else { p.text_2 });
+                ui.vertical(|ui| {
+                    ui.spacing_mut().item_spacing.y = 2.0;
+                    ui.label(
+                        RichText::new(title)
+                            .font(FontId::new(14.5, theme::semibold()))
+                            .color(p.text),
+                    );
+                    small(ui, text);
+                });
+            });
         })
         .response
         .interact(egui::Sense::click());
@@ -200,12 +229,12 @@ fn question(app: &mut App, ctx: &egui::Context) {
     match &mut dialog {
         Dialog::Invite => {
             frame(ctx, "How will your friend reach you?", 500.0, |ui| {
-                for (way, title, text) in [
-                (Way::Local, "Same network or VPN", "At home together, or on the same Tailscale, Nebula or WireGuard."),
-                (Way::Tunnel, "Over the internet, through Cloudflare", "A quick tunnel. No router setup. Works when your router can't open a port."),
-                (Way::Router, "Over the internet, through my router", "A direct connection. Your router has to support UPnP."),
+                for (way, glyph, title, text) in [
+                (Way::Local, icon::HOME, "Same network or VPN", "At home together, or on the same Tailscale, Nebula or WireGuard."),
+                (Way::Tunnel, icon::SHARE, "Over the internet, through Cloudflare", "A quick tunnel. No router setup. Works when your router can't open a port."),
+                (Way::Router, icon::SETTINGS, "Over the internet, through my router", "A direct connection. Your router has to support UPnP."),
             ] {
-                if choice(ui, app.invite_way == way, title, text) {
+                if choice(ui, app.invite_way == way, glyph, title, text) {
                     app.invite_way = way;
                 }
             }
@@ -438,8 +467,16 @@ fn request(app: &mut App, ctx: &egui::Context, peer: &Peer, awake: bool) {
     };
     let mut answer = None;
     frame(ctx, "Someone wants to connect", 460.0, |ui| {
-        ui.label(RichText::new(&peer.name).size(20.0).strong());
-        ui.weak(format!("ID {}   {from}", wire::fingerprint(&peer.key)));
+        ui.horizontal(|ui| {
+            widgets::avatar(ui, &peer.name, 48.0);
+            ui.vertical(|ui| {
+                ui.spacing_mut().item_spacing.y = 2.0;
+                ui.add_space(4.0);
+                ui.label(RichText::new(&peer.name).font(FontId::new(20.0, theme::semibold())));
+                small(ui, format!("ID {}   {from}", wire::fingerprint(&peer.key)));
+            });
+        });
+        ui.add_space(6.0);
         let key = safe::hex(&peer.key);
         if let Some(before) = app.settings.known.iter().find(|f| f.key == key) {
             small(
@@ -450,8 +487,26 @@ fn request(app: &mut App, ctx: &egui::Context, peer: &Peer, awake: bool) {
                 ),
             );
         }
-        ui.label("Safety code:");
-        ui.label(RichText::new(&peer.safety).monospace().size(24.0).strong());
+        let p = pal_ui(ui);
+        egui::Frame::none()
+            .fill(theme::mix(p.card, p.accent, 0.08))
+            .rounding(egui::Rounding::same(theme::radius::TILE))
+            .stroke(egui::Stroke::new(
+                1.0_f32,
+                theme::mix(p.card, p.accent, 0.35),
+            ))
+            .inner_margin(egui::Margin::symmetric(16.0, 12.0))
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                small(ui, "Safety code. Ask them to read theirs to you.");
+                ui.label(
+                    RichText::new(&peer.safety)
+                        .monospace()
+                        .size(28.0)
+                        .color(p.text),
+                );
+            });
+        ui.add_space(6.0);
         warn(ui, notice::REQUEST);
         small(ui, notice::ALWAYS);
         ui.horizontal_wrapped(|ui| {

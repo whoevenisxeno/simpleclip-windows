@@ -2,6 +2,7 @@
 
 use super::library::{self, Entry as Menu, Group, Item, Out, Setup, View};
 use super::modal::Dialog;
+use super::peek::{self, Kind, Peek};
 use super::picker::Target;
 use super::squeeze::Squeeze;
 use super::thumbs::Source;
@@ -16,7 +17,7 @@ use crate::safe;
 use crate::speed;
 use crate::vault::{parse_key, Client, Entry, Info, Meta};
 use eframe::egui::{self, FontId, RichText};
-use std::collections::VecDeque;
+use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -138,6 +139,11 @@ pub struct VaultState {
     pub view: View,
     /// Showing the files that are not clips, instead of the clips.
     pub other_view: bool,
+    pub files_search: String,
+    /// Previews of other files, by path and checksum.
+    peeks: HashMap<String, Looks>,
+    /// The cards that are open.
+    open_peek: BTreeSet<String>,
     pub details: Option<Details>,
     pub key_text: String,
     error: Option<String>,
@@ -963,7 +969,7 @@ fn sum_up(app: &mut App) {
     let Some((name, folder)) = app.vault.last_upload.take() else {
         return;
     };
-    let what = if n == 1 { name } else { format!("{n} clips") };
+    let what = if n == 1 { name } else { format!("{n} items") };
     let mut text = format!("Uploaded {what} to {}", pretty(&folder));
     if before > 0 {
         text += &format!(
@@ -1195,7 +1201,7 @@ pub fn show(app: &mut App, ui: &mut egui::Ui, ctx: &egui::Context) {
     }
     places(app, ui, ctx);
     ui.add_space(4.0);
-    if kinds(app, ui) {
+    if app.vault.other_view {
         return files_view(app, ui, ctx);
     }
     let mut command: Option<Cmd> = None;
@@ -1326,38 +1332,143 @@ fn kinds(app: &mut App, ui: &mut egui::Ui) -> bool {
         "Other files".to_string()
     };
     let mut now = app.vault.other_view;
-    ui.horizontal(|ui| {
-        widgets::segmented(ui, &mut now, &[(false, "Clips"), (true, others.as_str())]);
-    });
-    ui.add_space(4.0);
+    ui.add_space(6.0);
+    widgets::segmented(ui, &mut now, &[(false, "Clips"), (true, others.as_str())]);
     app.vault.other_view = now;
     now
 }
 
-/// Files that are not clips: a plain list, never opened here.
+/// What was fetched to show for one file, or is still on its way.
+#[derive(Default)]
+pub struct Looks {
+    slot: Option<Slot<Peek>>,
+    got: Option<Peek>,
+}
+
+impl VaultState {
+    /// Opens a card with a made-up preview, for the screenshot mode.
+    pub fn demo_peek(&mut self, path: &str, peek: Peek) {
+        let key = format!("{path}:");
+        self.open_peek.insert(key.clone());
+        self.peeks.insert(
+            key,
+            Looks {
+                slot: None,
+                got: Some(peek),
+            },
+        );
+    }
+}
+
+/// A small coloured label, such as "Runs code".
+fn tag(ui: &mut egui::Ui, text: &str, color: egui::Color32) {
+    let p = pal_ui(ui);
+    egui::Frame::none()
+        .fill(theme::mix(p.card, color, 0.18))
+        .rounding(egui::Rounding::same(99.0))
+        .inner_margin(egui::Margin::symmetric(8.0, 1.0))
+        .show(ui, |ui| {
+            ui.label(RichText::new(text).size(11.0).color(color));
+        });
+}
+
+/// What opening a card shows: the start of a text file, the names in a zip.
+fn peek_panel(ui: &mut egui::Ui, looks: Option<&Looks>) {
+    let p = pal_ui(ui);
+    egui::Frame::none()
+        .fill(p.bg)
+        .rounding(egui::Rounding::same(theme::radius::CONTROL))
+        .stroke(egui::Stroke::new(1.0_f32, p.line))
+        .inner_margin(egui::Margin::symmetric(12.0, 10.0))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.spacing_mut().item_spacing.y = 3.0;
+            match looks.and_then(|l| l.got.as_ref()) {
+                None => small(ui, "Loading the preview\u{2026}"),
+                Some(Peek::Nothing(why)) => small(ui, *why),
+                Some(Peek::Text { lines, more }) => {
+                    for line in lines {
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(if line.is_empty() { " " } else { line })
+                                    .monospace()
+                                    .size(12.0)
+                                    .color(p.text),
+                            )
+                            .truncate(),
+                        );
+                    }
+                    if *more {
+                        small(ui, "\u{2026} the start of the file only");
+                    }
+                }
+                Some(Peek::Zip {
+                    names,
+                    total,
+                    unpacked,
+                }) => {
+                    for name in names {
+                        ui.add(
+                            egui::Label::new(RichText::new(name).size(12.5).color(p.text))
+                                .truncate(),
+                        );
+                    }
+                    let mut line = if *total == 1 {
+                        "1 item inside".to_string()
+                    } else {
+                        format!("{total} items inside")
+                    };
+                    if let Some(bytes) = unpacked {
+                        line += &format!(", {} unpacked", safe::size_text(*bytes));
+                    }
+                    ui.add_space(2.0);
+                    small(ui, line);
+                }
+            }
+        });
+}
+
+/// Files that are not clips, as cards: saved to this PC on request, never
+/// opened here.
 fn files_view(app: &mut App, ui: &mut egui::Ui, ctx: &egui::Context) {
+    egui::ScrollArea::vertical()
+        .id_salt("other-files")
+        .auto_shrink([false, false])
+        .show(ui, |ui| files_body(app, ui, ctx));
+}
+
+fn files_body(app: &mut App, ui: &mut egui::Ui, ctx: &egui::Context) {
     let p = pal_ui(ui);
     let info = app.vault.info.clone().unwrap_or_default();
     let writer = app.vault.can_write();
     let mut upload = false;
+    let mut refresh = false;
     let mut allow: Option<bool> = None;
+    if info.role == "admin" {
+        widgets::section(ui, None, |s| {
+            s.row(
+                "Members can upload any kind of file",
+                "Off unless you turn it on. Clips and pictures can always be uploaded.",
+                |ui| {
+                    let was = info.other_files_setting.unwrap_or(false);
+                    let mut on = was;
+                    if widgets::toggle(ui, &mut on).changed() && on != was {
+                        allow = Some(on);
+                    }
+                },
+            );
+        });
+    }
     ui.horizontal(|ui| {
+        library::search_box(ui, &mut app.vault.files_search);
         if writer && info.other_files {
             upload = primary_button(ui, Some(icon::ADD), "Upload files").clicked();
         }
-        if info.role == "admin" {
-            let was = info.other_files_setting.unwrap_or(false);
-            let mut on = was;
-            ui.label(
-                RichText::new("Members can upload any kind of file")
-                    .size(12.5)
-                    .color(p.text_2),
-            );
-            if widgets::toggle(ui, &mut on).changed() && on != was {
-                allow = Some(on);
-            }
-        }
+        refresh = widgets::icon_button(ui, icon::REFRESH, "Refresh", "Refresh", false).clicked();
     });
+    if refresh {
+        app.vault.reload(ctx);
+    }
     if let Some(on) = allow {
         app.vault.act(ctx, move |c| c.set_other_files(on));
     }
@@ -1365,68 +1476,191 @@ fn files_view(app: &mut App, ui: &mut egui::Ui, ctx: &egui::Context) {
         let files = app.browse_any_files();
         app.ask_upload(ctx, files);
     }
-    ui.add_space(2.0);
+    ui.add_space(4.0);
+
+    let everything: Vec<Entry> = app.vault.tree.iter().filter(|e| e.other).cloned().collect();
+    let needle = app.vault.files_search.trim().to_lowercase();
+    let mut files: Vec<Entry> = everything
+        .iter()
+        .filter(|e| {
+            needle.is_empty()
+                || e.name.to_lowercase().contains(&needle)
+                || e.owner.to_lowercase().contains(&needle)
+        })
+        .cloned()
+        .collect();
+    files.sort_by_key(|e| std::cmp::Reverse(e.added));
+    if everything.is_empty() {
+        ui.add_space(24.0);
+        ui.vertical_centered(|ui| {
+            if info.other_files {
+                ui.label(RichText::new("No other files yet").size(16.0).color(p.text));
+                small(
+                    ui,
+                    "Press Upload files, or drag files onto this page. Anyone with a key that \
+can upload can add them.",
+                );
+            } else if info.role == "admin" {
+                ui.label(
+                    RichText::new("Other files are off")
+                        .size(16.0)
+                        .color(p.text),
+                );
+                small(
+                    ui,
+                    "Turn on the switch above so members can upload things that are not clips.",
+                );
+            } else {
+                ui.label(
+                    RichText::new("No other files here")
+                        .size(16.0)
+                        .color(p.text),
+                );
+                small(ui, "The vault owner can allow them.");
+            }
+        });
+        return;
+    }
+    let total: u64 = files.iter().map(|e| e.size).sum();
     small(
         ui,
-        "These are saved to your PC, never opened here. Only open files from people you trust.",
+        format!(
+            "{} {}, {}. Saved to this PC when you download them, never opened here.",
+            files.len(),
+            if files.len() == 1 { "file" } else { "files" },
+            safe::size_text(total)
+        ),
     );
-    ui.add_space(6.0);
+    ui.add_space(4.0);
 
-    let mut files: Vec<Entry> = app.vault.tree.iter().filter(|e| e.other).cloned().collect();
-    files.sort_by_key(|e| std::cmp::Reverse(e.added));
-    if files.is_empty() {
-        ui.add_space(20.0);
-        let line = if info.other_files {
-            "No other files yet. Press Upload files, or drag files onto this page."
-        } else {
-            "No other files here. The vault owner can allow them."
-        };
-        ui.vertical_centered(|ui| small(ui, line));
-        return;
+    for looks in app.vault.peeks.values_mut() {
+        if let Some(got) = take(&mut looks.slot) {
+            looks.got = Some(got);
+        }
     }
     let mut download: Option<String> = None;
     let mut remove: Option<String> = None;
     let mut rename: Option<String> = None;
-    egui::ScrollArea::vertical()
-        .auto_shrink([false, false])
-        .show(ui, |ui| {
-            for e in &files {
-                ui.horizontal(|ui| {
-                    ui.label(RichText::new(&e.name).size(13.5).color(p.text));
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if e.can_change {
-                            if quiet_button(ui, Some(icon::DELETE), "Delete").clicked() {
-                                remove = Some(e.path.clone());
-                            }
-                            if quiet_button(ui, Some(icon::TEXT), "Rename").clicked() {
-                                rename = Some(e.path.clone());
-                            }
-                        }
-                        if primary_button(ui, Some(icon::SAVE), "Download").clicked() {
-                            download = Some(e.path.clone());
-                        }
-                        let from = pretty(e.path.rsplit_once('/').map_or("", |(d, _)| d));
-                        let place = if from.is_empty() {
-                            String::new()
-                        } else {
-                            format!("{from}  -  ")
-                        };
-                        ui.label(
-                            RichText::new(format!(
-                                "{place}{}  -  {}  -  {}",
-                                safe::size_text(e.size),
-                                e.owner,
-                                media::day_label(media::from_unix(e.added))
-                            ))
-                            .size(12.0)
-                            .color(p.text_2),
+    let mut toggle: Option<(String, String, u64)> = None;
+    {
+        if files.is_empty() {
+            ui.add_space(16.0);
+            ui.vertical_centered(|ui| small(ui, "Nothing matches that search."));
+        }
+        for e in &files {
+            let key = format!("{}:{}", e.path, e.sha);
+            let open = app.vault.open_peek.contains(&key);
+            let kind = Kind::of(&e.name);
+            let can_peek = kind != Kind::Program;
+            egui::Frame::none()
+                .fill(p.card)
+                .rounding(egui::Rounding::same(theme::radius::CARD))
+                .stroke(egui::Stroke::new(1.0_f32, p.line))
+                .shadow(theme::card_shadow(&p))
+                .inner_margin(egui::Margin::same(12.0))
+                .show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.horizontal(|ui| {
+                        let (rect, _) =
+                            ui.allocate_exact_size(egui::vec2(64.0, 64.0), egui::Sense::hover());
+                        peek::tile(ui, rect, &e.name);
+                        let buttons = 250.0 + if can_peek { 40.0 } else { 0.0 };
+                        let room = (ui.available_width() - buttons).max(120.0);
+                        ui.allocate_ui_with_layout(
+                            egui::vec2(room, 64.0),
+                            egui::Layout::top_down(egui::Align::Min),
+                            |ui| {
+                                ui.set_width(room);
+                                ui.spacing_mut().item_spacing.y = 3.0;
+                                ui.add_space(4.0);
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new(&e.name)
+                                            .font(FontId::new(15.0, theme::semibold()))
+                                            .color(p.text),
+                                    )
+                                    .truncate(),
+                                );
+                                let from = pretty(e.path.rsplit_once('/').map_or("", |(d, _)| d));
+                                let place = if from.is_empty() {
+                                    String::new()
+                                } else {
+                                    format!("{from}  \u{2022}  ")
+                                };
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new(format!(
+                                            "{place}{}  \u{2022}  {}  \u{2022}  {}",
+                                            safe::size_text(e.size),
+                                            e.owner,
+                                            media::day_label(media::from_unix(e.added))
+                                        ))
+                                        .size(12.5)
+                                        .color(p.text_2),
+                                    )
+                                    .truncate(),
+                                );
+                                if Kind::runs_code(&e.name) {
+                                    tag(ui, "Runs code when opened", p.orange);
+                                }
+                            },
                         );
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if primary_button(ui, Some(icon::SAVE), "Download").clicked() {
+                                download = Some(e.path.clone());
+                            }
+                            if e.can_change {
+                                if widgets::icon_button(
+                                    ui,
+                                    icon::DELETE,
+                                    "Delete",
+                                    "Delete this file",
+                                    true,
+                                )
+                                .clicked()
+                                {
+                                    remove = Some(e.path.clone());
+                                }
+                                if widgets::icon_button(
+                                    ui,
+                                    icon::TEXT,
+                                    "Rename",
+                                    "Rename this file",
+                                    false,
+                                )
+                                .clicked()
+                                {
+                                    rename = Some(e.path.clone());
+                                }
+                            }
+                            if can_peek
+                                && quiet_button(ui, None, if open { "Hide" } else { "Preview" })
+                                    .clicked()
+                            {
+                                toggle = Some((key.clone(), e.path.clone(), e.size));
+                            }
+                        });
                     });
+                    if open && can_peek {
+                        ui.add_space(8.0);
+                        peek_panel(ui, app.vault.peeks.get(&key));
+                    }
                 });
-                ui.add_space(2.0);
-                ui.separator();
+            ui.add_space(8.0);
+        }
+    }
+    if let Some((key, path, size)) = toggle {
+        if !app.vault.open_peek.remove(&key) {
+            app.vault.open_peek.insert(key.clone());
+            if let Some(client) = app.vault.client() {
+                let full = app.vault.full(&path);
+                let slot = app.vault.peeks.entry(key).or_default();
+                if slot.got.is_none() && slot.slot.is_none() {
+                    slot.slot = Some(background(ctx, move || peek::read(&client, &full, size)));
+                }
             }
-        });
+        }
+    }
     if let Some(id) = download {
         app.with_clip(ctx, &id, After::Show);
     }
@@ -1443,40 +1677,80 @@ fn storage_line(app: &mut App, ui: &mut egui::Ui) {
         return;
     };
     let p = pal_ui(ui);
-    ui.horizontal(|ui| {
-        let (bar, _) = ui.allocate_exact_size(egui::vec2(140.0, 6.0), egui::Sense::hover());
-        ui.painter()
-            .rect_filled(bar, egui::Rounding::same(3.0), p.card_hi);
-        let part = (i.used as f32 / i.quota.max(1) as f32).min(1.0);
-        let mut full = bar;
-        full.set_width((bar.width() * part).max(6.0));
-        let color = if part > 0.9 { p.orange } else { p.accent };
-        ui.painter()
-            .rect_filled(full, egui::Rounding::same(3.0), color);
-        let url = app
-            .settings
-            .vault
-            .as_ref()
-            .map(|v| v.url.clone())
-            .unwrap_or_default();
-        let secure = if url.starts_with("http://") {
-            "  \u{2022}  not encrypted (HTTP)"
-        } else {
-            ""
-        };
-        ui.label(
-            RichText::new(format!(
-                "{} of {} used  \u{2022}  {}  \u{2022}  you are {}{secure}",
-                safe::size_text(i.used),
-                safe::size_text(i.quota),
-                i.name,
-                i.user
-            ))
-            .size(12.5)
-            .color(p.text_2),
-        )
-        .on_hover_text(url);
-    });
+    let url = app
+        .settings
+        .vault
+        .as_ref()
+        .map(|v| v.url.clone())
+        .unwrap_or_default();
+    egui::Frame::none()
+        .fill(p.card)
+        .rounding(egui::Rounding::same(theme::radius::CARD))
+        .stroke(egui::Stroke::new(1.0_f32, p.line))
+        .inner_margin(egui::Margin::symmetric(14.0, 12.0))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.horizontal(|ui| {
+                widgets::badge(ui, icon::FOLDER, 40.0, p.accent);
+                ui.vertical(|ui| {
+                    ui.spacing_mut().item_spacing.y = 2.0;
+                    ui.add_space(2.0);
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            RichText::new(&i.name)
+                                .font(FontId::new(16.0, theme::semibold()))
+                                .color(p.text),
+                        )
+                        .on_hover_text(url.clone());
+                        if url.starts_with("http://") {
+                            tag(ui, "Not encrypted (HTTP)", p.orange);
+                        }
+                    });
+                    small(
+                        ui,
+                        format!(
+                            "You are {}, {} {}",
+                            i.user,
+                            if i.role.starts_with(['a', 'e', 'i', 'o', 'u']) {
+                                "an"
+                            } else {
+                                "a"
+                            },
+                            i.role
+                        ),
+                    );
+                });
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.allocate_ui_with_layout(
+                        egui::vec2(190.0, 34.0),
+                        egui::Layout::top_down(egui::Align::Min),
+                        |ui| {
+                            ui.spacing_mut().item_spacing.y = 4.0;
+                            let (bar, _) = ui
+                                .allocate_exact_size(egui::vec2(180.0, 6.0), egui::Sense::hover());
+                            ui.painter()
+                                .rect_filled(bar, egui::Rounding::same(3.0), p.card_hi);
+                            let part = (i.used as f32 / i.quota.max(1) as f32).min(1.0);
+                            let mut full = bar;
+                            full.set_width((bar.width() * part).max(6.0));
+                            let color = if part > 0.9 { p.orange } else { p.accent };
+                            ui.painter()
+                                .rect_filled(full, egui::Rounding::same(3.0), color);
+                            ui.label(
+                                RichText::new(format!(
+                                    "{} of {} used",
+                                    safe::size_text(i.used),
+                                    safe::size_text(i.quota)
+                                ))
+                                .size(12.5)
+                                .color(p.text_2),
+                            );
+                        },
+                    );
+                });
+            });
+        });
+    ui.add_space(8.0);
     // Only whoever can do something about it is told.
     if let Some(theirs) = i.behind().filter(|_| i.role == "admin") {
         small(
@@ -1503,7 +1777,8 @@ fn places(app: &mut App, ui: &mut egui::Ui, ctx: &egui::Context) {
         ) {
             app.vault.switch(root, ctx);
         }
-        if app.vault.here.is_empty() {
+        let others = kinds(app, ui);
+        if others || app.vault.here.is_empty() {
             return;
         }
         ui.add_space(8.0);
@@ -1612,13 +1887,24 @@ fn selection_bar(app: &mut App, ui: &mut egui::Ui, ctx: &egui::Context) {
 }
 
 fn join_card(app: &mut App, ui: &mut egui::Ui) {
+    let accent = pal_ui(ui).accent;
     widgets::section(ui, None, |s| {
         s.full(|ui| {
-            ui.label(RichText::new("Add your vault").font(FontId::new(18.0, theme::semibold())));
-            small(
-                ui,
-                "Paste the key the owner gave you. That's all the setup there is.",
-            );
+            ui.horizontal(|ui| {
+                widgets::badge(ui, icon::FOLDER, 48.0, accent);
+                ui.vertical(|ui| {
+                    ui.spacing_mut().item_spacing.y = 2.0;
+                    ui.add_space(4.0);
+                    ui.label(
+                        RichText::new("Add your vault").font(FontId::new(18.0, theme::semibold())),
+                    );
+                    small(
+                        ui,
+                        "Paste the key the owner gave you. That's all the setup there is.",
+                    );
+                });
+            });
+            ui.add_space(2.0);
             ui.horizontal(|ui| {
                 let width = (ui.available_width() - 130.0).max(160.0);
                 let hint = widgets::hint(ui, "SCV1-\u{2026}");

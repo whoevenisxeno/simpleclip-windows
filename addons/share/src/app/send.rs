@@ -2,13 +2,15 @@
 //! pick a friend. Send in SimpleClip, a drop on the vault and Upload clips all
 //! come here.
 
-use super::modal::{compress_row, frame};
+use super::modal::{compress_row, frame_with_footer};
+use super::peek;
 use super::picker::Target;
+use super::thumbs::Source;
 use super::{background, file_label, take, App, Slot, Tab};
 use crate::look::theme::{self, icon, pal_ui};
 use crate::look::widgets::{self, button_if, primary_button, quiet_button, small, Tone};
+use crate::safe;
 use crate::vault::Client;
-use crate::{notice, safe};
 use eframe::egui::{self, FontId};
 use std::path::{Path, PathBuf};
 
@@ -87,9 +89,11 @@ impl Form {
         form
     }
 
-    /// Every clip has a name that can be used.
-    fn named(&self) -> bool {
-        self.names.iter().all(|n| safe::chosen_stem(n).is_some())
+    /// A name is either left empty, to keep the file\'s own, or can be used.
+    fn valid(&self) -> bool {
+        self.names
+            .iter()
+            .all(|n| n.trim().is_empty() || safe::chosen_stem(n).is_some())
     }
 }
 
@@ -114,6 +118,8 @@ impl App {
     }
 }
 
+const SHEET_WIDTH: f32 = 540.0;
+
 fn depth_and_name(folder: &str) -> (usize, String) {
     let depth = folder.matches('/').count();
     let name = match folder {
@@ -124,83 +130,281 @@ fn depth_and_name(folder: &str) -> (usize, String) {
     (depth, name)
 }
 
-/// One folder to pick, indented by how deep it is.
+/// One folder to pick, indented by how deep it is. The two main places say
+/// who can see what is put there.
 fn folder_row(ui: &mut egui::Ui, folder: &str, on: bool) -> bool {
     let p = pal_ui(ui);
     let (depth, name) = depth_and_name(folder);
     let (rect, response) =
-        ui.allocate_exact_size(egui::vec2(ui.available_width(), 30.0), egui::Sense::click());
+        ui.allocate_exact_size(egui::vec2(ui.available_width(), 34.0), egui::Sense::click());
     let fill = if on {
-        theme::mix(p.card, p.accent, 0.22)
+        theme::mix(p.card, p.accent, 0.20)
     } else if response.hovered() {
         p.card_hi
     } else {
         egui::Color32::TRANSPARENT
     };
     ui.painter()
-        .rect_filled(rect, egui::Rounding::same(7.0), fill);
-    let x = rect.left() + 10.0 + depth as f32 * 18.0;
-    let font = if depth == 0 {
-        FontId::new(14.0, theme::semibold())
-    } else {
-        FontId::proportional(13.5)
-    };
+        .rect_filled(rect, egui::Rounding::same(8.0), fill);
+    if on {
+        ui.painter().rect_stroke(
+            rect,
+            egui::Rounding::same(8.0),
+            egui::Stroke::new(1.0_f32, theme::mix(p.card, p.accent, 0.55)),
+        );
+    }
+    let mut x = rect.left() + 12.0 + depth as f32 * 20.0;
+    if theme::has_icons(ui.ctx()) {
+        ui.painter().text(
+            egui::pos2(x, rect.center().y),
+            egui::Align2::LEFT_CENTER,
+            icon::FOLDER,
+            FontId::new(15.0, theme::icons()),
+            if on { p.accent } else { p.text_2 },
+        );
+        x += 26.0;
+    }
     ui.painter().text(
         egui::pos2(x, rect.center().y),
         egui::Align2::LEFT_CENTER,
         name,
-        font,
+        if depth == 0 {
+            FontId::new(14.0, theme::semibold())
+        } else {
+            FontId::proportional(13.5)
+        },
         p.text,
     );
+    let who = match folder {
+        "shared" => "Everyone with a key",
+        "mine" => "Only you",
+        _ => "",
+    };
+    if !who.is_empty() {
+        ui.painter().text(
+            egui::pos2(rect.right() - 12.0, rect.center().y),
+            egui::Align2::RIGHT_CENTER,
+            who,
+            FontId::proportional(12.0),
+            p.text_2,
+        );
+    }
     if response.hovered() {
         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
     }
     response.clicked()
 }
 
-/// The name boxes. True when Enter was pressed in one.
-fn names(ui: &mut egui::Ui, form: &mut Form) -> bool {
+/// A clip's picture, fitted into `size`, or a tile for other kinds of file.
+fn picture(app: &mut App, ui: &mut egui::Ui, file: &Path, size: egui::Vec2) {
+    let p = pal_ui(ui);
+    let (rect, _) = ui.allocate_exact_size(size, egui::Sense::hover());
+    let name = file.file_name().and_then(|n| n.to_str()).unwrap_or("");
+    if !safe::is_media_name(name) {
+        return peek::tile(ui, rect, name);
+    }
+    let round = egui::Rounding::same(8.0);
+    ui.painter().rect_filled(rect, round, p.card_hi);
+    let source = Source::Local(file.to_path_buf());
+    match app.thumbs.get(&source) {
+        Some(texture) => {
+            let tex = texture.size_vec2();
+            let fit = (rect.width() / tex.x).min(rect.height() / tex.y);
+            let inner = egui::Rect::from_center_size(rect.center(), tex * fit);
+            egui::Image::new(egui::load::SizedTexture::new(texture.id(), inner.size()))
+                .rounding(round)
+                .paint_at(ui, inner);
+        }
+        None => {
+            if theme::has_icons(ui.ctx()) {
+                ui.painter().text(
+                    rect.center(),
+                    egui::Align2::CENTER_CENTER,
+                    icon::CLIPS,
+                    FontId::new((rect.height() * 0.3).min(28.0), theme::icons()),
+                    p.text_3,
+                );
+            }
+        }
+    }
+    ui.painter()
+        .rect_stroke(rect, round, egui::Stroke::new(1.0_f32, p.line));
+}
+
+fn count_text(files: &[PathBuf]) -> String {
+    let clips = files
+        .iter()
+        .filter(|f| {
+            f.file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(safe::is_media_name)
+        })
+        .count();
+    let n = files.len();
+    let (one, many) = if clips == n {
+        ("clip", "clips")
+    } else if clips == 0 {
+        ("file", "files")
+    } else {
+        ("item", "items")
+    };
+    if n == 1 {
+        format!("1 {one}")
+    } else {
+        format!("{n} {many}")
+    }
+}
+
+fn total_text(files: &[PathBuf]) -> String {
+    let bytes: u64 = files
+        .iter()
+        .map(|f| f.metadata().map_or(0, |m| m.len()))
+        .sum();
+    safe::size_text(bytes)
+}
+
+/// The clips on the sheet, each with its picture and a box to rename it. The
+/// box stays empty to keep the file's own name. True when Enter was pressed
+/// in one.
+fn items(app: &mut App, ui: &mut egui::Ui, form: &mut Form) -> bool {
+    let p = pal_ui(ui);
     let mut enter = false;
     let one = form.files.len() == 1;
-    for (i, (file, name)) in form.files.iter().zip(&mut form.names).enumerate() {
-        if !one {
-            small(ui, file_label(file));
+    let files = form.files.clone();
+    let card = |ui: &mut egui::Ui, add: &mut dyn FnMut(&mut egui::Ui)| {
+        egui::Frame::none()
+            .fill(p.bg)
+            .rounding(egui::Rounding::same(theme::radius::TILE))
+            .stroke(egui::Stroke::new(1.0_f32, p.line))
+            .inner_margin(egui::Margin::same(10.0))
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                add(ui);
+            });
+    };
+    let rows = |app: &mut App, ui: &mut egui::Ui, form: &mut Form, enter: &mut bool| {
+        for (i, file) in files.iter().enumerate() {
+            let own = file_label(file);
+            let (stem, ext) = match own.rsplit_once('.') {
+                Some((s, e)) if !s.is_empty() => {
+                    (s.to_string(), format!(".{}", e.to_ascii_lowercase()))
+                }
+                _ => (own.clone(), String::new()),
+            };
+            let bytes = file.metadata().map_or(0, |m| m.len());
+            if one {
+                // A single clip gets room to be looked at.
+                let width = ui.available_width();
+                picture(app, ui, file, egui::vec2(width, 150.0));
+                ui.add_space(8.0);
+            }
+            ui.horizontal(|ui| {
+                if !one {
+                    picture(app, ui, file, egui::vec2(84.0, 48.0));
+                }
+                ui.vertical(|ui| {
+                    ui.spacing_mut().item_spacing.y = 4.0;
+                    ui.horizontal(|ui| {
+                        ui.add(
+                            egui::Label::new(
+                                egui::RichText::new(&own)
+                                    .size(13.5)
+                                    .color(p.text)
+                                    .family(theme::semibold()),
+                            )
+                            .truncate(),
+                        );
+                    });
+                    ui.horizontal(|ui| {
+                        let hint = widgets::hint(ui, &stem);
+                        let name = &mut form.names[i];
+                        let edit = ui.add(
+                            egui::TextEdit::singleline(name)
+                                .hint_text(hint)
+                                .char_limit(safe::MAX_CHOSEN)
+                                .desired_width(ui.available_width() - 60.0),
+                        );
+                        if edit.changed() {
+                            *name = safe::as_typed(name);
+                        }
+                        if i == 0 && !form.focused {
+                            edit.request_focus();
+                            form.focused = true;
+                        }
+                        *enter |=
+                            edit.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                        small(ui, &ext);
+                    });
+                    small(
+                        ui,
+                        if form.names[i].is_empty() {
+                            format!(
+                                "{}  \u{2022}  keeps its name unless you type one",
+                                safe::size_text(bytes)
+                            )
+                        } else {
+                            safe::size_text(bytes)
+                        },
+                    );
+                });
+            });
+            if i + 1 < files.len() {
+                ui.add_space(6.0);
+                ui.separator();
+                ui.add_space(6.0);
+            }
         }
-        ui.horizontal(|ui| {
-            let ext = file
-                .extension()
-                .map(|e| format!(".{}", e.to_string_lossy().to_ascii_lowercase()))
-                .unwrap_or_default();
-            let hint = widgets::hint(ui, "Name this clip");
-            let edit = ui.add(
-                egui::TextEdit::singleline(name)
-                    .hint_text(hint)
-                    .char_limit(safe::MAX_CHOSEN)
-                    .desired_width(ui.available_width() - 56.0),
-            );
-            if edit.changed() {
-                *name = safe::as_typed(name);
-            }
-            if i == 0 && !form.focused {
-                edit.request_focus();
-                form.focused = true;
-            }
-            enter |= edit.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
-            small(ui, ext);
-        });
-    }
+    };
+    card(ui, &mut |ui| {
+        if one {
+            rows(app, ui, form, &mut enter);
+        } else {
+            egui::ScrollArea::vertical()
+                .id_salt("send-items")
+                .max_height(230.0)
+                .auto_shrink([false, true])
+                .show(ui, |ui| rows(app, ui, form, &mut enter));
+        }
+    });
     enter
 }
 
 enum Pick {
     Friend(u64, String),
-    /// Upload, under the typed names or the ones the files have.
-    Upload {
-        named: bool,
-    },
+    Upload,
     Invite,
     AddVault,
     Cancel,
+}
+
+/// A line of grey print with a faint box behind it, for what the person ought
+/// to know before sending.
+fn heads_up(ui: &mut egui::Ui, text: &str) {
+    let p = pal_ui(ui);
+    egui::Frame::none()
+        .fill(theme::mix(p.card, p.accent, 0.07))
+        .rounding(egui::Rounding::same(theme::radius::CONTROL))
+        .stroke(egui::Stroke::new(
+            1.0_f32,
+            theme::mix(p.card, p.accent, 0.25),
+        ))
+        .inner_margin(egui::Margin::symmetric(12.0, 9.0))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            small(ui, text);
+        });
+}
+
+fn label(ui: &mut egui::Ui, text: &str) {
+    let p = pal_ui(ui);
+    ui.add_space(14.0);
+    ui.label(
+        egui::RichText::new(text)
+            .size(13.0)
+            .color(p.text_2)
+            .family(theme::semibold()),
+    );
+    ui.add_space(2.0);
 }
 
 pub fn sheet(app: &mut App, ctx: &egui::Context) {
@@ -222,10 +426,6 @@ pub fn sheet(app: &mut App, ctx: &egui::Context) {
         form.folders = folders;
         form.problem = problem;
     }
-    let title = match files.as_slice() {
-        [_] => "Send this clip".to_string(),
-        many => format!("Send {} clips", many.len()),
-    };
     let friends: Vec<(u64, String)> = app
         .conns
         .iter()
@@ -233,88 +433,164 @@ pub fn sheet(app: &mut App, ctx: &egui::Context) {
         .map(|c| (c.peer.session, c.peer.name.clone()))
         .collect();
     let vault = app.vault.connected() && app.vault.can_write();
+    let clips: Vec<PathBuf> = files
+        .iter()
+        .filter(|f| {
+            f.file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(safe::is_media_name)
+        })
+        .cloned()
+        .collect();
+    let form = std::cell::RefCell::new(form);
     let mut pick = None;
-    frame(ctx, &title, 480.0, |ui| {
-        if vault {
-            small(ui, "Name (spaces become -)");
-            if names(ui, &mut form) && form.named() {
-                pick = Some(Pick::Upload { named: true });
-            }
-            ui.add_space(8.0);
-            small(ui, "Save to");
-            egui::ScrollArea::vertical()
-                .id_salt("send-folders")
-                .max_height(156.0)
-                .show(ui, |ui| {
-                    ui.spacing_mut().item_spacing.y = 1.0;
-                    for folder in &form.folders {
-                        if folder_row(ui, folder, *folder == form.folder) {
-                            form.folder = folder.clone();
-                        }
-                    }
-                });
-            if form.listing.is_some() {
-                small(ui, "Looking for folders\u{2026}");
-            }
-            if let Some(problem) = &form.problem {
-                small(ui, format!("Couldn't list the folders: {problem}"));
-            }
-            ui.add_space(6.0);
-            compress_row(app, ui, &mut form.compress, &files);
+    let mut footer_pick = None;
+    frame_with_footer(
+        ctx,
+        "",
+        SHEET_WIDTH,
+        |ui| {
+            let mut form = form.borrow_mut();
+            let form = &mut *form;
+            let p = pal_ui(ui);
+            ui.label(
+                egui::RichText::new(format!("Send {}", count_text(&files)))
+                    .font(FontId::new(22.0, theme::semibold()))
+                    .color(p.text),
+            );
+            ui.add_space(-2.0);
             small(
                 ui,
-                if form.folder.starts_with("shared") {
-                    notice::UPLOAD_SHARED
+                if vault {
+                    format!("{} in total. Pick where they go.", total_text(&files))
                 } else {
-                    notice::UPLOAD_MINE
+                    format!("{} in total.", total_text(&files))
                 },
             );
-            if !app.settings.prefs.send_details {
-                small(
-                    ui,
-                    "Bookmarks and descriptions stay on this PC, as set in Setup.",
-                );
-            }
-            ui.add_space(6.0);
-            ui.horizontal_wrapped(|ui| {
-                let to = format!("Upload to {}", depth_and_name(&form.folder).1);
-                if button_if(ui, form.named(), Tone::Primary, Some(icon::SHARE), &to) {
-                    pick = Some(Pick::Upload { named: true });
+            ui.add_space(10.0);
+            if vault {
+                if items(app, ui, form) && form.valid() {
+                    pick = Some(Pick::Upload);
                 }
-                if quiet_button(ui, None, "Use default name").clicked() {
-                    pick = Some(Pick::Upload { named: false });
+                label(ui, "Save to");
+                egui::Frame::none()
+                    .fill(p.bg)
+                    .rounding(egui::Rounding::same(theme::radius::TILE))
+                    .stroke(egui::Stroke::new(1.0_f32, p.line))
+                    .inner_margin(egui::Margin::same(6.0))
+                    .show(ui, |ui| {
+                        egui::ScrollArea::vertical()
+                            .id_salt("send-folders")
+                            .max_height(140.0)
+                            .auto_shrink([false, true])
+                            .show(ui, |ui| {
+                                ui.spacing_mut().item_spacing.y = 2.0;
+                                for folder in &form.folders {
+                                    if folder_row(ui, folder, *folder == form.folder) {
+                                        form.folder = folder.clone();
+                                    }
+                                }
+                            });
+                    });
+                if form.listing.is_some() {
+                    small(ui, "Looking for folders\u{2026}");
+                }
+                if let Some(problem) = &form.problem {
+                    small(ui, format!("Couldn't list the folders: {problem}"));
+                }
+                if !clips.is_empty() {
+                    label(ui, "Size");
+                    egui::Frame::none()
+                        .fill(p.bg)
+                        .rounding(egui::Rounding::same(theme::radius::TILE))
+                        .stroke(egui::Stroke::new(1.0_f32, p.line))
+                        .inner_margin(egui::Margin::symmetric(12.0, 10.0))
+                        .show(ui, |ui| {
+                            ui.set_width(ui.available_width());
+                            ui.spacing_mut().item_spacing.y = 6.0;
+                            compress_row(app, ui, &mut form.compress, &clips);
+                        });
+                }
+                ui.add_space(12.0);
+                heads_up(
+                    ui,
+                    if form.folder.starts_with("shared") {
+                        "Everyone with a key to this vault can see and download these, and so can \
+whoever runs the server. Copies people download stay with them even if you delete it here."
+                    } else {
+                        "Other members can't see My folder, but whoever runs the server can. \
+It is not end-to-end encrypted."
+                    },
+                );
+                if !app.settings.prefs.send_details && !clips.is_empty() {
+                    ui.add_space(6.0);
+                    small(
+                        ui,
+                        "Bookmarks and descriptions stay on this PC, as set in Setup.",
+                    );
+                }
+            } else {
+                let list: Vec<PathBuf> = files.iter().take(4).cloned().collect();
+                for f in &list {
+                    ui.horizontal(|ui| {
+                        picture(app, ui, f, egui::vec2(64.0, 38.0));
+                        ui.vertical(|ui| {
+                            ui.label(egui::RichText::new(file_label(f)).size(13.5));
+                            small(ui, safe::size_text(f.metadata().map_or(0, |m| m.len())));
+                        });
+                    });
+                }
+                if files.len() > 4 {
+                    small(ui, format!("and {} more", files.len() - 4));
+                }
+                ui.add_space(8.0);
+                if !app.vault.connected()
+                    && quiet_button(ui, Some(icon::FOLDER), "Add a vault").clicked()
+                {
+                    pick = Some(Pick::AddVault);
+                }
+            }
+            if !friends.is_empty() {
+                label(ui, "Or send straight to a friend");
+                for (session, name) in &friends {
+                    if primary_button(ui, Some(icon::SHARE), &format!("Send to {name}")).clicked() {
+                        pick = Some(Pick::Friend(*session, name.clone()));
+                    }
+                }
+            } else if !form.for_vault
+                && quiet_button(ui, Some(icon::SHARE), "Connect to a friend").clicked()
+            {
+                pick = Some(Pick::Invite);
+            }
+            if !vault && quiet_button(ui, None, "Cancel").clicked() {
+                pick = Some(Pick::Cancel);
+            }
+        },
+        |ui| {
+            if !vault {
+                return;
+            }
+            let form = form.borrow();
+            let p = pal_ui(ui);
+            ui.add_space(14.0);
+            let (line, _) =
+                ui.allocate_exact_size(egui::vec2(ui.available_width(), 1.0), egui::Sense::hover());
+            ui.painter().rect_filled(line, 0.0, p.line);
+            ui.add_space(12.0);
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                let to = format!("Upload to {}", depth_and_name(&form.folder).1);
+                if button_if(ui, form.valid(), Tone::Primary, Some(icon::SHARE), &to) {
+                    footer_pick = Some(Pick::Upload);
                 }
                 if quiet_button(ui, None, "Cancel").clicked() {
-                    pick = Some(Pick::Cancel);
+                    footer_pick = Some(Pick::Cancel);
                 }
             });
-        } else {
-            for f in files.iter().take(4) {
-                small(ui, file_label(f));
-            }
-            if !app.vault.connected()
-                && quiet_button(ui, Some(icon::FOLDER), "Add a vault").clicked()
-            {
-                pick = Some(Pick::AddVault);
-            }
-        }
-        if !friends.is_empty() {
-            ui.add_space(8.0);
-            small(ui, "Or send straight to a friend");
-            for (session, name) in &friends {
-                if primary_button(ui, Some(icon::SHARE), &format!("Send to {name}")).clicked() {
-                    pick = Some(Pick::Friend(*session, name.clone()));
-                }
-            }
-        } else if !form.for_vault
-            && quiet_button(ui, Some(icon::SHARE), "Connect to a friend").clicked()
-        {
-            pick = Some(Pick::Invite);
-        }
-        if !vault && quiet_button(ui, None, "Cancel").clicked() {
-            pick = Some(Pick::Cancel);
-        }
-    });
+        },
+    );
+    let form = form.into_inner();
+    let pick = pick.or(footer_pick);
+    let mut pick = pick;
     if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
         pick = Some(Pick::Cancel);
     }
@@ -328,15 +604,12 @@ pub fn sheet(app: &mut App, ctx: &egui::Context) {
             app.picked(ctx, &Target::Friend { session, name }, files);
             app.back_to_clips();
         }
-        Pick::Upload { named } => {
+        Pick::Upload => {
             let chosen = form
                 .files
                 .into_iter()
                 .zip(form.names)
-                .map(|(file, name): (PathBuf, String)| {
-                    let name = named.then(|| safe::chosen_stem(&name)).flatten();
-                    (file, name)
-                })
+                .map(|(file, name): (PathBuf, String)| (file, safe::chosen_stem(&name)))
                 .collect::<Vec<_>>();
             app.upload(chosen, &form.folder, form.compress);
             app.back_to_clips();
@@ -384,13 +657,13 @@ mod tests {
     }
 
     #[test]
-    fn every_clip_needs_a_name_unless_the_default_is_used() {
+    fn a_name_can_stay_empty_but_not_be_unusable() {
         let mut form = Form::new(vec!["a.mp4".into(), "b.mp4".into()], None, true);
         assert_eq!(form.folder, "shared", "Shared is the main place");
-        assert!(!form.named());
+        assert!(form.valid(), "empty keeps the file's own name");
         form.names = vec!["one".into(), " - ".into()];
-        assert!(!form.named());
+        assert!(!form.valid());
         form.names[1] = "two".into();
-        assert!(form.named());
+        assert!(form.valid());
     }
 }

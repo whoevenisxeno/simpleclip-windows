@@ -732,7 +732,7 @@ impl Client {
             if done != size || safe::hex(&hash.finalize()) != want {
                 return Err("the download arrived damaged".into());
             }
-            if !safe::looks_like_media(&part, &name) {
+            if safe::is_media_name(&name) && !safe::looks_like_media(&part, &name) {
                 return Err("it is not really a video or picture, so it was deleted".into());
             }
             let to = safe::free_path(into, &name);

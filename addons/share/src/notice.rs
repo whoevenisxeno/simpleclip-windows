@@ -16,9 +16,11 @@ pub const AGREE: &[(&str, &str)] = &[
     ),
     (
         "Files from other people can be dangerous.",
-        "Only clips and pictures are accepted and their first bytes are checked, but this is not a \
-         virus scan. A specially made video could attack a bug in a video player. Accept files only \
-         from people you trust, and keep Windows and SimpleClip up to date.",
+        "Clips and pictures are checked by their first bytes, but this is not a virus scan. A \
+         specially made video could attack a bug in a video player. If a vault owner allows other \
+         kinds of file, they are only saved to this PC and never opened by this add-on, but \
+         opening one yourself can run code. Accept files only from people you trust, and keep \
+         Windows and SimpleClip up to date.",
     ),
     (
         "I use this at my own risk.",
