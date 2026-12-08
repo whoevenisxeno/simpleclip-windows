@@ -277,6 +277,11 @@ impl App {
         d.pick_files().unwrap_or_default()
     }
 
+    /// Any kind of file, for the vault's other files.
+    pub fn browse_any_files(&self) -> Vec<PathBuf> {
+        rfd::FileDialog::new().pick_files().unwrap_or_default()
+    }
+
     pub fn shots_off(&self) -> bool {
         self.shots.is_none()
     }

@@ -1,5 +1,13 @@
 # Clip sharing changelog
 
+## 2.7.0
+
+### Added
+- Other files in a vault, for when a vault owner wants to share more than clips. It is off until an admin switches it on, on the Vault page under Other files (or with `other-files on` on the server). Then members can upload any file to the vault from a plain list there, and download, rename and delete them like clips. They are saved to the PC and never opened by the app. Clips stay the default view.
+
+### Vault server 1.7.0
+- `other-files on|off [--user NAME]`, no restart needed. Files that are not clips get no preview and always download as attachments. Clips are still checked to be real clips.
+
 ## 2.6.1
 
 ### Changed

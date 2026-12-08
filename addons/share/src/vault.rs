@@ -14,7 +14,7 @@ use std::time::Duration;
 
 const PREFIX: &str = "SCV1-";
 /// The vault server released with this version of the add-on.
-pub const SERVER_VERSION: &str = "1.6.0";
+pub const SERVER_VERSION: &str = "1.7.0";
 /// The first server that can update itself.
 const FIRST_SELF_UPDATING: (u32, u32, u32) = (1, 6, 0);
 /// Small enough to pass through proxies with request size limits.
@@ -124,6 +124,11 @@ pub struct Info {
     pub max_file: u64,
     pub trash_days: u64,
     pub version: String,
+    pub features: Vec<String>,
+    /// Whether you may add files that are not clips or pictures.
+    pub other_files: bool,
+    /// The vault-wide choice, which only an admin is told.
+    pub other_files_setting: Option<bool>,
 }
 
 fn version_numbers(v: &str) -> Option<(u32, u32, u32)> {
@@ -132,6 +137,11 @@ fn version_numbers(v: &str) -> Option<(u32, u32, u32)> {
 }
 
 impl Info {
+    /// Whether this vault knows about files that are not clips.
+    pub fn knows_files(&self) -> bool {
+        self.features.iter().any(|f| f == "files")
+    }
+
     /// What its owner can do about being behind.
     pub fn how_to_update(&self) -> &'static str {
         if version_numbers(&self.version).is_some_and(|v| v >= FIRST_SELF_UPDATING) {
@@ -188,6 +198,9 @@ pub struct Entry {
     pub thumb: bool,
     pub meta: Meta,
     pub can_change: bool,
+    /// A file that is not a clip or a picture. Worked out here, not trusted.
+    #[serde(skip)]
+    pub other: bool,
 }
 
 /// Names from the server are not trusted with our screen or our disk. One
@@ -231,6 +244,10 @@ pub fn tidy_meta(meta: &mut Meta) {
 /// Everything shown on screen that someone else wrote.
 fn tidy(e: &mut Entry) {
     e.owner = safe::clean_text(&e.owner, 40);
+    e.other = !e.dir && !safe::is_media_name(&e.name);
+    if e.other {
+        e.thumb = false;
+    }
     tidy_meta(&mut e.meta);
     if !(e.sha.len() == 64 && e.sha.bytes().all(|b| b.is_ascii_hexdigit())) {
         e.sha.clear();
@@ -314,6 +331,15 @@ impl Client {
 
     fn post(&self, path: &str, body: serde_json::Value) -> Result<serde_json::Value, String> {
         Self::json(self.request("POST", path).send_json(body))
+    }
+
+    /// Admin only: lets members add files that are not clips or pictures.
+    pub fn set_other_files(&self, allowed: bool) -> Result<(), String> {
+        self.post(
+            "/v1/settings",
+            serde_json::json!({ "other_files": allowed }),
+        )
+        .map(|_| ())
     }
 
     /// Tells the other members we are sharing, with our invite code. It lapses
@@ -593,7 +619,7 @@ impl Client {
         stop: &AtomicBool,
         step: &mut dyn FnMut(u64, u64),
     ) -> Result<String, String> {
-        let name = safe::clean_name(name).ok_or("only clips and screenshots can be uploaded")?;
+        let name = safe::clean_upload_name(name).ok_or("that file name cannot be used")?;
         let read = |e: std::io::Error| format!("couldn't read the file: {e}");
         let mut source = std::fs::File::open(file).map_err(read)?;
         let mut buf = vec![0u8; CHUNK];
@@ -656,8 +682,8 @@ impl Client {
         let name = path
             .rsplit('/')
             .next()
-            .and_then(safe::clean_name)
-            .ok_or("that is not a clip")?;
+            .and_then(safe::clean_upload_name)
+            .ok_or("that file name cannot be used")?;
         let res = Self::ok(
             self.request("GET", &format!("/v1/file?path={}", encode(path)))
                 .call(),

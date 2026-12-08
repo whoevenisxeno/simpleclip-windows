@@ -31,6 +31,25 @@ Read [../SECURITY.md](../SECURITY.md) before you give anyone a key.
 
 A member cannot delete or rename a folder that holds someone else's clips.
 
+## Other kinds of files (off by default)
+
+A vault holds clips and pictures (mp4, mkv, mov, webm, png, jpg). Anything else
+is refused until you allow it. An admin can switch it on in Clip sharing, on the
+Vault page under **Other files**, or on the server:
+
+```sh
+$V other-files on                 # everyone who can add files
+$V other-files off
+$V other-files on --user alex     # only alex, whatever the vault says
+$V other-files default --user alex   # back to the vault's choice
+```
+
+No restart is needed. Viewers can never add files. Other files are shown in a
+plain list, downloaded as attachments and never opened by the app, and they get
+no preview. Turning it off later keeps what is already there. The server does
+not look inside them, so people who download them should only open files from
+people they trust.
+
 ## Install
 
 From your own computer (Git Bash works on Windows):
