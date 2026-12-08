@@ -2,6 +2,12 @@
 
 Versions: a big update raises the first number, a minor update the middle one, and a bug fix the last one.
 
+## 8.7.1
+
+### Fixed
+- The detailed log wrote Discord's full reply, which includes the account name and id, so a shared report could carry them. It now records only what kind of reply it was.
+- Full screen programs and the cursor state are now logged even when the fullscreen game fallback is off. Before, that note was only written while the fallback was on.
+
 ## 8.7.0
 
 ### Added
