@@ -243,6 +243,7 @@ fn pane(app: &mut ScApp, ui: &mut Ui, tab: Tab) {
         Tab::System => {
             general(app, ui);
             advanced(app, ui);
+            debugging(app, ui);
             reset_section(app, ui);
             #[cfg(windows)]
             uninstall_section(app, ui);
@@ -1757,6 +1758,47 @@ fn advanced(app: &mut ScApp, ui: &mut Ui) {
                 }
             });
         }
+    });
+}
+
+fn debugging(app: &mut ScApp, ui: &mut Ui) {
+    let said_id = egui::Id::new("report-said");
+    let said: Option<String> = ui.data(|d| d.get_temp(said_id));
+    section(ui, Some("Debugging"), |s| {
+        s.row(
+            "Detailed log",
+            Some("Writes much more into the log. Takes effect the next time SimpleClip starts"),
+            |ui| {
+                widgets::toggle(ui, &mut app.cfg.general.debug_logging);
+            },
+        );
+        s.row(
+            "Logs folder",
+            Some("Where the service writes what it is doing"),
+            |ui| {
+                if widgets::quiet_button(ui, None, "Open folder").clicked() {
+                    if let Some(dir) = crate::report::logs_dir() {
+                        crate::report::open_folder(&dir);
+                    }
+                }
+            },
+        );
+        let hint = said.clone().unwrap_or_else(|| {
+            "One text file with the version, settings and recent logs, to send to whoever is              helping. Your name and folders are hidden"
+                .into()
+        });
+        s.row("Report for help", Some(&hint), |ui| {
+            if widgets::quiet_button(ui, None, "Make report").clicked() {
+                let note = match crate::report::write() {
+                    Ok(path) => {
+                        crate::report::reveal(&path);
+                        "Made. It is selected in the folder that opened: send that file".to_string()
+                    }
+                    Err(e) => e,
+                };
+                ui.data_mut(|d| d.insert_temp(said_id, note));
+            }
+        });
     });
 }
 
