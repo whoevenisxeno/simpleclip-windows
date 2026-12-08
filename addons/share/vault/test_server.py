@@ -166,6 +166,77 @@ class VaultTest(unittest.TestCase):
         self.assertEqual(self.names("ann", "shared"), [])
         self.assertEqual(list((self.root / "uploads").iterdir()), [])
 
+    def test_other_files_are_off_until_the_owner_allows_them(self):
+        note = b"just some text, not a clip"
+        status, got = self.upload("ann", "shared", "notes.txt", note)
+        self.assertEqual(status, 415, got)
+        status, info = self.call("ann", "GET", "/v1/info")
+        self.assertFalse(info["other_files"])
+        self.assertNotIn("other_files_setting", info)
+        self.assertIn("files", info["features"])
+        # Only an admin can change it, and no restart is needed.
+        self.assertEqual(self.call("ann", "POST", "/v1/settings", {"other_files": True})[0], 403)
+        self.assertEqual(self.call("root", "POST", "/v1/settings", {"other_files": "yes"})[0], 400)
+        self.assertEqual(self.call("root", "POST", "/v1/settings", {"other_files": True})[0], 200)
+        self.assertTrue(self.call("root", "GET", "/v1/info")[1]["other_files_setting"])
+        status, got = self.upload("ann", "shared", "notes.txt", note)
+        self.assertEqual(status, 200, got)
+        self.assertEqual(self.call("ann", "GET", "/v1/info")[1]["other_files"], True)
+        # Viewers still only look.
+        self.assertFalse(self.call("eve", "GET", "/v1/info")[1]["other_files"])
+        self.assertEqual(self.upload("eve", "shared", "more.txt", note)[0], 403)
+
+    def test_other_files_download_as_plain_attachments_and_get_no_preview(self):
+        self.call("root", "POST", "/v1/settings", {"other_files": True})
+        page = b"<html><script>alert(1)</script></html>"
+        self.assertEqual(self.upload("ann", "shared", "page.html", page)[0], 200)
+        self.assertEqual(self.upload("ann", "shared", "README", b"no extension")[0], 200)
+        self.assertEqual(self.upload("ann", "shared", "README", b"again")[1]["name"], "README-2")
+        listing = self.call("bob", "GET", "/v1/list?path=shared")[1]["entries"]
+        by_name = {e["name"]: e for e in listing}
+        self.assertTrue(by_name["page.html"]["other"])
+        self.assertFalse(by_name["page.html"]["thumb"])
+        self.assertIn("README", by_name)
+        conn = http.client.HTTPConnection(*self.http.server_address, timeout=10)
+        conn.request("GET", "/v1/file?path=shared/page.html",
+                     headers={"Authorization": f"Bearer {self.keys['bob']}"})
+        res = conn.getresponse()
+        body = res.read()
+        conn.close()
+        self.assertEqual(body, page)
+        self.assertEqual(res.getheader("Content-Type"), "application/octet-stream")
+        self.assertEqual(res.getheader("X-Content-Type-Options"), "nosniff")
+        self.assertTrue(res.getheader("Content-Disposition").startswith("attachment"))
+        # No picture can be put on it, and no preview is made for it.
+        picture = b"\x89PNG\r\n\x1a\n" + bytes(20)
+        self.assertEqual(self.call("ann", "PUT", "/v1/thumb?path=shared/page.html", picture)[0], 404)
+        self.assertNotIn("shared/page.html", self.vault.missing_previews())
+
+    def test_a_clip_is_still_checked_when_other_files_are_allowed(self):
+        self.call("root", "POST", "/v1/settings", {"other_files": True})
+        self.assertEqual(self.upload("ann", "shared", "fake.mp4", b"this is not a video at all")[0], 415)
+
+    def test_a_person_can_be_given_or_denied_other_files_on_their_own(self):
+        note = b"hello there"
+        self.run_cli("other-files", "on", "--user", "ann")
+        self.assertEqual(self.upload("ann", "shared", "a.txt", note)[0], 200)
+        self.assertEqual(self.upload("bob", "shared", "b.txt", note)[0], 415)
+        self.call("root", "POST", "/v1/settings", {"other_files": True})
+        self.run_cli("other-files", "off", "--user", "bob")
+        self.assertEqual(self.upload("bob", "shared", "b.txt", note)[0], 415)
+        self.run_cli("other-files", "default", "--user", "bob")
+        self.assertEqual(self.upload("bob", "shared", "b.txt", note)[0], 200)
+        self.run_cli("other-files", "off")
+        self.assertFalse(self.call("root", "GET", "/v1/info")[1]["other_files_setting"])
+
+    def test_other_files_keep_their_type_when_renamed(self):
+        self.call("root", "POST", "/v1/settings", {"other_files": True})
+        self.upload("ann", "shared", "notes.txt", b"words")
+        self.assertEqual(self.call("ann", "POST", "/v1/rename",
+                                   {"path": "shared/notes.txt", "name": "todo.exe"})[0], 400)
+        self.assertEqual(self.call("ann", "POST", "/v1/rename",
+                                   {"path": "shared/notes.txt", "name": "todo.TXT"})[0], 200)
+
     def test_the_quota_holds_even_for_uploads_in_flight(self):
         big = {"folder": "shared", "name": "a.mp4", "size": 700_000, "sha256": "0" * 64}
         self.assertEqual(self.call("ann", "POST", "/v1/upload", big)[0], 200)

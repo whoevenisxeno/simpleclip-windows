@@ -21,6 +21,7 @@ const SCREENS: &[&str] = &[
     "vault-selected",
     "vault-games",
     "vault-details",
+    "vault-files",
     "picker",
     "send",
     "friends",
@@ -91,6 +92,18 @@ fn demo_vault(app: &mut App) {
         used: 23_400_000_000,
         user_used: 4_100_000_000,
         trash_days: 7,
+        features: vec!["files".into()],
+        other_files: true,
+        ..Default::default()
+    };
+    let other = |name: &str, owner: &str, size: u64, hours: u64, mine: bool| Entry {
+        name: name.into(),
+        path: name.into(),
+        owner: owner.into(),
+        size,
+        added: crate::media::unix_secs(ago(hours)),
+        can_change: mine,
+        other: true,
         ..Default::default()
     };
     let clip = |path: &str,
@@ -117,6 +130,7 @@ fn demo_vault(app: &mut App) {
         },
         can_change: mine,
         dir: false,
+        other: false,
     };
     let folder = |path: &str, owner: &str| Entry {
         name: path.into(),
@@ -176,6 +190,9 @@ fn demo_vault(app: &mut App) {
                 "",
                 true,
             ),
+            other("crosshair-settings.txt", "alex", 1_900, 5, false),
+            other("tournament-bracket.pdf", "player", 482_000, 30, true),
+            other("keybinds-backup.zip", "sam", 3_400_000, 52, false),
             clip(
                 "Best of November/ace.mp4",
                 "alex",
@@ -274,6 +291,14 @@ fn set_up(app: &mut App, name: &str) {
         }
         "vault-games" => app.vault.view.group = Group::Game,
         "vault-details" => app.vault.open_details("sc-valorant-20261127-201500.mp4"),
+        "vault-files" => {
+            app.vault.other_view = true;
+            if let Some(i) = &mut app.vault.info {
+                i.role = "admin".into();
+                i.version = crate::vault::SERVER_VERSION.into();
+                i.other_files_setting = Some(true);
+            }
+        }
         "picker" => {
             let local = demo_local(app);
             let mut view = View::new(Group::Date);

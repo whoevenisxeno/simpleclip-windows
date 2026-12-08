@@ -30,12 +30,12 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, quote, urlsplit
 
-VERSION = "1.6.0"
+VERSION = "1.7.0"
 # The shape of the data on disk. Raise it when a change needs the database
 # altered, and add the step to MIGRATIONS.
 FORMAT = 1
 # What this server can do, so an app can tell without guessing from the version.
-FEATURES = ("meta", "thumbs", "ranges", "pieces", "sharing")
+FEATURES = ("meta", "thumbs", "ranges", "pieces", "sharing", "files")
 BACKUPS_KEPT = 5
 GB = 1_000_000_000
 MEDIA = ("mp4", "mkv", "mov", "webm", "png", "jpg", "jpeg")
@@ -72,6 +72,8 @@ DEFAULTS = {
     "max_file_gb": 8,
     "trash_days": 7,
     "make_previews": True,
+    # Whether members may upload any kind of file, not only clips and pictures.
+    "other_files": False,
 }
 PREVIEW_SECONDS = 30
 # The reader to use is fixed by the file's type, so a file cannot pick a more
@@ -104,8 +106,10 @@ def check_segment(part):
 
 def numbered(name, n):
     """'clip-2.mp4', with the stem cut so the result is still a legal name."""
-    stem, ext = name.rsplit(".", 1)
-    tail = f"-{n}.{ext}"
+    stem, dot, ext = name.rpartition(".")
+    if not dot:
+        stem, ext = ext, ""
+    tail = f"-{n}.{ext}" if ext else f"-{n}"
     while stem and (len(stem + tail) > 120 or len((stem + tail).encode("utf-8", "surrogatepass")) > 230):
         stem = stem[:-1]
     return check_segment((stem.rstrip(". ") or "clip") + tail)
@@ -113,6 +117,10 @@ def numbered(name, n):
 
 def is_media(name):
     return "." in name and name.rsplit(".", 1)[1].lower() in MEDIA
+
+
+def extension(name):
+    return name.rsplit(".", 1)[1].lower() if "." in name else ""
 
 
 def looks_like_media(path, name):
@@ -392,9 +400,38 @@ class Vault:
     def pending(self, owner=None):
         return sum(u["size"] for u in self.uploads.values() if owner is None or u["user"] == owner)
 
+    def other_files_setting(self):
+        """The vault-wide choice, read fresh so changing it needs no restart."""
+        try:
+            value = json.loads(self.config_path.read_text("utf-8")).get("other_files", False)
+        except (OSError, ValueError):
+            value = False
+        return value is True
+
+    def other_files_for(self, user):
+        """Whether this person may add files that are not clips or pictures. A
+        choice made for them beats the one for the whole vault."""
+        if user["role"] == "viewer":
+            return False
+        own = user.get("other_files")
+        return own if isinstance(own, bool) else self.other_files_setting()
+
+    def set_other_files(self, user, allowed):
+        if user["role"] != "admin":
+            raise Fail(403, "only an admin can change that")
+        if not isinstance(allowed, bool):
+            raise Fail(400, "say true or false")
+        with self.lock:
+            config = json.loads(self.config_path.read_text("utf-8"))
+            config["other_files"] = allowed
+            write_json(self.config_path, config)
+
     def info(self, user):
         with self.lock:
+            extra = {"other_files_setting": self.other_files_setting()} if user["role"] == "admin" else {}
             return {
+                **extra,
+                "other_files": self.other_files_for(user),
                 "name": self.config["name"],
                 "user": user["name"],
                 "role": user["role"],
@@ -436,8 +473,9 @@ class Vault:
             "size": row[2],
             "added": row[4],
             "sha": sha,
-            "thumb": bool(sha) and ((self.thumbs / sha).is_file()
-                                    or (bool(self.ffmpeg) and sha not in self.no_preview)),
+            "other": not row[0] and not is_media(name),
+            "thumb": bool(sha) and is_media(name) and ((self.thumbs / sha).is_file()
+                                                       or (bool(self.ffmpeg) and sha not in self.no_preview)),
             "meta": json.loads(meta) if meta else {},
             "can_change": self.can_change(user, key),
         }
@@ -546,7 +584,7 @@ class Vault:
             self.require_write(user)
             key, _ = self.resolve(user, virtual, allow_top=False)
             row = self.row(key)
-            if row is None or row[0]:
+            if row is None or row[0] or not is_media(key):
                 raise Fail(404, "no such clip")
             if not self.can_change(user, key):
                 raise Fail(403, "that belongs to someone else")
@@ -604,7 +642,7 @@ class Vault:
                 raise Fail(403, "that belongs to someone else")
             check_segment(new_name)
             is_dir = self.row(key)[0]
-            if not is_dir and (not is_media(new_name) or new_name.rsplit(".", 1)[1].lower() != real.suffix[1:].lower()):
+            if not is_dir and extension(new_name) != real.suffix[1:].lower():
                 raise Fail(400, "keep the same file type")
             target = real.with_name(new_name)
             if target.exists():
@@ -696,7 +734,7 @@ class Vault:
             return False
         with self.lock:
             row = self.row(key)
-            if row is None or row[0]:
+            if row is None or row[0] or not is_media(key):
                 return False
             sha = row[3]
             if (self.thumbs / sha).is_file():
@@ -722,7 +760,8 @@ class Vault:
     def missing_previews(self):
         with self.lock:
             rows = self.db.execute("SELECT path, sha256 FROM items WHERE is_dir = 0").fetchall()
-        return [p for p, sha in rows if not (self.thumbs / sha).is_file() and sha not in self.no_preview]
+        return [p for p, sha in rows
+                if is_media(p) and not (self.thumbs / sha).is_file() and sha not in self.no_preview]
 
     def make_missing_previews(self):
         made = 0
@@ -762,9 +801,10 @@ class Vault:
             if not parent.is_dir():
                 raise Fail(404, "no such folder")
             check_segment(name)
-            if not is_media(name):
+            if not is_media(name) and not self.other_files_for(user):
                 raise Fail(415, "only clips and screenshots are allowed")
-            if type(size) is not int or size < 12 or size > self.config["max_file_gb"] * GB:
+            least = 12 if is_media(name) else 1
+            if type(size) is not int or size < least or size > self.config["max_file_gb"] * GB:
                 raise Fail(413, "that file is too big or empty")
             if not isinstance(sha256, str) or not SHA256.match(sha256):
                 raise Fail(400, "bad checksum")
@@ -837,8 +877,10 @@ class Vault:
             try:
                 if digest.hexdigest() != upload["sha256"]:
                     raise Fail(422, "the upload arrived damaged")
-                if not looks_like_media(upload["part"], upload["name"]):
+                if is_media(upload["name"]) and not looks_like_media(upload["part"], upload["name"]):
                     raise Fail(415, "that is not really a video or picture")
+                if not is_media(upload["name"]) and not self.other_files_for(user):
+                    raise Fail(415, "only clips and screenshots are allowed")
                 key, parent = self.resolve(user, upload["folder"])
                 if not parent.is_dir():
                     raise Fail(404, "the folder was removed")
@@ -1072,6 +1114,11 @@ class Handler(BaseHTTPRequestHandler):
             self.consumed = True
             vault.put_thumb(user, query.get("path"), data)
             self.reply(200, {})
+        elif method == "POST" and path == "/v1/settings":
+            allowed = self.json_body().get("other_files")
+            vault.set_other_files(user, allowed)
+            self.audit(name, f"other files {'allowed' if allowed else 'not allowed'}")
+            self.reply(200, {"other_files_setting": allowed})
         elif method == "POST" and path == "/v1/meta":
             body = self.json_body()
             vault.set_meta(user, body.get("path"), body.get("meta"))
@@ -1293,6 +1340,30 @@ def cmd_set_quota(args):
     print(f"Vault size is now {args.quota_gb} GB. Restart the service to apply it.")
 
 
+def cmd_other_files(args):
+    vault = Vault(args.root)
+    allowed = args.state == "on"
+    if not args.user:
+        if args.state == "default":
+            raise SystemExit("'default' only makes sense with --user.")
+        config = json.loads(vault.config_path.read_text("utf-8"))
+        config["other_files"] = allowed
+        write_json(vault.config_path, config)
+        print(f"Members {'can' if allowed else 'cannot'} add other kinds of files. No restart needed.")
+        return
+    users = vault.users()
+    for user in users:
+        if user["name"] == args.user:
+            if args.state == "default":
+                user.pop("other_files", None)
+            else:
+                user["other_files"] = allowed
+            save_users(vault, users)
+            print(f"{args.user}: {args.state}.")
+            return
+    raise SystemExit("No such user.")
+
+
 def cmd_empty_trash(args):
     vault = Vault(args.root)
     for entry in vault.trash.iterdir():
@@ -1395,6 +1466,12 @@ def main(argv=None):
     p = sub.add_parser("set-quota", help="change the vault size")
     p.add_argument("quota_gb", type=float)
     p.set_defaults(run=cmd_set_quota)
+
+    p = sub.add_parser("other-files", help="allow or stop uploads that are not clips or pictures")
+    p.add_argument("state", choices=("on", "off", "default"),
+                   help="'default' (with --user) goes back to the vault's choice")
+    p.add_argument("--user", help="only for this person, instead of the whole vault")
+    p.set_defaults(run=cmd_other_files)
 
     sub.add_parser("empty-trash").set_defaults(run=cmd_empty_trash)
 

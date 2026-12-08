@@ -60,6 +60,48 @@ pub fn clean_name(name: &str) -> Option<String> {
     Some(format!("{lead}{stem}.{ext}"))
 }
 
+/// Whether the name ends like a clip or a picture.
+pub fn is_media_name(name: &str) -> bool {
+    name.rsplit_once('.')
+        .is_some_and(|(_, ext)| MEDIA.contains(&ext.to_ascii_lowercase().as_str()))
+}
+
+/// A bare file name of any kind that is safe to create on Windows, or None.
+/// The ending is only kept when it looks like one.
+pub fn clean_any_name(name: &str) -> Option<String> {
+    let last = name.rsplit(['/', '\\']).next().unwrap_or("");
+    let swapped: String = clean_text(last, 400)
+        .chars()
+        .map(|c| if "<>:\"|?*".contains(c) { '_' } else { c })
+        .collect();
+    let (stem, ext) = match swapped.rsplit_once('.') {
+        Some((s, e))
+            if (1..=16).contains(&e.len()) && e.chars().all(|c| c.is_ascii_alphanumeric()) =>
+        {
+            (s.to_string(), e.to_ascii_lowercase())
+        }
+        _ => (swapped.clone(), String::new()),
+    };
+    let stem: String = stem
+        .trim_start_matches(['.', ' '])
+        .chars()
+        .take(MAX_STEM)
+        .collect();
+    let stem = stem.trim_end_matches(['.', ' ']);
+    if stem.is_empty() {
+        return None;
+    }
+    let lead = if reserved(stem) { "_" } else { "" };
+    let dot = if ext.is_empty() { "" } else { "." };
+    Some(format!("{lead}{stem}{dot}{ext}"))
+}
+
+/// A name for the vault: a clip's as before, or any other file's when the
+/// vault allows those.
+pub fn clean_upload_name(name: &str) -> Option<String> {
+    clean_name(name).or_else(|| clean_any_name(name))
+}
+
 /// The longest name someone can type for a clip.
 pub const MAX_CHOSEN: usize = 80;
 
@@ -206,6 +248,25 @@ mod tests {
         assert_eq!(chosen_stem("..\\..").as_deref(), None);
         assert_eq!(chosen_stem("   "), None);
         assert_eq!(chosen_stem("ace.").as_deref(), Some("ace"));
+    }
+
+    #[test]
+    fn any_file_gets_a_safe_name_too() {
+        assert_eq!(clean_any_name("notes.TXT").as_deref(), Some("notes.txt"));
+        assert_eq!(clean_any_name("README").as_deref(), Some("README"));
+        assert_eq!(
+            clean_any_name(r"..\..\Windows\tool.exe").as_deref(),
+            Some("tool.exe")
+        );
+        assert_eq!(clean_any_name("a:b?.zip").as_deref(), Some("a_b_.zip"));
+        assert_eq!(clean_any_name("CON.txt").as_deref(), Some("_CON.txt"));
+        assert_eq!(clean_any_name("v1.2 final").as_deref(), Some("v1.2 final"));
+        assert_eq!(clean_any_name(".hidden"), None);
+        assert_eq!(clean_any_name("   "), None);
+        // Clips keep going through the stricter way first.
+        assert_eq!(clean_upload_name("ace.MP4").as_deref(), Some("ace.mp4"));
+        assert_eq!(clean_upload_name("x.zip").as_deref(), Some("x.zip"));
+        assert!(is_media_name("a.PNG") && !is_media_name("a.txt") && !is_media_name("png"));
     }
 
     #[test]

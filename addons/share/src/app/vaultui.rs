@@ -136,6 +136,8 @@ pub struct VaultState {
     /// Everything under the root, each with its path inside it.
     pub tree: Vec<Entry>,
     pub view: View,
+    /// Showing the files that are not clips, instead of the clips.
+    pub other_view: bool,
     pub details: Option<Details>,
     pub key_text: String,
     error: Option<String>,
@@ -168,6 +170,13 @@ fn parent_of(path: &str) -> &str {
 /// big picture is made smaller, and a hiccup is tried again. If it still
 /// fails, the server makes one itself.
 fn send_preview(client: &Client, file: &Path, path: &str) {
+    if !file
+        .file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(safe::is_media_name)
+    {
+        return;
+    }
     let Some(bytes) = media::small_preview(file, PREVIEW_LIMIT) else {
         return;
     };
@@ -569,7 +578,9 @@ impl App {
         match self.local_copy(&entry.sha, entry.size) {
             Some(path) => {
                 let from = self.vault.origin(&entry);
-                self.annotate(&path, &entry.meta, &from);
+                if !entry.other {
+                    self.annotate(&path, &entry.meta, &from);
+                }
                 self.use_clip(ctx, &path, after, true);
             }
             None => {
@@ -656,18 +667,27 @@ impl App {
         if !self.vault.can_write() {
             return self.note(false, "Your key can only look and download");
         }
+        let others = self.vault.info.as_ref().is_some_and(|i| i.other_files);
         let files: Vec<PathBuf> = files
             .into_iter()
             .filter(|p| {
+                let name = p.file_name().and_then(|n| n.to_str());
                 p.is_file()
-                    && p.file_name()
-                        .and_then(|n| n.to_str())
-                        .and_then(safe::clean_name)
-                        .is_some()
+                    && name.is_some_and(|n| {
+                        safe::clean_name(n).is_some()
+                            || (others && safe::clean_any_name(n).is_some())
+                    })
             })
             .collect();
         if files.is_empty() {
-            return self.note(false, "Only clips and screenshots can be uploaded");
+            return self.note(
+                false,
+                if others {
+                    "Those files cannot be uploaded"
+                } else {
+                    "Only clips and screenshots can be uploaded. The vault owner can allow other files"
+                },
+            );
         }
         let folder = self.vault.full(&self.vault.here);
         self.open_send(ctx, files, Some(folder));
@@ -683,12 +703,16 @@ impl App {
             if !self.settings.prefs.send_details {
                 meta.keep_private();
             }
+            let clip = file
+                .file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(safe::is_media_name);
             self.vault.queue(Task::Upload {
                 name,
                 file,
                 folder: folder.to_string(),
                 meta,
-                shrink: how,
+                shrink: how.filter(|_| clip),
                 ahead: None,
             });
         }
@@ -899,9 +923,15 @@ pub fn poll(app: &mut App, ctx: &egui::Context) {
             }) => {
                 app.settings.downloads.insert(sha, path.clone());
                 app.store();
-                // Now an ordinary clip of yours, with its notes and bookmarks.
-                app.annotate(&path, &meta, &from);
-                app.ask_host(serde_json::json!({ "do": "rescan" }));
+                let clip = path
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(safe::is_media_name);
+                if clip {
+                    // Now an ordinary clip of yours, with its notes and bookmarks.
+                    app.annotate(&path, &meta, &from);
+                    app.ask_host(serde_json::json!({ "do": "rescan" }));
+                }
                 if after == After::Keep {
                     app.note(true, format!("Saved {}", path.display()));
                 }
@@ -1024,6 +1054,7 @@ pub fn items(app: &App) -> Vec<Item> {
     app.vault
         .tree
         .iter()
+        .filter(|e| !e.other)
         .map(|e| {
             let taken = if e.meta.taken > 0 {
                 e.meta.taken
@@ -1164,6 +1195,9 @@ pub fn show(app: &mut App, ui: &mut egui::Ui, ctx: &egui::Context) {
     }
     places(app, ui, ctx);
     ui.add_space(4.0);
+    if kinds(app, ui) {
+        return files_view(app, ui, ctx);
+    }
     let mut command: Option<Cmd> = None;
     let writer = app.vault.can_write();
     {
@@ -1266,6 +1300,141 @@ pub fn show(app: &mut App, ui: &mut egui::Ui, ctx: &egui::Context) {
                 }
             }
         }
+    }
+}
+
+/// Whether this page should offer the other files at all: the vault knows
+/// them, and they are allowed or already there, or you run it.
+fn has_other_files(app: &App) -> bool {
+    app.vault.info.as_ref().is_some_and(|i| {
+        i.knows_files()
+            && (i.other_files || i.role == "admin" || app.vault.tree.iter().any(|e| e.other))
+    })
+}
+
+/// The switch between clips and other files. True when the other files are
+/// the ones to show.
+fn kinds(app: &mut App, ui: &mut egui::Ui) -> bool {
+    if !has_other_files(app) {
+        app.vault.other_view = false;
+        return false;
+    }
+    let count = app.vault.tree.iter().filter(|e| e.other).count();
+    let others = if count > 0 {
+        format!("Other files ({count})")
+    } else {
+        "Other files".to_string()
+    };
+    let mut now = app.vault.other_view;
+    ui.horizontal(|ui| {
+        widgets::segmented(ui, &mut now, &[(false, "Clips"), (true, others.as_str())]);
+    });
+    ui.add_space(4.0);
+    app.vault.other_view = now;
+    now
+}
+
+/// Files that are not clips: a plain list, never opened here.
+fn files_view(app: &mut App, ui: &mut egui::Ui, ctx: &egui::Context) {
+    let p = pal_ui(ui);
+    let info = app.vault.info.clone().unwrap_or_default();
+    let writer = app.vault.can_write();
+    let mut upload = false;
+    let mut allow: Option<bool> = None;
+    ui.horizontal(|ui| {
+        if writer && info.other_files {
+            upload = primary_button(ui, Some(icon::ADD), "Upload files").clicked();
+        }
+        if info.role == "admin" {
+            let was = info.other_files_setting.unwrap_or(false);
+            let mut on = was;
+            ui.label(
+                RichText::new("Members can upload any kind of file")
+                    .size(12.5)
+                    .color(p.text_2),
+            );
+            if widgets::toggle(ui, &mut on).changed() && on != was {
+                allow = Some(on);
+            }
+        }
+    });
+    if let Some(on) = allow {
+        app.vault.act(ctx, move |c| c.set_other_files(on));
+    }
+    if upload {
+        let files = app.browse_any_files();
+        app.ask_upload(ctx, files);
+    }
+    ui.add_space(2.0);
+    small(
+        ui,
+        "These are saved to your PC, never opened here. Only open files from people you trust.",
+    );
+    ui.add_space(6.0);
+
+    let mut files: Vec<Entry> = app.vault.tree.iter().filter(|e| e.other).cloned().collect();
+    files.sort_by_key(|e| std::cmp::Reverse(e.added));
+    if files.is_empty() {
+        ui.add_space(20.0);
+        let line = if info.other_files {
+            "No other files yet. Press Upload files, or drag files onto this page."
+        } else {
+            "No other files here. The vault owner can allow them."
+        };
+        ui.vertical_centered(|ui| small(ui, line));
+        return;
+    }
+    let mut download: Option<String> = None;
+    let mut remove: Option<String> = None;
+    let mut rename: Option<String> = None;
+    egui::ScrollArea::vertical()
+        .auto_shrink([false, false])
+        .show(ui, |ui| {
+            for e in &files {
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new(&e.name).size(13.5).color(p.text));
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if e.can_change {
+                            if quiet_button(ui, Some(icon::DELETE), "Delete").clicked() {
+                                remove = Some(e.path.clone());
+                            }
+                            if quiet_button(ui, Some(icon::TEXT), "Rename").clicked() {
+                                rename = Some(e.path.clone());
+                            }
+                        }
+                        if primary_button(ui, Some(icon::SAVE), "Download").clicked() {
+                            download = Some(e.path.clone());
+                        }
+                        let from = pretty(e.path.rsplit_once('/').map_or("", |(d, _)| d));
+                        let place = if from.is_empty() {
+                            String::new()
+                        } else {
+                            format!("{from}  -  ")
+                        };
+                        ui.label(
+                            RichText::new(format!(
+                                "{place}{}  -  {}  -  {}",
+                                safe::size_text(e.size),
+                                e.owner,
+                                media::day_label(media::from_unix(e.added))
+                            ))
+                            .size(12.0)
+                            .color(p.text_2),
+                        );
+                    });
+                });
+                ui.add_space(2.0);
+                ui.separator();
+            }
+        });
+    if let Some(id) = download {
+        app.with_clip(ctx, &id, After::Show);
+    }
+    if let Some(id) = remove {
+        app.ask_delete(&[id]);
+    }
+    if let Some(id) = rename {
+        app.run(ctx, Cmd::Rename, vec![id]);
     }
 }
 

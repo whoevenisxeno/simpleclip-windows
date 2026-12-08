@@ -358,11 +358,11 @@ pub fn sheet(app: &mut App, ctx: &egui::Context) {
 /// own kind.
 pub fn upload_name(file: &Path, chosen: Option<&str>) -> Option<String> {
     match chosen {
-        Some(stem) => {
-            let ext = file.extension()?.to_str()?;
-            safe::clean_name(&format!("{stem}.{ext}"))
-        }
-        None => safe::clean_name(file.file_name()?.to_str()?),
+        Some(stem) => match file.extension().and_then(|e| e.to_str()) {
+            Some(ext) => safe::clean_upload_name(&format!("{stem}.{ext}")),
+            None => safe::clean_upload_name(stem),
+        },
+        None => safe::clean_upload_name(file.file_name()?.to_str()?),
     }
 }
 
