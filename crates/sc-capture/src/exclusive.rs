@@ -229,13 +229,16 @@ impl Hand {
     }
 }
 
-/// Watches until told to stop. `size` is the size being recorded.
+/// Watches until told to stop. `size` is the size being recorded. With
+/// `may_duplicate` off it only notes in the log when a program takes the screen
+/// and what the cursor is doing, and never touches the screen itself.
 pub fn watch(
     slot: Arc<Mutex<Slot>>,
     stop: Arc<AtomicBool>,
     monitor: isize,
     size: (u32, u32),
     fps: u32,
+    may_duplicate: bool,
 ) {
     // Half a frame: nothing is gained by copying pictures faster than that.
     let rest = Duration::from_micros(500_000 / u64::from(fps.max(1)));
@@ -279,6 +282,10 @@ pub fn watch(
             }
             (open, doubt, complained, losses) = (None, Doubt::default(), false, 0);
             look_again = Instant::now();
+        }
+        if !may_duplicate {
+            std::thread::sleep(Duration::from_millis(250));
+            continue;
         }
         let device = slot.lock().unwrap().device.clone();
         let (true, Some(device)) = (taken && (frozen || Instant::now() >= look_again), device)
