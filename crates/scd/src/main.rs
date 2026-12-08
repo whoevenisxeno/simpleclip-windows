@@ -48,7 +48,8 @@ struct Args {
 
 fn main() -> Result<()> {
     let args = Args::parse();
-    let _log_guard = init_logging(args.verbose, args.foreground);
+    let detailed = args.verbose || detailed_logging_wanted(args.config.as_deref());
+    let _log_guard = init_logging(detailed, args.foreground);
 
     #[cfg(windows)]
     win::init_dpi();
@@ -72,6 +73,11 @@ fn main() -> Result<()> {
     reload::spawn_watcher(config_path, daemon.clone());
     std::thread::spawn(thumbs::prune);
     tracing::info!(version = env!("CARGO_PKG_VERSION"), "scd starting");
+    #[cfg(windows)]
+    {
+        let snapshot = daemon.config.read().unwrap().clone();
+        describe_machine(&snapshot);
+    }
 
     {
         let d = daemon.clone();
@@ -119,6 +125,52 @@ fn main() -> Result<()> {
     server::serve(daemon)
 }
 
+/// The log is set up before the settings are read, so they are peeked at.
+fn detailed_logging_wanted(path: Option<&std::path::Path>) -> bool {
+    let path = match path {
+        Some(p) => p.to_path_buf(),
+        None => match Config::default_path() {
+            Ok(p) => p,
+            Err(_) => return false,
+        },
+    };
+    Config::load(&path).is_ok_and(|c| c.general.debug_logging)
+}
+
+#[cfg(windows)]
+fn describe_machine(config: &Config) {
+    tracing::info!(
+        version = env!("CARGO_PKG_VERSION"),
+        os = %os_version(),
+        exe = %std::env::current_exe().map(|p| p.display().to_string()).unwrap_or_default(),
+        detailed_log = config.general.debug_logging,
+        "machine"
+    );
+    for line in sc_capture::diag::graphics() {
+        tracing::info!("{line}");
+    }
+    tracing::info!(
+        monitor = %config.capture.monitor_id,
+        fps = config.capture.target_fps,
+        cursor = config.capture.show_cursor,
+        fallback = ?config.capture.fullscreen_fallback,
+        games_only = config.general.games_only,
+        discord = config.general.discord_presence,
+        "capture settings"
+    );
+}
+
+#[cfg(windows)]
+fn os_version() -> String {
+    use std::os::windows::process::CommandExt;
+    std::process::Command::new("cmd")
+        .args(["/c", "ver"])
+        .creation_flags(0x0800_0000)
+        .output()
+        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+        .unwrap_or_else(|_| "unknown".into())
+}
+
 fn load_or_create(path: &std::path::Path) -> Result<Config> {
     Ok(Config::load_or_recover(path))
 }
@@ -162,7 +214,11 @@ fn init_logging(
     foreground: bool,
 ) -> Option<tracing_appender::non_blocking::WorkerGuard> {
     use tracing_subscriber::EnvFilter;
-    let level = if verbose { "debug" } else { "info" };
+    let level = if verbose {
+        "info,scd=debug,sc_capture=debug,sc_core=debug,sc_ffmpeg=debug"
+    } else {
+        "info"
+    };
     let filter = EnvFilter::try_from_env("SC_LOG").unwrap_or_else(|_| EnvFilter::new(level));
     let builder = tracing_subscriber::fmt()
         .with_env_filter(filter)

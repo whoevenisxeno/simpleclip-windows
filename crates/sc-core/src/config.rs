@@ -259,6 +259,8 @@ pub struct GeneralSettings {
     pub extra_games: Vec<String>,
     pub autostart: bool,
     pub setup_complete: bool,
+    /// Write much more detail to the log. Read when the service starts.
+    pub debug_logging: bool,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -465,6 +467,7 @@ impl Default for GeneralSettings {
             extra_games: Vec::new(),
             autostart: true,
             setup_complete: false,
+            debug_logging: false,
         }
     }
 }
