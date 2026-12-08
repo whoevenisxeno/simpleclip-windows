@@ -481,3 +481,74 @@ pub fn menu_style(ui: &mut Ui) {
 pub fn menu_item(ui: &mut Ui, label: &str) -> bool {
     ui.add(egui::Button::new(label)).clicked()
 }
+
+/// A glyph on a tinted rounded square, to give a card or a row a face.
+pub fn badge(ui: &mut Ui, glyph: &str, size: f32, color: Color32) {
+    let p = pal_ui(ui);
+    let (rect, _) = ui.allocate_exact_size(vec2(size, size), Sense::hover());
+    let round = Rounding::same((size * 0.28).max(8.0));
+    ui.painter().rect_filled(
+        rect,
+        round,
+        mix(p.card, color, if p.dark { 0.16 } else { 0.12 }),
+    );
+    ui.painter()
+        .rect_stroke(rect, round, Stroke::new(1.0_f32, mix(p.card, color, 0.32)));
+    if theme::has_icons(ui.ctx()) {
+        ui.painter().text(
+            rect.center(),
+            Align2::CENTER_CENTER,
+            glyph,
+            FontId::new(size * 0.46, theme::icons()),
+            color,
+        );
+    }
+}
+
+/// A round badge with a letter, for a person.
+pub fn avatar(ui: &mut Ui, name: &str, size: f32) {
+    let p = pal_ui(ui);
+    let (rect, _) = ui.allocate_exact_size(vec2(size, size), Sense::hover());
+    ui.painter()
+        .circle_filled(rect.center(), size / 2.0, mix(p.card, p.accent, 0.22));
+    ui.painter().circle_stroke(
+        rect.center(),
+        size / 2.0 - 0.5,
+        Stroke::new(1.0_f32, mix(p.card, p.accent, 0.5)),
+    );
+    let letter = name
+        .chars()
+        .find(|c| c.is_alphanumeric())
+        .map(|c| c.to_uppercase().to_string())
+        .unwrap_or_else(|| "?".into());
+    ui.painter().text(
+        rect.center(),
+        Align2::CENTER_CENTER,
+        letter,
+        FontId::new(size * 0.44, theme::semibold()),
+        p.text,
+    );
+}
+
+/// A card with a faint wash of the accent and a short bar on its top edge,
+/// for the things to do first on a page.
+pub fn hero<R>(ui: &mut Ui, margin: f32, add: impl FnOnce(&mut Ui) -> R) -> R {
+    let p = pal_ui(ui);
+    let out = egui::Frame::none()
+        .fill(mix(p.card, p.accent, if p.dark { 0.06 } else { 0.05 }))
+        .rounding(Rounding::same(theme::radius::CARD))
+        .stroke(Stroke::new(1.0_f32, mix(p.line, p.accent, 0.30)))
+        .shadow(theme::card_shadow(&p))
+        .inner_margin(egui::Margin::same(margin))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            add(ui)
+        });
+    let r = out.response.rect;
+    ui.painter().rect_filled(
+        Rect::from_min_size(pos2(r.left() + margin, r.top() + 0.5), vec2(36.0, 3.0)),
+        Rounding::same(2.0),
+        p.accent,
+    );
+    out.inner
+}

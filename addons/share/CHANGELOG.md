@@ -1,5 +1,24 @@
 # Clip sharing changelog
 
+## 2.8.0
+
+### Added
+- Previews for other files in a vault: a tile for each kind, the start of a text file, and the list of what is inside a zip. Programs are marked "Runs code when opened". Other files can be searched and refreshed.
+- Clips on the Send sheet show their picture.
+
+### Changed
+- A new Send sheet. Your clips and files come first with a box to rename each one (leave it empty to keep the name), then where they go, with who can see what said plainly. The Upload button stays in view and works without typing a name. Compress only shows when a clip is among them.
+- The Vault page starts with a card for the vault (name, who you are, space used), and Clips and Other files sit next to Shared and My folder.
+- A fresher look for the Friends cards, the first-run page, the invite choices and the connection request.
+- The clip picker is shorter: names, folder and size are asked on the Send sheet.
+
+### Fixed
+- Downloading a file that is not a clip was refused as "not really a video or picture" and deleted. It now saves.
+- An admin was told "the vault owner can allow them" on an empty Other files page. It now says how to turn them on.
+- "Uploaded 3 clips" is no longer said for files.
+- "Browse other files" in the picker now allows any file when the vault does.
+- The first-run text no longer says only clips are accepted.
+
 ## 2.7.0
 
 ### Added

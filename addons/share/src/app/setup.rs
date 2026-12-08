@@ -178,7 +178,9 @@ pub fn first_run(app: &mut App, ui: &mut egui::Ui, ctx: &egui::Context) {
             ui.vertical(|ui| {
                 ui.set_width(width);
                 let p = pal_ui(ui);
-                ui.add_space(12.0);
+                ui.add_space(24.0);
+                widgets::badge(ui, icon::SHARE, 56.0, p.accent);
+                ui.add_space(6.0);
                 ui.label(RichText::new("Before you use Clip sharing").font(FontId::new(30.0, theme::semibold())).color(p.text));
                 ui.label(RichText::new("It connects your PC to other computers. Read each one and switch it on to continue.").color(p.text_2));
                 ui.add_space(12.0);
@@ -186,7 +188,10 @@ pub fn first_run(app: &mut App, ui: &mut egui::Ui, ctx: &egui::Context) {
                     for (i, (title, text)) in notice::AGREE.iter().enumerate() {
                         s.full(|ui| {
                             ui.horizontal(|ui| {
-                                let text_width = ui.available_width() - 72.0;
+                                let color = [p.accent, p.orange, p.red, p.text_2][i % 4];
+                                let glyph = [icon::SHARE, icon::CAMERA, icon::SAVE, icon::SETTINGS][i % 4];
+                                widgets::badge(ui, glyph, 36.0, color);
+                                let text_width = ui.available_width() - 72.0 - 46.0;
                                 ui.vertical(|ui| {
                                     ui.set_width(text_width);
                                     ui.spacing_mut().item_spacing.y = 3.0;

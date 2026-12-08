@@ -22,6 +22,7 @@ const SCREENS: &[&str] = &[
     "vault-games",
     "vault-details",
     "vault-files",
+    "vault-files-open",
     "picker",
     "send",
     "friends",
@@ -193,6 +194,7 @@ fn demo_vault(app: &mut App) {
             other("crosshair-settings.txt", "alex", 1_900, 5, false),
             other("tournament-bracket.pdf", "player", 482_000, 30, true),
             other("keybinds-backup.zip", "sam", 3_400_000, 52, false),
+            other("aim-trainer-setup.exe", "sam", 48_000_000, 70, false),
             clip(
                 "Best of November/ace.mp4",
                 "alex",
@@ -291,12 +293,46 @@ fn set_up(app: &mut App, name: &str) {
         }
         "vault-games" => app.vault.view.group = Group::Game,
         "vault-details" => app.vault.open_details("sc-valorant-20261127-201500.mp4"),
-        "vault-files" => {
+        "vault-files" | "vault-files-open" => {
             app.vault.other_view = true;
             if let Some(i) = &mut app.vault.info {
                 i.role = "admin".into();
                 i.version = crate::vault::SERVER_VERSION.into();
                 i.other_files_setting = Some(true);
+            }
+            if name == "vault-files-open" {
+                use super::peek::Peek;
+                app.vault.demo_peek(
+                    "crosshair-settings.txt",
+                    Peek::Text {
+                        lines: [
+                            "// crosshair, 1080p",
+                            "cl_crosshair_color 3",
+                            "cl_crosshairsize 2.5",
+                            "cl_crosshairgap -1",
+                            "cl_crosshairthickness 1",
+                            "cl_crosshair_outline 1",
+                        ]
+                        .map(String::from)
+                        .to_vec(),
+                        more: false,
+                    },
+                );
+                app.vault.demo_peek(
+                    "keybinds-backup.zip",
+                    Peek::Zip {
+                        names: [
+                            "binds/main.cfg",
+                            "binds/movement.cfg",
+                            "crosshair.cfg",
+                            "notes.txt",
+                        ]
+                        .map(String::from)
+                        .to_vec(),
+                        total: 4,
+                        unpacked: Some(9_800),
+                    },
+                );
             }
         }
         "picker" => {

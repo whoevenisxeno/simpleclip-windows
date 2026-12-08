@@ -5,7 +5,7 @@ use super::thumbs::Source;
 use super::{vaultui, App};
 use crate::look::theme::{self, icon, pal, pal_ui};
 use crate::look::widgets::{button_if, quiet_button, small, Tone};
-use crate::{media, notice, safe};
+use crate::{media, safe};
 use eframe::egui::{self, FontId, RichText};
 use std::path::PathBuf;
 
@@ -130,7 +130,9 @@ pub fn footer(app: &mut App, ctx: &egui::Context, free: bool) {
         return;
     };
     let target = picker.target.clone();
-    let mut compress = picker.compress;
+    let compress = picker.compress;
+    let any_file = matches!(target, Target::Vault(_))
+        && app.vault.info.as_ref().is_some_and(|i| i.other_files);
     let (files, bytes) = chosen(picker);
     let p = pal(ctx);
     let (mut confirm, mut cancel, mut browse) = (false, false, false);
@@ -143,39 +145,34 @@ pub fn footer(app: &mut App, ctx: &egui::Context, free: bool) {
         )
         .show(ctx, |ui| {
             ui.add_enabled_ui(free, |ui| {
-                if let Target::Vault(folder) = &target {
-                    let text = if folder.starts_with("shared") {
-                        notice::UPLOAD_SHARED
-                    } else {
-                        notice::UPLOAD_MINE
-                    };
-                    small(ui, text);
-                    ui.horizontal(|ui| {
-                        crate::look::widgets::toggle(ui, &mut compress);
-                        ui.label("Compress to save space");
-                        if !files.is_empty() {
-                            super::estimate::line(app, ui, &files, compress);
-                        }
-                    });
-                }
                 ui.horizontal(|ui| {
                     let n = files.len();
                     let word = if n == 1 { "clip" } else { "clips" };
                     let label = match &target {
                         _ if n == 0 => "Tick the clips you want".to_string(),
-                        Target::Vault(_) => format!("Name and upload {n} {word}"),
+                        Target::Vault(_) => format!("Continue with {n} {word}"),
                         Target::Friend { name, .. } => format!("Send {n} {word} to {name}"),
                         Target::ShareList => format!("Share {n} {word}"),
                     };
                     confirm = button_if(ui, n > 0, Tone::Primary, Some(icon::SHARE), &label);
                     cancel = quiet_button(ui, None, "Cancel").clicked();
-                    // A vault upload shows the size in its estimate instead.
-                    if n > 0 && !matches!(target, Target::Vault(_)) {
-                        small(ui, safe::size_text(bytes));
+                    if n > 0 {
+                        small(ui, format!("{n} {word} ticked, {}", safe::size_text(bytes)));
+                    }
+                    if matches!(target, Target::Vault(_)) {
+                        small(ui, "Names, folder and size come next.");
                     }
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        browse = quiet_button(ui, Some(icon::FOLDER), "Browse other files\u{2026}")
-                            .clicked();
+                        browse = quiet_button(
+                            ui,
+                            Some(icon::FOLDER),
+                            if any_file {
+                                "Browse any file\u{2026}"
+                            } else {
+                                "Browse other files\u{2026}"
+                            },
+                        )
+                        .clicked();
                     });
                 });
             });
@@ -186,7 +183,11 @@ pub fn footer(app: &mut App, ctx: &egui::Context, free: bool) {
     if confirm {
         app.picked(ctx, &target, files);
     } else if browse {
-        let files = app.browse_files();
+        let files = if any_file {
+            app.browse_any_files()
+        } else {
+            app.browse_files()
+        };
         app.picked(ctx, &target, files);
     } else if cancel {
         app.picker = None;

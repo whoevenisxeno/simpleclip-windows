@@ -26,24 +26,16 @@ fn start_card(
     body: impl FnOnce(&mut egui::Ui),
 ) {
     let p = pal_ui(ui);
-    egui::Frame::none()
-        .fill(p.card)
-        .rounding(egui::Rounding::same(theme::radius::CARD))
-        .stroke(egui::Stroke::new(1.0_f32, p.line))
-        .inner_margin(egui::Margin::same(20.0))
-        .show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            ui.set_min_height(168.0);
-            ui.label(
-                RichText::new(glyph)
-                    .font(FontId::new(28.0, theme::icons()))
-                    .color(p.accent),
-            );
-            heading(ui, title);
-            small(ui, text);
-            ui.add_space(4.0);
-            body(ui);
-        });
+    widgets::hero(ui, 20.0, |ui| {
+        ui.set_min_height(168.0);
+        ui.add_space(4.0);
+        widgets::badge(ui, glyph, 44.0, p.accent);
+        ui.add_space(4.0);
+        heading(ui, title);
+        small(ui, text);
+        ui.add_space(4.0);
+        body(ui);
+    });
 }
 
 pub fn show(app: &mut App, ui: &mut egui::Ui, ctx: &egui::Context) {

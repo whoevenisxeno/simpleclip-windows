@@ -162,39 +162,44 @@ pub fn toolbar(
     groups: &[(Group, &str)],
     extra: impl FnOnce(&mut Ui),
 ) {
-    let p = pal_ui(ui);
     ui.horizontal_wrapped(|ui| {
         ui.spacing_mut().item_spacing.x = 10.0;
-        egui::Frame::none()
-            .fill(p.card_hi)
-            .rounding(Rounding::same(9.0))
-            .inner_margin(egui::Margin::symmetric(10.0, 0.0))
-            .show(ui, |ui| {
-                ui.set_height(30.0);
-                ui.horizontal_centered(|ui| {
-                    ui.spacing_mut().item_spacing.x = 6.0;
-                    if theme::has_icons(ui.ctx()) {
-                        ui.label(
-                            RichText::new(icon::SEARCH)
-                                .family(theme::icons())
-                                .size(13.0)
-                                .color(p.text_2),
-                        );
-                    }
-                    let hint = widgets::hint(ui, "Search");
-                    ui.add(
-                        egui::TextEdit::singleline(&mut view.search)
-                            .hint_text(hint)
-                            .frame(false)
-                            .desired_width(120.0),
-                    );
-                });
-            });
+        search_box(ui, &mut view.search);
         if widgets::segmented(ui, &mut view.group, groups) {
             view.only = None;
         }
         extra(ui);
     });
+}
+
+/// The search field used by every listing.
+pub fn search_box(ui: &mut Ui, text: &mut String) {
+    let p = pal_ui(ui);
+    egui::Frame::none()
+        .fill(p.card_hi)
+        .rounding(Rounding::same(9.0))
+        .inner_margin(egui::Margin::symmetric(10.0, 0.0))
+        .show(ui, |ui| {
+            ui.set_height(30.0);
+            ui.horizontal_centered(|ui| {
+                ui.spacing_mut().item_spacing.x = 6.0;
+                if theme::has_icons(ui.ctx()) {
+                    ui.label(
+                        RichText::new(icon::SEARCH)
+                            .family(theme::icons())
+                            .size(13.0)
+                            .color(p.text_2),
+                    );
+                }
+                let hint = widgets::hint(ui, "Search");
+                ui.add(
+                    egui::TextEdit::singleline(text)
+                        .hint_text(hint)
+                        .frame(false)
+                        .desired_width(120.0),
+                );
+            });
+        });
 }
 
 /// A pill that filters the library, as in Clips.
