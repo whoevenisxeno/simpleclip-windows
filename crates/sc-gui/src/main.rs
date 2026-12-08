@@ -19,8 +19,9 @@ mod place;
 #[cfg(windows)]
 mod player;
 mod presets;
-mod screens;
 #[cfg(windows)]
+mod report;
+mod screens;
 mod screenshot;
 #[cfg(windows)]
 mod sound;
