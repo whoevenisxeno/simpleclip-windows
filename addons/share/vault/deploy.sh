@@ -1,12 +1,15 @@
 #!/usr/bin/env bash
 # Puts the vault on a Linux server over SSH, as your own user. No root.
 #
-#   ./deploy.sh user@server [--key FILE] [--quota-gb 100] [--port 8787] [--lan] [--no-auto-update]
+#   ./deploy.sh user@server [--key FILE] [--quota-gb 100] [--port 8787] [--lan | --lan-ip ADDR] [--no-auto-update]
 #   ./deploy.sh user@server [--key FILE] --remove            keeps the clips
 #   ./deploy.sh user@server [--key FILE] --remove --purge    deletes them too
 #
 # Without --lan the vault only answers the server itself, ready for a tunnel.
-# With --lan it answers your home network over plain HTTP.
+# With --lan it answers your home network over plain HTTP, on every address.
+# With --lan-ip 192.168.1.50 it answers the server itself (for a tunnel) and that
+# one home network address. The app then uses that address when you are at
+# home, which is much faster than going out through the tunnel and back.
 # Each night the vault installs a newer server if one is out and signed with the
 # release key. --no-auto-update turns that off.
 set -euo pipefail
@@ -26,6 +29,9 @@ while [ $# -gt 0 ]; do
     --quota-gb) quota=$2; shift 2 ;;
     --port) port=$2; shift 2 ;;
     --lan) bind=0.0.0.0; shift ;;
+    --lan-ip)
+      [[ ${2:-} =~ ^[0-9]{1,3}(\.[0-9]{1,3}){3}$ ]] || { echo "--lan-ip needs an address like 192.168.1.50" >&2; exit 2; }
+      bind=127.0.0.1,$2; shift 2 ;;
     --no-auto-update) auto=0; shift ;;
     --remove) remove=1; shift ;;
     --purge) purge=1; shift ;;
