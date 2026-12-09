@@ -65,6 +65,16 @@ pub enum Dialog {
         parent: String,
         name: String,
     },
+    /// Folders about to be uploaded, kept as they are laid out.
+    UploadFolders {
+        /// Each file and the folder it sits in, below `parent`.
+        files: Vec<(PathBuf, String)>,
+        parent: String,
+        tops: Vec<String>,
+        folders: usize,
+        bytes: u64,
+        skipped: usize,
+    },
     ForgetVault,
     WipeData,
 }
@@ -367,6 +377,60 @@ fn question(app: &mut App, ctx: &egui::Context) {
                     let (path, to) = (path.clone(), format!("{}{ext}", name.trim()));
                     app.vault.view.clear();
                     app.vault.act(ctx, move |c| c.rename(&path, &to));
+                    keep = false;
+                }
+                if quiet_button(ui, None, "Cancel").clicked() {
+                    keep = false;
+                }
+            });
+        }),
+        Dialog::UploadFolders {
+            files,
+            parent,
+            tops,
+            folders,
+            bytes,
+            skipped,
+        } => frame(ctx, "Upload folders?", 480.0, |ui| {
+            let what = match tops.as_slice() {
+                [one] => format!("\"{one}\""),
+                many => format!("{} folders", many.len()),
+            };
+            let place = vaultui::pretty(
+                parent
+                    .strip_prefix("shared")
+                    .unwrap_or(parent)
+                    .trim_start_matches('/'),
+            );
+            let place = if place.is_empty() {
+                "the top of the vault".to_string()
+            } else {
+                format!("\"{place}\"")
+            };
+            ui.label(format!("Upload {what} to {place}?"));
+            small(
+                ui,
+                format!(
+                    "{} {} in {} {}, {}. The folders are made again in the vault.",
+                    files.len(),
+                    if files.len() == 1 { "file" } else { "files" },
+                    folders,
+                    if *folders == 1 { "folder" } else { "folders" },
+                    safe::size_text(*bytes)
+                ),
+            );
+            if *skipped > 0 {
+                small(
+                    ui,
+                    format!(
+                        "{skipped} left out: names the vault can't hold, kinds it doesn't allow, or too many files."
+                    ),
+                );
+            }
+            ui.horizontal(|ui| {
+                if primary_button(ui, Some(icon::ADD), "Upload").clicked() {
+                    let files = std::mem::take(files);
+                    app.upload_tree(ctx, files, parent);
                     keep = false;
                 }
                 if quiet_button(ui, None, "Cancel").clicked() {

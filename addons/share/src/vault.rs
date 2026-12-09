@@ -244,8 +244,8 @@ pub fn tidy_meta(meta: &mut Meta) {
 /// Everything shown on screen that someone else wrote.
 fn tidy(e: &mut Entry) {
     e.owner = safe::clean_text(&e.owner, 40);
-    e.other = !e.dir && !safe::is_media_name(&e.name);
-    if e.other {
+    e.other = !e.dir && !safe::is_clip_name(&e.name);
+    if e.other && !safe::is_media_name(&e.name) {
         e.thumb = false;
     }
     tidy_meta(&mut e.meta);
@@ -479,6 +479,27 @@ impl Client {
     pub fn mkdir(&self, path: &str) -> Result<(), String> {
         self.post("/v1/mkdir", serde_json::json!({ "path": path }))
             .map(|_| ())
+    }
+
+    /// Makes every folder on the way to `full`, leaving the ones that exist.
+    pub fn ensure_dirs(&self, full: &str) -> Result<(), String> {
+        let mut path = String::new();
+        for (i, part) in full.split('/').enumerate() {
+            if !path.is_empty() {
+                path.push('/');
+            }
+            path.push_str(part);
+            // The first part is Shared or My folder, which are always there.
+            if i == 0 {
+                continue;
+            }
+            match self.mkdir(&path) {
+                Ok(()) => {}
+                Err(e) if e.contains("taken") => {}
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(())
     }
 
     pub fn rename(&self, path: &str, name: &str) -> Result<(), String> {
@@ -732,7 +753,7 @@ impl Client {
             if done != size || safe::hex(&hash.finalize()) != want {
                 return Err("the download arrived damaged".into());
             }
-            if safe::is_media_name(&name) && !safe::looks_like_media(&part, &name) {
+            if safe::is_clip_name(&name) && !safe::looks_like_media(&part, &name) {
                 return Err("it is not really a video or picture, so it was deleted".into());
             }
             let to = safe::free_path(into, &name);
@@ -751,6 +772,28 @@ impl Client {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_picture_not_named_by_simpleclip_is_just_a_file() {
+        let entry = |name: &str| {
+            let mut e = Entry {
+                name: name.into(),
+                thumb: true,
+                sha: "a".repeat(64),
+                ..Default::default()
+            };
+            tidy(&mut e);
+            e
+        };
+        let screenshot = entry("sc-valorant-20261127.png");
+        assert!(!screenshot.other && screenshot.thumb);
+        assert!(!entry("my ace.mp4").other);
+        // A holiday photo is a file, but it keeps the vault's preview.
+        let photo = entry("holiday.jpg");
+        assert!(photo.other && photo.thumb);
+        let doc = entry("notes.pdf");
+        assert!(doc.other && !doc.thumb);
+    }
 
     #[test]
     fn plain_http_is_only_for_private_networks() {

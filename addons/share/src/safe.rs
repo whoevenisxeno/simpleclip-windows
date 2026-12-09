@@ -66,6 +66,21 @@ pub fn is_media_name(name: &str) -> bool {
         .is_some_and(|(_, ext)| MEDIA.contains(&ext.to_ascii_lowercase().as_str()))
 }
 
+const PICTURES: &[&str] = &["png", "jpg", "jpeg"];
+
+/// Whether the name is a clip: a video, or a picture SimpleClip itself named
+/// (`sc` or `sc-...`). Any other picture is just a file.
+pub fn is_clip_name(name: &str) -> bool {
+    let Some((stem, ext)) = name.rsplit_once('.') else {
+        return false;
+    };
+    let ext = ext.to_ascii_lowercase();
+    if !MEDIA.contains(&ext.as_str()) {
+        return false;
+    }
+    !PICTURES.contains(&ext.as_str()) || stem == "sc" || stem.starts_with("sc-")
+}
+
 /// A bare file name of any kind that is safe to create on Windows, or None.
 /// The ending is only kept when it looks like one.
 pub fn clean_any_name(name: &str) -> Option<String> {
@@ -94,6 +109,21 @@ pub fn clean_any_name(name: &str) -> Option<String> {
     let lead = if reserved(stem) { "_" } else { "" };
     let dot = if ext.is_empty() { "" } else { "." };
     Some(format!("{lead}{stem}{dot}{ext}"))
+}
+
+/// A folder's name for the vault, or None if nothing usable is left.
+pub fn clean_dir_name(name: &str) -> Option<String> {
+    let swapped: String = clean_text(name, 400)
+        .chars()
+        .map(|c| if "<>:\"|?*\\/".contains(c) { '_' } else { c })
+        .take(MAX_STEM)
+        .collect();
+    let swapped = swapped.trim_matches(['.', ' ']);
+    if swapped.is_empty() {
+        return None;
+    }
+    let lead = if reserved(swapped) { "_" } else { "" };
+    Some(format!("{lead}{swapped}"))
 }
 
 /// A name for the vault: a clip's as before, or any other file's when the
@@ -267,6 +297,27 @@ mod tests {
         assert_eq!(clean_upload_name("ace.MP4").as_deref(), Some("ace.mp4"));
         assert_eq!(clean_upload_name("x.zip").as_deref(), Some("x.zip"));
         assert!(is_media_name("a.PNG") && !is_media_name("a.txt") && !is_media_name("png"));
+    }
+
+    #[test]
+    fn folders_get_safe_names() {
+        assert_eq!(clean_dir_name("Maps v2").as_deref(), Some("Maps v2"));
+        assert_eq!(clean_dir_name("a/b:c").as_deref(), Some("a_b_c"));
+        assert_eq!(clean_dir_name("..").as_deref(), None);
+        assert_eq!(clean_dir_name("  ").as_deref(), None);
+        assert_eq!(clean_dir_name("CON").as_deref(), Some("_CON"));
+        assert_eq!(clean_dir_name("old.").as_deref(), Some("old"));
+    }
+
+    #[test]
+    fn only_clips_and_simpleclips_own_pictures_count_as_clips() {
+        // Videos are clips whatever they are called.
+        assert!(is_clip_name("my ace.mp4") && is_clip_name("x.WEBM") && is_clip_name("sc-a.mkv"));
+        // A picture is one only when SimpleClip named it.
+        assert!(is_clip_name("sc.png") && is_clip_name("sc-valorant-2026.JPG"));
+        assert!(!is_clip_name("holiday.png") && !is_clip_name("scene.jpg"));
+        assert!(!is_clip_name("scx.png") && !is_clip_name("sc_1.png"));
+        assert!(!is_clip_name("notes.txt") && !is_clip_name("png") && !is_clip_name("sc"));
     }
 
     #[test]

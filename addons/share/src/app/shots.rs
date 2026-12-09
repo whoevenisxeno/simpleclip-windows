@@ -301,26 +301,29 @@ fn set_up(app: &mut App, name: &str) {
                 i.other_files_setting = Some(true);
             }
             if name == "vault-files-open" {
-                use super::peek::Peek;
+                use super::peek::{Block, Peek};
                 app.vault.demo_peek(
                     "crosshair-settings.txt",
-                    Peek::Text {
-                        lines: [
-                            "// crosshair, 1080p",
-                            "cl_crosshair_color 3",
-                            "cl_crosshairsize 2.5",
-                            "cl_crosshairgap -1",
-                            "cl_crosshairthickness 1",
-                            "cl_crosshair_outline 1",
-                        ]
-                        .map(String::from)
-                        .to_vec(),
-                        more: false,
-                    },
+                    Peek::Blocks(vec![
+                        Block::Rows(vec![("Encoding", "UTF-8".into()), ("Lines", "6".into())]),
+                        Block::Lines {
+                            lines: [
+                                "// crosshair, 1080p",
+                                "cl_crosshair_color 3",
+                                "cl_crosshairsize 2.5",
+                                "cl_crosshairgap -1",
+                                "cl_crosshairthickness 1",
+                                "cl_crosshair_outline 1",
+                            ]
+                            .map(String::from)
+                            .to_vec(),
+                            more: false,
+                        },
+                    ]),
                 );
                 app.vault.demo_peek(
                     "keybinds-backup.zip",
-                    Peek::Zip {
+                    Peek::Blocks(vec![Block::Names {
                         names: [
                             "binds/main.cfg",
                             "binds/movement.cfg",
@@ -329,9 +332,8 @@ fn set_up(app: &mut App, name: &str) {
                         ]
                         .map(String::from)
                         .to_vec(),
-                        total: 4,
-                        unpacked: Some(9_800),
-                    },
+                        summary: "4 items inside, 9.6 KB unpacked".into(),
+                    }]),
                 );
             }
         }

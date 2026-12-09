@@ -1,5 +1,19 @@
 # Clip sharing changelog
 
+## 2.9.0
+
+### Added
+- Folders in the vault's Other files page. Open a folder, see where you are at the top, make a new one, rename or delete it, and save everything in it to your PC with one button. Each folder says how many files and clips are inside.
+- Upload a whole folder (the Upload folder button, or drag a folder onto the page). The folders are made again in the vault, with the same layout. Shortcuts and system files such as desktop.ini are left out, and it says how many files were skipped.
+- Far more previews. Pictures (PNG, JPEG, GIF, WebP, BMP, icons) are shown in the page. Music shows its title, artist, album, length and cover (MP3, FLAC, WAV). PDFs show their title, author and page count. Word, Excel and PowerPoint files and OpenDocument files show their title, author, dates, sheets or slides, and the first paragraphs of a Word document. Zips, tars and .gz files list what is inside. CSV files show as a table and JSON is laid out. Programs show their type, when they were built and whether a signature is in the file, without running anything. Anything else shows a dump of its first bytes.
+- A warning when the name and the content disagree, such as a program called holiday.txt.
+- Other pictures show their small preview on their card.
+
+### Changed
+- A picture that SimpleClip did not name (not `sc` or `sc-...`) is no longer taken as a clip. It is an ordinary file: it goes to Other files, is not compressed or checked as a video, and needs the vault to allow other files. Videos are still clips whatever they are called.
+- Text previews keep their indentation and read UTF-16 files such as Windows logs.
+
+
 ## 2.8.1
 
 ### Fixed

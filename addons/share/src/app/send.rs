@@ -237,7 +237,7 @@ fn count_text(files: &[PathBuf]) -> String {
         .filter(|f| {
             f.file_name()
                 .and_then(|n| n.to_str())
-                .is_some_and(safe::is_media_name)
+                .is_some_and(safe::is_clip_name)
         })
         .count();
     let n = files.len();
@@ -438,7 +438,7 @@ pub fn sheet(app: &mut App, ctx: &egui::Context) {
         .filter(|f| {
             f.file_name()
                 .and_then(|n| n.to_str())
-                .is_some_and(safe::is_media_name)
+                .is_some_and(safe::is_clip_name)
         })
         .cloned()
         .collect();

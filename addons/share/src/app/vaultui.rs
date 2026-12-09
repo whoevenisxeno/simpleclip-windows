@@ -2,7 +2,7 @@
 
 use super::library::{self, Entry as Menu, Group, Item, Out, Setup, View};
 use super::modal::Dialog;
-use super::peek::{self, Kind, Peek};
+use super::peek::{self, Block, Kind, Peek};
 use super::picker::Target;
 use super::squeeze::Squeeze;
 use super::thumbs::Source;
@@ -17,7 +17,7 @@ use crate::safe;
 use crate::speed;
 use crate::vault::{parse_key, Client, Entry, Info, Meta};
 use eframe::egui::{self, FontId, RichText};
-use std::collections::{BTreeSet, HashMap, VecDeque};
+use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -61,6 +61,8 @@ pub enum Task {
         shrink: Option<(Quality, Option<u32>)>,
         /// Compressing started early, while the one before it uploads.
         ahead: Option<Squeeze>,
+        /// The folder may not exist yet, so its path is made first.
+        make: bool,
     },
     Download {
         path: String,
@@ -166,6 +168,117 @@ pub fn pretty(folder: &str) -> String {
         .replacen("shared", "Shared", 1)
         .replacen("mine", "My folder", 1)
         .replace('/', " \u{203A} ")
+}
+
+/// Whether a name may go into the vault: a clip always, anything else only
+/// when the vault allows other files.
+fn uploadable(name: &str, others: bool) -> bool {
+    (safe::is_clip_name(name) && safe::clean_name(name).is_some())
+        || (others && safe::clean_any_name(name).is_some())
+}
+
+/// Files in folders, ready to go up with their layout kept.
+#[derive(Default)]
+pub struct Tree {
+    /// Each file and the folder it sits in, as a path below where it goes.
+    pub files: Vec<(PathBuf, String)>,
+    pub tops: Vec<String>,
+    pub folders: usize,
+    pub bytes: u64,
+    pub skipped: usize,
+}
+
+const TREE_DEPTH: usize = 8;
+const TREE_FILES: usize = 5000;
+
+fn is_link(meta: &std::fs::Metadata) -> bool {
+    use std::os::windows::fs::MetadataExt;
+    // Shortcuts to other places would take whatever they point at along.
+    meta.file_type().is_symlink() || meta.file_attributes() & 0x400 != 0
+}
+
+/// Everything under the folders given, and loose files given with them.
+pub fn walk_tree(roots: &[PathBuf], others: bool) -> Tree {
+    fn go(
+        dir: &Path,
+        inside: &str,
+        depth: usize,
+        others: bool,
+        tree: &mut Tree,
+        seen: &mut HashSet<String>,
+    ) {
+        let Ok(read) = std::fs::read_dir(dir) else {
+            tree.skipped += 1;
+            return;
+        };
+        let mut children: Vec<_> = read.flatten().collect();
+        children.sort_by_key(|c| c.file_name());
+        for child in children {
+            let path = child.path();
+            let Ok(meta) = std::fs::symlink_metadata(&path) else {
+                tree.skipped += 1;
+                continue;
+            };
+            let name = child.file_name().to_string_lossy().into_owned();
+            if is_link(&meta)
+                || name.eq_ignore_ascii_case("desktop.ini")
+                || name.eq_ignore_ascii_case("thumbs.db")
+            {
+                continue;
+            }
+            if meta.is_dir() {
+                match safe::clean_dir_name(&name) {
+                    Some(clean) if depth < TREE_DEPTH => {
+                        go(
+                            &path,
+                            &format!("{inside}/{clean}"),
+                            depth + 1,
+                            others,
+                            tree,
+                            seen,
+                        );
+                    }
+                    _ => tree.skipped += 1,
+                }
+            } else if meta.is_file() && uploadable(&name, others) && tree.files.len() < TREE_FILES {
+                tree.bytes += meta.len();
+                seen.insert(inside.to_string());
+                tree.files.push((path, inside.to_string()));
+            } else {
+                tree.skipped += 1;
+            }
+        }
+    }
+    let mut tree = Tree::default();
+    let mut seen = HashSet::new();
+    for root in roots {
+        let Ok(meta) = std::fs::symlink_metadata(root) else {
+            continue;
+        };
+        let name = root
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        if is_link(&meta) {
+            continue;
+        }
+        if meta.is_dir() {
+            match safe::clean_dir_name(&name) {
+                Some(top) => {
+                    tree.tops.push(top.clone());
+                    go(root, &top, 0, others, &mut tree, &mut seen);
+                }
+                None => tree.skipped += 1,
+            }
+        } else if meta.is_file() && uploadable(&name, others) {
+            tree.bytes += meta.len();
+            tree.files.push((root.clone(), String::new()));
+        } else {
+            tree.skipped += 1;
+        }
+    }
+    tree.folders = seen.len();
+    tree
 }
 
 fn parent_of(path: &str) -> &str {
@@ -490,7 +603,11 @@ impl VaultState {
                 meta,
                 shrink,
                 ahead,
+                make,
             } => {
+                if make {
+                    client.ensure_dirs(&folder)?;
+                }
                 let mut problem = None;
                 let mut small = None;
                 if let Some(how) = shrink {
@@ -674,15 +791,29 @@ impl App {
             return self.note(false, "Your key can only look and download");
         }
         let others = self.vault.info.as_ref().is_some_and(|i| i.other_files);
+        let parent = self.vault.full(&self.vault.here);
+        if files.iter().any(|p| p.is_dir()) {
+            let tree = walk_tree(&files, others);
+            if tree.files.is_empty() {
+                return self.note(false, "There is nothing in there that can be uploaded");
+            }
+            self.dialog = Some(Dialog::UploadFolders {
+                folders: tree.folders,
+                bytes: tree.bytes,
+                skipped: tree.skipped,
+                tops: tree.tops,
+                files: tree.files,
+                parent,
+            });
+            return;
+        }
         let files: Vec<PathBuf> = files
             .into_iter()
             .filter(|p| {
-                let name = p.file_name().and_then(|n| n.to_str());
                 p.is_file()
-                    && name.is_some_and(|n| {
-                        safe::clean_name(n).is_some()
-                            || (others && safe::clean_any_name(n).is_some())
-                    })
+                    && p.file_name()
+                        .and_then(|n| n.to_str())
+                        .is_some_and(|n| uploadable(n, others))
             })
             .collect();
         if files.is_empty() {
@@ -691,20 +822,90 @@ impl App {
                 if others {
                     "Those files cannot be uploaded"
                 } else {
-                    "Only clips and screenshots can be uploaded. The vault owner can allow other files"
+                    "Only clips can be uploaded: videos and SimpleClip's own screenshots. The vault owner can allow other files"
                 },
             );
         }
-        let folder = self.vault.full(&self.vault.here);
-        self.open_send(ctx, files, Some(folder));
+        self.open_send(ctx, files, Some(parent));
+    }
+
+    /// Saves everything in a vault folder to this PC, one after the other.
+    pub fn download_folder(&mut self, inside: &str) {
+        let prefix = format!("{inside}/");
+        let files: Vec<Entry> = self
+            .vault
+            .tree
+            .iter()
+            .filter(|e| !e.dir && e.path.starts_with(&prefix))
+            .cloned()
+            .collect();
+        let mut queued = 0usize;
+        for e in files {
+            if self.local_copy(&e.sha, e.size).is_some() {
+                continue;
+            }
+            let from = self.vault.origin(&e);
+            self.vault.queue(Task::Download {
+                path: self.vault.full(&e.path),
+                sha: e.sha,
+                meta: e.meta,
+                from,
+                after: After::Keep,
+            });
+            queued += 1;
+        }
+        self.note(
+            queued > 0,
+            match queued {
+                0 => "Everything in there is already on this PC".to_string(),
+                1 => "Downloading 1 file".to_string(),
+                n => format!("Downloading {n} files, one after the other"),
+            },
+        );
     }
 
     /// Queues uploads, each under a chosen name or the file's own.
     pub fn upload(&mut self, files: Vec<(PathBuf, Option<String>)>, folder: &str, compress: bool) {
+        let items = files
+            .into_iter()
+            .map(|(file, name)| (file, name, folder.to_string(), false))
+            .collect();
+        self.queue_uploads(items, compress);
+    }
+
+    /// Queues files that keep their place in folders, making the folders.
+    pub fn upload_tree(
+        &mut self,
+        _ctx: &egui::Context,
+        files: Vec<(PathBuf, String)>,
+        parent: &str,
+    ) {
+        let mut made = HashSet::new();
+        let items = files
+            .into_iter()
+            .map(|(file, inside)| {
+                let folder = if inside.is_empty() {
+                    parent.to_string()
+                } else {
+                    format!("{parent}/{inside}")
+                };
+                // One upload per folder makes it, the rest find it there.
+                let make = made.insert(folder.clone());
+                (file, None, folder, make)
+            })
+            .collect();
+        self.queue_uploads(items, false);
+    }
+
+    fn queue_uploads(
+        &mut self,
+        files: Vec<(PathBuf, Option<String>, String, bool)>,
+        compress: bool,
+    ) {
         let library = media::Library::load();
         let prefs = &self.settings.prefs;
         let how = compress.then(|| (prefs.quality, prefs.fps_limit()));
-        for (file, name) in files {
+        for (file, name, folder, make) in files {
             let mut meta = media::meta_of(&file, &library);
             if !self.settings.prefs.send_details {
                 meta.keep_private();
@@ -712,14 +913,15 @@ impl App {
             let clip = file
                 .file_name()
                 .and_then(|n| n.to_str())
-                .is_some_and(safe::is_media_name);
+                .is_some_and(safe::is_clip_name);
             self.vault.queue(Task::Upload {
                 name,
                 file,
-                folder: folder.to_string(),
+                folder,
                 meta,
                 shrink: how.filter(|_| clip),
                 ahead: None,
+                make,
             });
         }
     }
@@ -932,13 +1134,14 @@ pub fn poll(app: &mut App, ctx: &egui::Context) {
                 let clip = path
                     .file_name()
                     .and_then(|n| n.to_str())
-                    .is_some_and(safe::is_media_name);
+                    .is_some_and(safe::is_clip_name);
                 if clip {
                     // Now an ordinary clip of yours, with its notes and bookmarks.
                     app.annotate(&path, &meta, &from);
                     app.ask_host(serde_json::json!({ "do": "rescan" }));
                 }
-                if after == After::Keep {
+                // A whole folder saved at once says so once, at the end.
+                if after == After::Keep && app.vault.waiting.is_empty() {
                     app.note(true, format!("Saved {}", path.display()));
                 }
                 app.use_clip(ctx, &path, after, false);
@@ -1343,6 +1546,8 @@ fn kinds(app: &mut App, ui: &mut egui::Ui) -> bool {
 pub struct Looks {
     slot: Option<Slot<Peek>>,
     got: Option<Peek>,
+    /// The pictures in `got`, once they are on the graphics card.
+    pics: Vec<egui::TextureHandle>,
 }
 
 impl VaultState {
@@ -1355,6 +1560,7 @@ impl VaultState {
             Looks {
                 slot: None,
                 got: Some(peek),
+                pics: Vec::new(),
             },
         );
     }
@@ -1372,8 +1578,9 @@ fn tag(ui: &mut egui::Ui, text: &str, color: egui::Color32) {
         });
 }
 
-/// What opening a card shows: the start of a text file, the names in a zip.
-fn peek_panel(ui: &mut egui::Ui, looks: Option<&Looks>) {
+/// What opening a card shows: facts, a picture, the start of a text, the
+/// names in an archive.
+fn peek_panel(ui: &mut egui::Ui, key: &str, looks: Option<&mut Looks>) {
     let p = pal_ui(ui);
     egui::Frame::none()
         .fill(p.bg)
@@ -1383,53 +1590,151 @@ fn peek_panel(ui: &mut egui::Ui, looks: Option<&Looks>) {
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.spacing_mut().item_spacing.y = 3.0;
-            match looks.and_then(|l| l.got.as_ref()) {
-                None => small(ui, "Loading the preview\u{2026}"),
-                Some(Peek::Nothing(why)) => small(ui, *why),
-                Some(Peek::Text { lines, more }) => {
-                    for line in lines {
-                        ui.add(
-                            egui::Label::new(
-                                RichText::new(if line.is_empty() { " " } else { line })
-                                    .monospace()
-                                    .size(12.0)
-                                    .color(p.text),
-                            )
-                            .truncate(),
-                        );
-                    }
-                    if *more {
-                        small(ui, "\u{2026} the start of the file only");
-                    }
+            let Some(Looks {
+                got: Some(got),
+                pics,
+                ..
+            }) = looks
+            else {
+                return small(ui, "Loading the preview\u{2026}");
+            };
+            let blocks = match got {
+                Peek::Nothing(why) => return small(ui, *why),
+                Peek::Blocks(blocks) => blocks,
+            };
+            let mut shown_pics = 0;
+            for (n, block) in blocks.iter().enumerate() {
+                if n > 0 {
+                    ui.add_space(8.0);
                 }
-                Some(Peek::Zip {
-                    names,
-                    total,
-                    unpacked,
-                }) => {
-                    for name in names {
+                match block {
+                    Block::Picture(pic) => {
+                        if pics.len() <= shown_pics {
+                            let image =
+                                egui::ColorImage::from_rgba_unmultiplied([pic.w, pic.h], &pic.rgba);
+                            pics.push(ui.ctx().load_texture(
+                                format!("peek-{key}-{shown_pics}"),
+                                image,
+                                egui::TextureOptions::LINEAR,
+                            ));
+                        }
+                        let tex = &pics[shown_pics];
+                        shown_pics += 1;
+                        let room = egui::vec2(ui.available_width().min(480.0), 320.0);
+                        let fit = (room.x / pic.w as f32).min(room.y / pic.h as f32).min(2.0);
+                        let size = egui::vec2(pic.w as f32, pic.h as f32) * fit;
                         ui.add(
-                            egui::Label::new(RichText::new(name).size(12.5).color(p.text))
-                                .truncate(),
+                            egui::Image::new(egui::load::SizedTexture::new(tex.id(), size))
+                                .rounding(egui::Rounding::same(6.0)),
                         );
                     }
-                    let mut line = if *total == 1 {
-                        "1 item inside".to_string()
-                    } else {
-                        format!("{total} items inside")
-                    };
-                    if let Some(bytes) = unpacked {
-                        line += &format!(", {} unpacked", safe::size_text(*bytes));
+                    Block::Rows(rows) => {
+                        egui::Grid::new(format!("peek-rows-{key}-{n}"))
+                            .num_columns(2)
+                            .min_row_height(16.0)
+                            .spacing([16.0, 2.0])
+                            .show(ui, |ui| {
+                                for (label, value) in rows {
+                                    ui.label(RichText::new(*label).size(12.5).color(p.text_2));
+                                    ui.label(RichText::new(value).size(12.5).color(p.text));
+                                    ui.end_row();
+                                }
+                            });
                     }
-                    ui.add_space(2.0);
-                    small(ui, line);
+                    Block::Lines { lines, more } => {
+                        for line in lines {
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(if line.is_empty() { " " } else { line })
+                                        .monospace()
+                                        .size(12.0)
+                                        .color(p.text),
+                                )
+                                .truncate(),
+                            );
+                        }
+                        if *more {
+                            small(ui, "\u{2026} the start of the file only");
+                        }
+                    }
+                    Block::Prose { lines, more } => {
+                        for line in lines {
+                            ui.label(RichText::new(line).size(12.5).color(p.text));
+                        }
+                        if *more {
+                            small(ui, "\u{2026} the start of the document only");
+                        }
+                    }
+                    Block::Names { names, summary } => {
+                        for name in names {
+                            ui.add(
+                                egui::Label::new(RichText::new(name).size(12.5).color(p.text))
+                                    .truncate(),
+                            );
+                        }
+                        small(ui, summary);
+                    }
+                    Block::Table { rows, more } => {
+                        egui::Grid::new(format!("peek-table-{key}-{n}"))
+                            .spacing([18.0, 3.0])
+                            .striped(true)
+                            .show(ui, |ui| {
+                                for (r, cells) in rows.iter().enumerate() {
+                                    for cell in cells {
+                                        let color = if r == 0 { p.text_2 } else { p.text };
+                                        ui.label(
+                                            RichText::new(cell).monospace().size(12.0).color(color),
+                                        );
+                                    }
+                                    ui.end_row();
+                                }
+                            });
+                        if *more {
+                            small(ui, "\u{2026} the first rows only");
+                        }
+                    }
+                    Block::Warn(text) => {
+                        ui.label(
+                            RichText::new(format!("\u{26A0}  {text}"))
+                                .size(12.5)
+                                .color(p.orange),
+                        );
+                    }
+                    Block::Note(text) => small(ui, text),
                 }
             }
         });
 }
 
-/// Files that are not clips, as cards: saved to this PC on request, never
-/// opened here.
+/// A file's picture on its card: the vault's preview when it has one, or the
+/// tile for its kind.
+fn card_picture(app: &mut App, ui: &mut egui::Ui, e: &Entry) {
+    let (rect, _) = ui.allocate_exact_size(egui::vec2(64.0, 64.0), egui::Sense::hover());
+    if e.thumb && !e.sha.is_empty() {
+        let source = Source::Vault {
+            sha: e.sha.clone(),
+            path: app.vault.full(&e.path),
+        };
+        if let Some(texture) = app.thumbs.get(&source) {
+            let p = pal_ui(ui);
+            let round = egui::Rounding::same(8.0);
+            ui.painter().rect_filled(rect, round, p.card_hi);
+            let tex = texture.size_vec2();
+            let fit = (rect.width() / tex.x).min(rect.height() / tex.y);
+            let inner = egui::Rect::from_center_size(rect.center(), tex * fit);
+            egui::Image::new(egui::load::SizedTexture::new(texture.id(), inner.size()))
+                .rounding(round)
+                .paint_at(ui, inner);
+            ui.painter()
+                .rect_stroke(rect, round, egui::Stroke::new(1.0_f32, p.line));
+            return;
+        }
+    }
+    peek::tile(ui, rect, &e.name);
+}
+
+/// Files that are not clips, and the folders they sit in, as cards: saved to
+/// this PC on request, never opened here.
 fn files_view(app: &mut App, ui: &mut egui::Ui, ctx: &egui::Context) {
     egui::ScrollArea::vertical()
         .id_salt("other-files")
@@ -1437,18 +1742,52 @@ fn files_view(app: &mut App, ui: &mut egui::Ui, ctx: &egui::Context) {
         .show(ui, |ui| files_body(app, ui, ctx));
 }
 
+/// What is inside a folder, counted all the way down.
+struct Inside {
+    files: usize,
+    bytes: u64,
+    clips: usize,
+    folders: usize,
+}
+
+fn inside(tree: &[Entry], dir: &str) -> Inside {
+    let prefix = format!("{dir}/");
+    let mut out = Inside {
+        files: 0,
+        bytes: 0,
+        clips: 0,
+        folders: 0,
+    };
+    for e in tree.iter().filter(|e| e.path.starts_with(&prefix)) {
+        if e.dir {
+            if parent_of(&e.path) == dir {
+                out.folders += 1;
+            }
+        } else if e.other {
+            out.files += 1;
+            out.bytes += e.size;
+        } else {
+            out.clips += 1;
+        }
+    }
+    out
+}
+
+fn plural(n: usize, one: &str, many: &str) -> String {
+    format!("{n} {}", if n == 1 { one } else { many })
+}
+
 fn files_body(app: &mut App, ui: &mut egui::Ui, ctx: &egui::Context) {
     let p = pal_ui(ui);
     let info = app.vault.info.clone().unwrap_or_default();
     let writer = app.vault.can_write();
-    let mut upload = false;
-    let mut refresh = false;
+    let (mut upload, mut upload_folder, mut new_folder, mut refresh) = (false, false, false, false);
     let mut allow: Option<bool> = None;
     if info.role == "admin" {
         widgets::section(ui, None, |s| {
             s.row(
                 "Members can upload any kind of file",
-                "Off unless you turn it on. Clips and pictures can always be uploaded.",
+                "Off unless you turn it on. Clips can always be uploaded.",
                 |ui| {
                     let was = info.other_files_setting.unwrap_or(false);
                     let mut on = was;
@@ -1459,10 +1798,14 @@ fn files_body(app: &mut App, ui: &mut egui::Ui, ctx: &egui::Context) {
             );
         });
     }
-    ui.horizontal(|ui| {
+    ui.horizontal_wrapped(|ui| {
         library::search_box(ui, &mut app.vault.files_search);
         if writer && info.other_files {
             upload = primary_button(ui, Some(icon::ADD), "Upload files").clicked();
+            upload_folder = quiet_button(ui, Some(icon::FOLDER), "Upload folder").clicked();
+        }
+        if writer {
+            new_folder = quiet_button(ui, Some(icon::FOLDER), "New folder").clicked();
         }
         refresh = widgets::icon_button(ui, icon::REFRESH, "Refresh", "Refresh", false).clicked();
     });
@@ -1476,29 +1819,30 @@ fn files_body(app: &mut App, ui: &mut egui::Ui, ctx: &egui::Context) {
         let files = app.browse_any_files();
         app.ask_upload(ctx, files);
     }
+    if upload_folder {
+        if let Some(dir) = rfd::FileDialog::new().pick_folder() {
+            app.ask_upload(ctx, vec![dir]);
+        }
+    }
+    if new_folder {
+        let here = app.vault.here.clone();
+        app.run(ctx, Cmd::NewFolder, vec![here]);
+    }
     ui.add_space(4.0);
 
-    let everything: Vec<Entry> = app.vault.tree.iter().filter(|e| e.other).cloned().collect();
+    let here = app.vault.here.clone();
     let needle = app.vault.files_search.trim().to_lowercase();
-    let mut files: Vec<Entry> = everything
-        .iter()
-        .filter(|e| {
-            needle.is_empty()
-                || e.name.to_lowercase().contains(&needle)
-                || e.owner.to_lowercase().contains(&needle)
-        })
-        .cloned()
-        .collect();
-    files.sort_by_key(|e| std::cmp::Reverse(e.added));
-    if everything.is_empty() {
+    let any_files = app.vault.tree.iter().any(|e| e.other);
+    let any_folders = app.vault.tree.iter().any(|e| e.dir);
+    if !any_files && !any_folders {
         ui.add_space(24.0);
         ui.vertical_centered(|ui| {
             if info.other_files {
                 ui.label(RichText::new("No other files yet").size(16.0).color(p.text));
                 small(
                     ui,
-                    "Press Upload files, or drag files onto this page. Anyone with a key that \
-can upload can add them.",
+                    "Press Upload files or Upload folder, or drag them onto this page. Anyone \
+with a key that can upload can add them.",
                 );
             } else if info.role == "admin" {
                 ui.label(
@@ -1516,20 +1860,72 @@ can upload can add them.",
                         .size(16.0)
                         .color(p.text),
                 );
-                small(ui, "The vault owner can allow them.");
+                small(ui, "The vault admin can allow them.");
             }
         });
         return;
     }
+    let prefix = if here.is_empty() {
+        String::new()
+    } else {
+        format!("{here}/")
+    };
+    let matches = |e: &Entry| {
+        e.name.to_lowercase().contains(&needle) || e.owner.to_lowercase().contains(&needle)
+    };
+    let mut folders: Vec<Entry> = Vec::new();
+    let mut files: Vec<Entry> = Vec::new();
+    for e in &app.vault.tree {
+        if !e.dir && !e.other {
+            continue;
+        }
+        let listed = if needle.is_empty() {
+            parent_of(&e.path) == here
+        } else {
+            e.path.starts_with(&prefix) && matches(e)
+        };
+        if listed {
+            if e.dir {
+                folders.push(e.clone());
+            } else {
+                files.push(e.clone());
+            }
+        }
+    }
+    folders.sort_by_key(|e| e.name.to_lowercase());
+    files.sort_by_key(|e| std::cmp::Reverse(e.added));
+    if files.is_empty() && folders.is_empty() {
+        ui.add_space(16.0);
+        ui.vertical_centered(|ui| {
+            small(
+                ui,
+                if needle.is_empty() {
+                    "Nothing in this folder yet."
+                } else {
+                    "Nothing matches that search."
+                },
+            )
+        });
+        return;
+    }
     let total: u64 = files.iter().map(|e| e.size).sum();
+    let mut line = String::new();
+    if !folders.is_empty() {
+        line += &plural(folders.len(), "folder", "folders");
+    }
+    if !files.is_empty() {
+        if !line.is_empty() {
+            line += ", ";
+        }
+        line += &format!(
+            "{}, {}",
+            plural(files.len(), "file", "files"),
+            safe::size_text(total)
+        );
+    }
     small(
         ui,
-        format!(
-            "{} {}, {}. Saved to this PC when you download them, never opened here.",
-            files.len(),
-            if files.len() == 1 { "file" } else { "files" },
-            safe::size_text(total)
-        ),
+        format!("{line}. Saved to this PC when you download them, never opened here."),
     );
     ui.add_space(4.0);
 
@@ -1538,116 +1934,209 @@ can upload can add them.",
             looks.got = Some(got);
         }
     }
+    let mut open_folder: Option<String> = None;
+    let mut download_folder: Option<String> = None;
     let mut download: Option<String> = None;
     let mut remove: Option<String> = None;
     let mut rename: Option<String> = None;
     let mut toggle: Option<(String, String, u64)> = None;
-    {
-        if files.is_empty() {
-            ui.add_space(16.0);
-            ui.vertical_centered(|ui| small(ui, "Nothing matches that search."));
-        }
-        for e in &files {
-            let key = format!("{}:{}", e.path, e.sha);
-            let open = app.vault.open_peek.contains(&key);
-            let kind = Kind::of(&e.name);
-            let can_peek = kind != Kind::Program;
-            egui::Frame::none()
-                .fill(p.card)
-                .rounding(egui::Rounding::same(theme::radius::CARD))
-                .stroke(egui::Stroke::new(1.0_f32, p.line))
-                .shadow(theme::card_shadow(&p))
-                .inner_margin(egui::Margin::same(12.0))
-                .show(ui, |ui| {
-                    ui.set_width(ui.available_width());
-                    ui.horizontal(|ui| {
-                        let (rect, _) =
-                            ui.allocate_exact_size(egui::vec2(64.0, 64.0), egui::Sense::hover());
-                        peek::tile(ui, rect, &e.name);
-                        let buttons = 250.0 + if can_peek { 40.0 } else { 0.0 };
-                        let room = (ui.available_width() - buttons).max(120.0);
-                        ui.allocate_ui_with_layout(
-                            egui::vec2(room, 64.0),
-                            egui::Layout::top_down(egui::Align::Min),
-                            |ui| {
-                                ui.set_width(room);
-                                ui.spacing_mut().item_spacing.y = 3.0;
-                                ui.add_space(4.0);
-                                ui.add(
-                                    egui::Label::new(
-                                        RichText::new(&e.name)
-                                            .font(FontId::new(15.0, theme::semibold()))
-                                            .color(p.text),
-                                    )
-                                    .truncate(),
-                                );
-                                let from = pretty(e.path.rsplit_once('/').map_or("", |(d, _)| d));
-                                let place = if from.is_empty() {
-                                    String::new()
-                                } else {
-                                    format!("{from}  \u{2022}  ")
-                                };
-                                ui.add(
-                                    egui::Label::new(
-                                        RichText::new(format!(
-                                            "{place}{}  \u{2022}  {}  \u{2022}  {}",
-                                            safe::size_text(e.size),
-                                            e.owner,
-                                            media::day_label(media::from_unix(e.added))
-                                        ))
-                                        .size(12.5)
-                                        .color(p.text_2),
-                                    )
-                                    .truncate(),
-                                );
-                                if Kind::runs_code(&e.name) {
-                                    tag(ui, "Runs code when opened", p.orange);
-                                }
-                            },
+    let card = |p: &theme::Palette| {
+        egui::Frame::none()
+            .fill(p.card)
+            .rounding(egui::Rounding::same(theme::radius::CARD))
+            .stroke(egui::Stroke::new(1.0_f32, p.line))
+            .shadow(theme::card_shadow(p))
+            .inner_margin(egui::Margin::same(12.0))
+    };
+    for d in &folders {
+        let stats = inside(&app.vault.tree, &d.path);
+        card(&p).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.horizontal(|ui| {
+                let (rect, _) =
+                    ui.allocate_exact_size(egui::vec2(64.0, 64.0), egui::Sense::hover());
+                peek::folder_tile(ui, rect);
+                let room = (ui.available_width() - 280.0).max(120.0);
+                ui.allocate_ui_with_layout(
+                    egui::vec2(room, 64.0),
+                    egui::Layout::top_down(egui::Align::Min),
+                    |ui| {
+                        ui.set_width(room);
+                        ui.spacing_mut().item_spacing.y = 3.0;
+                        ui.add_space(4.0);
+                        let name = ui
+                            .add(
+                                egui::Label::new(
+                                    RichText::new(&d.name)
+                                        .font(FontId::new(15.0, theme::semibold()))
+                                        .color(p.text),
+                                )
+                                .truncate()
+                                .sense(egui::Sense::click()),
+                            )
+                            .on_hover_cursor(egui::CursorIcon::PointingHand);
+                        if name.clicked() {
+                            open_folder = Some(d.path.clone());
+                        }
+                        let mut parts = Vec::new();
+                        if stats.files > 0 {
+                            parts.push(format!(
+                                "{}, {}",
+                                plural(stats.files, "file", "files"),
+                                safe::size_text(stats.bytes)
+                            ));
+                        } else {
+                            parts.push("No other files".to_string());
+                        }
+                        if stats.clips > 0 {
+                            parts.push(plural(stats.clips, "clip", "clips"));
+                        }
+                        if stats.folders > 0 {
+                            parts.push(plural(stats.folders, "folder", "folders"));
+                        }
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(parts.join("  \u{2022}  "))
+                                    .size(12.5)
+                                    .color(p.text_2),
+                            )
+                            .truncate(),
                         );
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if primary_button(ui, Some(icon::SAVE), "Download").clicked() {
-                                download = Some(e.path.clone());
-                            }
-                            if e.can_change {
-                                if widgets::icon_button(
-                                    ui,
-                                    icon::DELETE,
-                                    "Delete",
-                                    "Delete this file",
-                                    true,
-                                )
-                                .clicked()
-                                {
-                                    remove = Some(e.path.clone());
-                                }
-                                if widgets::icon_button(
-                                    ui,
-                                    icon::TEXT,
-                                    "Rename",
-                                    "Rename this file",
-                                    false,
-                                )
-                                .clicked()
-                                {
-                                    rename = Some(e.path.clone());
-                                }
-                            }
-                            if can_peek
-                                && quiet_button(ui, None, if open { "Hide" } else { "Preview" })
-                                    .clicked()
-                            {
-                                toggle = Some((key.clone(), e.path.clone(), e.size));
-                            }
-                        });
-                    });
-                    if open && can_peek {
-                        ui.add_space(8.0);
-                        peek_panel(ui, app.vault.peeks.get(&key));
+                    },
+                );
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if primary_button(ui, Some(icon::FOLDER), "Open").clicked() {
+                        open_folder = Some(d.path.clone());
+                    }
+                    if d.can_change {
+                        if widgets::icon_button(
+                            ui,
+                            icon::DELETE,
+                            "Delete",
+                            "Delete this folder",
+                            true,
+                        )
+                        .clicked()
+                        {
+                            remove = Some(d.path.clone());
+                        }
+                        if widgets::icon_button(
+                            ui,
+                            icon::TEXT,
+                            "Rename",
+                            "Rename this folder",
+                            false,
+                        )
+                        .clicked()
+                        {
+                            rename = Some(d.path.clone());
+                        }
+                    }
+                    if stats.files + stats.clips > 0
+                        && widgets::icon_button(
+                            ui,
+                            icon::SAVE,
+                            "Download all",
+                            "Save everything in it to this PC",
+                            false,
+                        )
+                        .clicked()
+                    {
+                        download_folder = Some(d.path.clone());
                     }
                 });
-            ui.add_space(8.0);
-        }
+            });
+        });
+        ui.add_space(8.0);
+    }
+    for e in &files {
+        let key = format!("{}:{}", e.path, e.sha);
+        let open = app.vault.open_peek.contains(&key);
+        let can_peek = !e.name.to_lowercase().ends_with(".lnk");
+        card(&p).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.horizontal(|ui| {
+                card_picture(app, ui, e);
+                let buttons = 250.0 + if can_peek { 40.0 } else { 0.0 };
+                let room = (ui.available_width() - buttons).max(120.0);
+                ui.allocate_ui_with_layout(
+                    egui::vec2(room, 64.0),
+                    egui::Layout::top_down(egui::Align::Min),
+                    |ui| {
+                        ui.set_width(room);
+                        ui.spacing_mut().item_spacing.y = 3.0;
+                        ui.add_space(4.0);
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(&e.name)
+                                    .font(FontId::new(15.0, theme::semibold()))
+                                    .color(p.text),
+                            )
+                            .truncate(),
+                        );
+                        let from = pretty(parent_of(&e.path));
+                        let place = if from.is_empty()
+                            || (needle.is_empty()
+                                && e.path.starts_with(&prefix)
+                                && parent_of(&e.path) == here)
+                        {
+                            String::new()
+                        } else {
+                            format!("{from}  \u{2022}  ")
+                        };
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(format!(
+                                    "{place}{}  \u{2022}  {}  \u{2022}  {}",
+                                    safe::size_text(e.size),
+                                    e.owner,
+                                    media::day_label(media::from_unix(e.added))
+                                ))
+                                .size(12.5)
+                                .color(p.text_2),
+                            )
+                            .truncate(),
+                        );
+                        if Kind::runs_code(&e.name) {
+                            tag(ui, "Runs code when opened", p.orange);
+                        }
+                    },
+                );
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if primary_button(ui, Some(icon::SAVE), "Download").clicked() {
+                        download = Some(e.path.clone());
+                    }
+                    if e.can_change {
+                        if widgets::icon_button(
+                            ui,
+                            icon::DELETE,
+                            "Delete",
+                            "Delete this file",
+                            true,
+                        )
+                        .clicked()
+                        {
+                            remove = Some(e.path.clone());
+                        }
+                        if widgets::icon_button(ui, icon::TEXT, "Rename", "Rename this file", false)
+                            .clicked()
+                        {
+                            rename = Some(e.path.clone());
+                        }
+                    }
+                    if can_peek
+                        && quiet_button(ui, None, if open { "Hide" } else { "Preview" }).clicked()
+                    {
+                        toggle = Some((key.clone(), e.path.clone(), e.size));
+                    }
+                });
+            });
+            if open && can_peek {
+                ui.add_space(8.0);
+                peek_panel(ui, &key, app.vault.peeks.get_mut(&key));
+            }
+        });
+        ui.add_space(8.0);
     }
     if let Some((key, path, size)) = toggle {
         if !app.vault.open_peek.remove(&key) {
@@ -1660,6 +2149,14 @@ can upload can add them.",
                 }
             }
         }
+    }
+    if let Some(dir) = open_folder {
+        app.vault.here = dir;
+        app.vault.files_search.clear();
+        app.vault.view.clear();
+    }
+    if let Some(dir) = download_folder {
+        app.download_folder(&dir);
     }
     if let Some(id) = download {
         app.with_clip(ctx, &id, After::Show);
@@ -1777,8 +2274,8 @@ fn places(app: &mut App, ui: &mut egui::Ui, ctx: &egui::Context) {
         ) {
             app.vault.switch(root, ctx);
         }
-        let others = kinds(app, ui);
-        if others || app.vault.here.is_empty() {
+        kinds(app, ui);
+        if app.vault.here.is_empty() {
             return;
         }
         ui.add_space(8.0);
@@ -2141,5 +2638,54 @@ pub fn details_sheet(app: &mut App, ui: &mut egui::Ui, ctx: &egui::Context) {
         app.vault.save_details(ctx);
     } else if close {
         app.vault.details = None;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn folders_are_uploaded_with_their_layout_and_only_what_is_allowed() {
+        let root = std::env::temp_dir().join(format!("sc-tree-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let top = root.join("Maps v2");
+        std::fs::create_dir_all(top.join("old").join("deep")).unwrap();
+        std::fs::write(top.join("readme.txt"), "hi").unwrap();
+        std::fs::write(top.join("old").join("a.cfg"), "abc").unwrap();
+        std::fs::write(top.join("old").join("deep").join("clip.mp4"), "xyzw").unwrap();
+        std::fs::write(top.join("desktop.ini"), "x").unwrap();
+        std::fs::write(top.join("old").join("photo.png"), "p").unwrap();
+
+        let all = walk_tree(std::slice::from_ref(&top), true);
+        let mut got: Vec<(String, String)> = all
+            .files
+            .iter()
+            .map(|(f, inside)| {
+                (
+                    f.file_name().unwrap().to_string_lossy().into_owned(),
+                    inside.clone(),
+                )
+            })
+            .collect();
+        got.sort();
+        assert_eq!(
+            got,
+            vec![
+                ("a.cfg".to_string(), "Maps v2/old".to_string()),
+                ("clip.mp4".to_string(), "Maps v2/old/deep".to_string()),
+                ("photo.png".to_string(), "Maps v2/old".to_string()),
+                ("readme.txt".to_string(), "Maps v2".to_string()),
+            ]
+        );
+        assert_eq!(all.tops, vec!["Maps v2".to_string()]);
+        assert_eq!((all.folders, all.bytes, all.skipped), (3, 10, 0));
+
+        // Without permission for other files only the video goes, and the
+        // picture, which is not one of SimpleClip's, counts as a file.
+        let clips = walk_tree(&[top], false);
+        assert_eq!(clips.files.len(), 1);
+        assert_eq!(clips.skipped, 3);
+        let _ = std::fs::remove_dir_all(&root);
     }
 }
