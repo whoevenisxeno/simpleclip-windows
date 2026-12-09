@@ -1,5 +1,10 @@
 # Clip sharing changelog
 
+## 2.8.1
+
+### Fixed
+- Clip sharing could use a whole CPU core while it waited to put its page into SimpleClip, which slowed the whole PC. It now checks a few times a second.
+
 ## 2.8.0
 
 ### Added

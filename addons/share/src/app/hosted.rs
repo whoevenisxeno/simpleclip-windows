@@ -116,7 +116,10 @@ impl Host {
     pub fn step(&mut self, ctx: &egui::Context) {
         self.frames += 1;
         if self.window.is_none() {
-            ctx.request_repaint();
+            // Looking for our window must not become a busy loop if it never
+            // turns up, such as when SimpleClip's own window is hidden.
+            let wait = if self.frames < 60 { 16 } else { 250 };
+            ctx.request_repaint_after(Duration::from_millis(wait));
             if self.frames >= SETTLE {
                 self.attach();
             }
