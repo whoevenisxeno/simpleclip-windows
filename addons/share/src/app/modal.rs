@@ -53,6 +53,8 @@ pub enum Dialog {
         paths: Vec<String>,
         folders: bool,
         skipped: usize,
+        /// What a deleted folder takes with it, in words.
+        held: String,
     },
     Rename {
         path: String,
@@ -318,6 +320,7 @@ fn question(app: &mut App, ctx: &egui::Context) {
             paths,
             folders,
             skipped,
+            held,
         } => frame(ctx, "Delete from the vault?", 460.0, |ui| {
             let what = match paths.as_slice() {
                 [one] => one.rsplit('/').next().unwrap_or_default().to_string(),
@@ -325,7 +328,11 @@ fn question(app: &mut App, ctx: &egui::Context) {
             };
             ui.label(format!("Delete {what}?"));
             if *folders {
-                small(ui, "Folders go with everything in them.");
+                if held.is_empty() {
+                    small(ui, "The folder is empty.");
+                } else {
+                    small(ui, format!("Everything in it goes too: {held}."));
+                }
             }
             if *skipped > 0 {
                 small(ui, format!("{skipped} belonging to others will stay."));
@@ -455,7 +462,20 @@ fn question(app: &mut App, ctx: &egui::Context) {
                     && !name.trim().is_empty()
                 {
                     let path = format!("{parent}/{}", name.trim().replace('/', "-"));
-                    app.vault.act(ctx, move |c| c.mkdir(&path));
+                    // The folder that holds other files is made with the first thing in it.
+                    let parent = parent.clone();
+                    let files = crate::vault::full_in_files(&parent);
+                    // Clips never go into the folder that holds other files.
+                    if !files && crate::vault::full_in_files(&path) {
+                        app.note(false, "That name is kept for the Other files page");
+                    } else {
+                        app.vault.act(ctx, move |c| {
+                            if files {
+                                c.ensure_dirs(&parent)?;
+                            }
+                            c.mkdir(&path)
+                        });
+                    }
                     keep = false;
                 }
                 if quiet_button(ui, None, "Cancel").clicked() {

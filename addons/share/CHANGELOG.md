@@ -1,5 +1,14 @@
 # Clip sharing changelog
 
+## 2.9.1
+
+### Fixed
+- Deleting a folder on the Other files page also deleted the clips inside it, because clips and other files shared the same folders. They are now kept apart: other files live in their own "Other files" folder in the vault (in Shared and in My folder), the Clips page never shows that folder, and the Other files page only shows what is inside it. Files that were put among the clips before this stay listed at the top of the Other files page.
+- Clips and other files go to their own pages: dropping or picking something that is not a clip on the Clips page is refused with a pointer to Other files. The Send sheet only offers the folders that belong to what is being sent.
+- Deleting a folder now says what goes with it ("Everything in it goes too: 3 clips, 2 folders"), and a clip folder that still holds an older stray file cannot be deleted from the Clips page.
+- "Other files" is a reserved folder name on the Clips page.
+
+
 ## 2.9.0
 
 ### Added

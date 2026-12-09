@@ -26,6 +26,8 @@ pub struct Form {
     compress: bool,
     /// Where it was opened from the vault page, friends are not offered.
     for_vault: bool,
+    /// Going to the folders for other files, which are kept apart from clips.
+    files_mode: bool,
     folders: Vec<String>,
     listing: Option<Slot<Folders>>,
     problem: Option<String>,
@@ -63,6 +65,7 @@ impl Form {
             names: vec![String::new(); files.len()],
             files,
             for_vault: folder.is_some(),
+            files_mode: folder.as_deref().is_some_and(crate::vault::full_in_files),
             folder: folder.unwrap_or_else(|| "shared".into()),
             compress,
             folders: vec!["shared".into(), "mine".into()],
@@ -419,9 +422,31 @@ pub fn sheet(app: &mut App, ctx: &egui::Context) {
     let Some(mut form) = app.form.take() else {
         return;
     };
-    if let Some((folders, problem)) = take(&mut form.listing) {
+    if let Some((mut folders, problem)) = take(&mut form.listing) {
+        // Clips and other files each get only their own folders.
+        let roots: Vec<String> = folders
+            .iter()
+            .filter(|f| !f.contains('/'))
+            .cloned()
+            .collect();
+        if form.files_mode {
+            folders.retain(|f| crate::vault::full_in_files(f));
+            for root in &roots {
+                let top = format!("{root}/{}", crate::vault::FILES_DIR);
+                if !folders.contains(&top) {
+                    folders.push(top);
+                }
+            }
+            folders.sort_by_key(|f| (f.starts_with("mine"), f.to_lowercase()));
+        } else {
+            folders.retain(|f| !crate::vault::full_in_files(f));
+        }
         if !folders.contains(&form.folder) {
-            form.folder = "shared".into();
+            form.folder = if form.files_mode {
+                format!("shared/{}", crate::vault::FILES_DIR)
+            } else {
+                "shared".into()
+            };
         }
         form.folders = folders;
         form.problem = problem;

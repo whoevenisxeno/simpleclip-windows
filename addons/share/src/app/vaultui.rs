@@ -15,7 +15,7 @@ use crate::look::widgets::{self, button_if, primary_button, quiet_button, small,
 use crate::media::{self, Tag};
 use crate::safe;
 use crate::speed;
-use crate::vault::{parse_key, Client, Entry, Info, Meta};
+use crate::vault::{self, parse_key, Client, Entry, Info, Meta};
 use eframe::egui::{self, FontId, RichText};
 use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
@@ -136,6 +136,8 @@ pub struct VaultState {
     root: &'static str,
     /// The folder on screen, inside the root. "" is the top.
     pub here: String,
+    /// The folder on the Other files page, inside the other-files tree.
+    pub files_here: String,
     /// Everything under the root, each with its path inside it.
     pub tree: Vec<Entry>,
     pub view: View,
@@ -403,6 +405,7 @@ impl VaultState {
             self.loaded = false;
         }
         self.here.clear();
+        self.files_here.clear();
         self.view.clear();
         self.view.only = None;
         self.reload(ctx);
@@ -466,7 +469,7 @@ impl VaultState {
         out.extend(
             self.tree
                 .iter()
-                .filter(|e| e.dir)
+                .filter(|e| e.dir && !vault::in_files(&e.path))
                 .map(|e| self.full(&e.path)),
         );
         out
@@ -790,8 +793,14 @@ impl App {
         if !self.vault.can_write() {
             return self.note(false, "Your key can only look and download");
         }
-        let others = self.vault.info.as_ref().is_some_and(|i| i.other_files);
-        let parent = self.vault.full(&self.vault.here);
+        let allowed = self.vault.info.as_ref().is_some_and(|i| i.other_files);
+        // Clips and other files are kept in different folders: this page decides.
+        let others = allowed && self.vault.other_view;
+        let parent = if self.vault.other_view {
+            self.vault.full(&vault::files_path(&self.vault.files_here))
+        } else {
+            self.vault.full(&self.vault.here)
+        };
         if files.iter().any(|p| p.is_dir()) {
             let tree = walk_tree(&files, others);
             if tree.files.is_empty() {
@@ -821,6 +830,8 @@ impl App {
                 false,
                 if others {
                     "Those files cannot be uploaded"
+                } else if allowed {
+                    "Those are not clips. Upload them from the Other files page"
                 } else {
                     "Only clips can be uploaded: videos and SimpleClip's own screenshots. The vault owner can allow other files"
                 },
@@ -866,9 +877,14 @@ impl App {
 
     /// Queues uploads, each under a chosen name or the file's own.
     pub fn upload(&mut self, files: Vec<(PathBuf, Option<String>)>, folder: &str, compress: bool) {
+        // The folder for other files is made the first time something goes in.
+        let make = vault::full_in_files(folder)
+            && folder
+                .split_once('/')
+                .is_some_and(|(_, inside)| self.vault.entry(inside).is_none());
         let items = files
             .into_iter()
-            .map(|(file, name)| (file, name, folder.to_string(), false))
+            .map(|(file, name)| (file, name, folder.to_string(), make))
             .collect();
         self.queue_uploads(items, compress);
     }
@@ -927,6 +943,14 @@ impl App {
     }
 
     fn ask_delete(&mut self, ids: &[String]) {
+        let other_view = self.vault.other_view;
+        for id in ids {
+            if self.vault.entry(id).is_some_and(|e| e.dir) {
+                if let Some(why) = folder_guard(&self.vault.tree, id, other_view) {
+                    return self.note(false, why);
+                }
+            }
+        }
         let paths: Vec<String> = ids
             .iter()
             .filter(|id| self.vault.entry(id).is_some_and(|e| e.can_change))
@@ -939,10 +963,17 @@ impl App {
             .iter()
             .any(|id| self.vault.entry(id).is_some_and(|e| e.dir));
         let skipped = ids.len() - paths.len();
+        let held: Vec<String> = ids
+            .iter()
+            .filter(|id| self.vault.entry(id).is_some_and(|e| e.dir && e.can_change))
+            .map(|id| what_is_in(&self.vault.tree, id))
+            .filter(|w| !w.is_empty())
+            .collect();
         self.dialog = Some(Dialog::DeleteInVault {
             paths,
             folders,
             skipped,
+            held: held.join("; "),
         });
     }
 
@@ -1024,7 +1055,12 @@ impl App {
                 });
             }
             Cmd::NewFolder => {
-                let parent = self.vault.full(&self.vault.here);
+                let here = if self.vault.other_view {
+                    vault::files_path(&self.vault.files_here)
+                } else {
+                    self.vault.here.clone()
+                };
+                let parent = self.vault.full(&here);
                 self.dialog = Some(Dialog::NewFolder {
                     parent,
                     name: String::new(),
@@ -1263,7 +1299,7 @@ pub fn items(app: &App) -> Vec<Item> {
     app.vault
         .tree
         .iter()
-        .filter(|e| !e.other)
+        .filter(|e| !e.other && !vault::in_files(&e.path))
         .map(|e| {
             let taken = if e.meta.taken > 0 {
                 e.meta.taken
@@ -1517,7 +1553,13 @@ pub fn show(app: &mut App, ui: &mut egui::Ui, ctx: &egui::Context) {
 fn has_other_files(app: &App) -> bool {
     app.vault.info.as_ref().is_some_and(|i| {
         i.knows_files()
-            && (i.other_files || i.role == "admin" || app.vault.tree.iter().any(|e| e.other))
+            && (i.other_files
+                || i.role == "admin"
+                || app
+                    .vault
+                    .tree
+                    .iter()
+                    .any(|e| e.other || (vault::in_files(&e.path) && !e.dir)))
     })
 }
 
@@ -1528,7 +1570,12 @@ fn kinds(app: &mut App, ui: &mut egui::Ui) -> bool {
         app.vault.other_view = false;
         return false;
     }
-    let count = app.vault.tree.iter().filter(|e| e.other).count();
+    let count = app
+        .vault
+        .tree
+        .iter()
+        .filter(|e| !e.dir && (e.other || vault::in_files(&e.path)))
+        .count();
     let others = if count > 0 {
         format!("Other files ({count})")
     } else {
@@ -1758,12 +1805,13 @@ fn inside(tree: &[Entry], dir: &str) -> Inside {
         clips: 0,
         folders: 0,
     };
+    let files_tree = vault::in_files(dir);
     for e in tree.iter().filter(|e| e.path.starts_with(&prefix)) {
         if e.dir {
             if parent_of(&e.path) == dir {
                 out.folders += 1;
             }
-        } else if e.other {
+        } else if e.other || files_tree {
             out.files += 1;
             out.bytes += e.size;
         } else {
@@ -1771,6 +1819,48 @@ fn inside(tree: &[Entry], dir: &str) -> Inside {
         }
     }
     out
+}
+
+/// Why a folder may not be deleted from this page, if it may not. Clips and
+/// other files are kept apart: a folder holding the other kind is never taken
+/// away from here, however it got there.
+fn folder_guard(tree: &[Entry], path: &str, other_view: bool) -> Option<String> {
+    let name = path.rsplit('/').next().unwrap_or(path);
+    let held = inside(tree, path);
+    if other_view && held.clips > 0 {
+        Some(format!(
+            "\"{name}\" has {} in it. Delete or move those from the Clips page first",
+            plural(held.clips, "clip", "clips")
+        ))
+    } else if !other_view && held.files > 0 {
+        Some(format!(
+            "\"{name}\" has {} in it. Delete or move those from the Other files page first",
+            plural(held.files, "other file", "other files")
+        ))
+    } else {
+        None
+    }
+}
+
+/// What goes with a folder, in words.
+fn what_is_in(tree: &[Entry], path: &str) -> String {
+    let held = inside(tree, path);
+    let prefix = format!("{path}/");
+    let folders = tree
+        .iter()
+        .filter(|e| e.dir && e.path.starts_with(&prefix))
+        .count();
+    let mut parts = Vec::new();
+    if held.clips > 0 {
+        parts.push(plural(held.clips, "clip", "clips"));
+    }
+    if held.files > 0 {
+        parts.push(plural(held.files, "other file", "other files"));
+    }
+    if folders > 0 {
+        parts.push(plural(folders, "folder", "folders"));
+    }
+    parts.join(", ")
 }
 
 fn plural(n: usize, one: &str, many: &str) -> String {
@@ -1830,10 +1920,17 @@ fn files_body(app: &mut App, ui: &mut egui::Ui, ctx: &egui::Context) {
     }
     ui.add_space(4.0);
 
-    let here = app.vault.here.clone();
+    // Other files have a tree of their own, kept apart from the clips. Files
+    // that were put among the clips before that are listed at the top.
+    let here = app.vault.files_here.clone();
     let needle = app.vault.files_search.trim().to_lowercase();
-    let any_files = app.vault.tree.iter().any(|e| e.other);
-    let any_folders = app.vault.tree.iter().any(|e| e.dir);
+    let in_tree = |e: &Entry| vault::in_files(&e.path) && e.path != vault::FILES_DIR;
+    let any_files = app
+        .vault
+        .tree
+        .iter()
+        .any(|e| !e.dir && (e.other || vault::in_files(&e.path)));
+    let any_folders = app.vault.tree.iter().any(|e| e.dir && in_tree(e));
     if !any_files && !any_folders {
         ui.add_space(24.0);
         ui.vertical_centered(|ui| {
@@ -1876,13 +1973,23 @@ with a key that can upload can add them.",
     let mut folders: Vec<Entry> = Vec::new();
     let mut files: Vec<Entry> = Vec::new();
     for e in &app.vault.tree {
-        if !e.dir && !e.other {
+        let old = !e.dir && e.other && !vault::in_files(&e.path);
+        if !in_tree(e) && !old {
             continue;
         }
+        let rel = vault::files_rel(&e.path);
         let listed = if needle.is_empty() {
-            parent_of(&e.path) == here
+            if old {
+                here.is_empty()
+            } else {
+                parent_of(rel) == here
+            }
         } else {
-            e.path.starts_with(&prefix) && matches(e)
+            (if old {
+                here.is_empty()
+            } else {
+                rel.starts_with(&prefix)
+            }) && matches(e)
         };
         if listed {
             if e.dir {
@@ -2074,12 +2181,14 @@ with a key that can upload can add them.",
                             )
                             .truncate(),
                         );
-                        let from = pretty(parent_of(&e.path));
-                        let place = if from.is_empty()
-                            || (needle.is_empty()
-                                && e.path.starts_with(&prefix)
-                                && parent_of(&e.path) == here)
-                        {
+                        let old = !vault::in_files(&e.path);
+                        let shown = if old {
+                            e.path.as_str()
+                        } else {
+                            vault::files_rel(&e.path)
+                        };
+                        let from = pretty(parent_of(shown));
+                        let place = if from.is_empty() || (needle.is_empty() && !old) {
                             String::new()
                         } else {
                             format!("{from}  \u{2022}  ")
@@ -2151,7 +2260,7 @@ with a key that can upload can add them.",
         }
     }
     if let Some(dir) = open_folder {
-        app.vault.here = dir;
+        app.vault.files_here = vault::files_rel(&dir).to_string();
         app.vault.files_search.clear();
         app.vault.view.clear();
     }
@@ -2274,13 +2383,20 @@ fn places(app: &mut App, ui: &mut egui::Ui, ctx: &egui::Context) {
         ) {
             app.vault.switch(root, ctx);
         }
-        kinds(app, ui);
-        if app.vault.here.is_empty() {
+        let files_page = kinds(app, ui);
+        let here = if files_page {
+            app.vault.files_here.clone()
+        } else {
+            app.vault.here.clone()
+        };
+        if here.is_empty() {
             return;
         }
         ui.add_space(8.0);
-        let parts: Vec<String> = app.vault.here.split('/').map(str::to_string).collect();
-        let top = if app.vault.root == "mine" {
+        let parts: Vec<String> = here.split('/').map(str::to_string).collect();
+        let top = if files_page {
+            "Other files"
+        } else if app.vault.root == "mine" {
             "My folder"
         } else {
             "Shared"
@@ -2314,7 +2430,11 @@ fn places(app: &mut App, ui: &mut egui::Ui, ctx: &egui::Context) {
         }
     });
     if let Some(folder) = go {
-        app.vault.here = folder;
+        if app.vault.other_view {
+            app.vault.files_here = folder;
+        } else {
+            app.vault.here = folder;
+        }
         app.vault.view.clear();
     }
 }
@@ -2644,6 +2764,42 @@ pub fn details_sheet(app: &mut App, ui: &mut egui::Ui, ctx: &egui::Context) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn entry(path: &str, dir: bool) -> Entry {
+        let mut e = Entry {
+            name: path.rsplit('/').next().unwrap().into(),
+            path: path.into(),
+            dir,
+            ..Default::default()
+        };
+        e.other = !dir && !safe::is_clip_name(&e.name);
+        e
+    }
+
+    #[test]
+    fn clip_folders_and_file_folders_are_never_mixed_up() {
+        let tree = vec![
+            entry("best", true),
+            entry("best/ace.mp4", false),
+            entry("best/old-notes.txt", false),
+            entry("fun", true),
+            entry("fun/a.mp4", false),
+            entry("Other files", true),
+            entry("Other files/maps", true),
+            entry("Other files/maps/a.zip", false),
+            entry("Other files/maps/b.mp4", false),
+        ];
+        // From the Clips page, a folder with an old stray file in it stays.
+        assert!(folder_guard(&tree, "best", false).is_some());
+        assert!(folder_guard(&tree, "fun", false).is_none());
+        // In the other-files tree even a video is just a file, and a folder
+        // there can go with its contents.
+        assert!(folder_guard(&tree, "Other files/maps", true).is_none());
+        let held = inside(&tree, "Other files/maps");
+        assert_eq!((held.files, held.clips), (2, 0));
+        assert_eq!(what_is_in(&tree, "Other files/maps"), "2 other files");
+        assert_eq!(what_is_in(&tree, "fun"), "1 clip");
+    }
 
     #[test]
     fn folders_are_uploaded_with_their_layout_and_only_what_is_allowed() {
