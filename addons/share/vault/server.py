@@ -30,17 +30,20 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, quote, urlsplit
 
-VERSION = "1.7.0"
+VERSION = "1.8.0"
 # The shape of the data on disk. Raise it when a change needs the database
 # altered, and add the step to MIGRATIONS.
 FORMAT = 1
 # What this server can do, so an app can tell without guessing from the version.
-FEATURES = ("meta", "thumbs", "ranges", "pieces", "sharing", "files")
+FEATURES = ("meta", "thumbs", "ranges", "pieces", "sharing", "files", "lan")
 BACKUPS_KEPT = 5
 GB = 1_000_000_000
 MEDIA = ("mp4", "mkv", "mov", "webm", "png", "jpg", "jpeg")
 ROLES = ("viewer", "member", "admin")
 MAX_CHUNK = 32 * 1024 * 1024
+# Size of each read and write while a clip moves in or out.
+BLOCK = 1024 * 1024
+NONCE = re.compile(r"^[0-9a-f]{16,64}$")
 # Pieces of one upload that may arrive at the same time.
 PIECES_AT_ONCE = 4
 MAX_PIECES = 100_000
@@ -292,6 +295,12 @@ class Vault:
         if not self.config_path.exists():
             raise SystemExit(f"{self.root} is not a vault. Run `init` first.")
         self.config = {**DEFAULTS, **json.loads(self.config_path.read_text("utf-8"))}
+        if not self.config.get("id"):
+            # Lets an app tell this vault from any other machine at a LAN address.
+            raw = json.loads(self.config_path.read_text("utf-8"))
+            raw["id"] = secrets.token_hex(16)
+            write_json(self.config_path, raw)
+            self.config["id"] = raw["id"]
         self.files = self.root / "files"
         self.uploads_dir = self.root / "uploads"
         self.trash = self.root / "trash"
@@ -426,6 +435,11 @@ class Vault:
             config["other_files"] = allowed
             write_json(self.config_path, config)
 
+    def proof(self, nonce):
+        """Shows a caller who already knows this vault's id that this is it,
+        without saying what the id is."""
+        return hashlib.sha256(f"{self.config['id']}:{nonce}".encode()).hexdigest()
+
     def info(self, user):
         with self.lock:
             extra = {"other_files_setting": self.other_files_setting()} if user["role"] == "admin" else {}
@@ -433,6 +447,7 @@ class Vault:
                 **extra,
                 "other_files": self.other_files_for(user),
                 "name": self.config["name"],
+                "id": self.config["id"],
                 "user": user["name"],
                 "role": user["role"],
                 "quota": int(self.config["quota_gb"] * GB),
@@ -929,6 +944,8 @@ class Server(ThreadingHTTPServer):
     def __init__(self, address, vault, quiet=False):
         self.vault = vault
         self.quiet = quiet
+        # Addresses on this network that reach the same vault without the tunnel.
+        self.lan_urls = []
         self.throttle = Throttle()
         self.slots = threading.BoundedSemaphore(MAX_CONNECTIONS)
         super().__init__(address, Handler)
@@ -1063,9 +1080,15 @@ class Handler(BaseHTTPRequestHandler):
         self.consumed = False
         try:
             self.check_framing()
+            url = urlsplit(self.path)
+            if self.command == "GET" and url.path == "/v1/hello":
+                nonce = parse_qs(url.query).get("nonce", [""])[0]
+                if not NONCE.match(nonce):
+                    raise Fail(400, "bad nonce")
+                self.reply(200, {"proof": self.server.vault.proof(nonce)})
+                return
             self.check_scheme()
             user = self.authenticate()
-            url = urlsplit(self.path)
             query = {k: v[0] for k, v in parse_qs(url.query).items()}
             self.route(user, url.path, query)
         except Fail as fail:
@@ -1089,7 +1112,7 @@ class Handler(BaseHTTPRequestHandler):
     def route(self, user, path, query):
         vault, method, name = self.server.vault, self.command, user["name"]
         if method == "GET" and path == "/v1/info":
-            self.reply(200, vault.info(user))
+            self.reply(200, {**vault.info(user), "lan": self.server.lan_urls})
         elif method == "GET" and path == "/v1/sharing":
             self.reply(200, {"friends": vault.who_is_sharing(user)})
         elif method == "PUT" and path == "/v1/sharing":
@@ -1174,12 +1197,13 @@ class Handler(BaseHTTPRequestHandler):
                 with open(upload["part"], "r+b") as handle:
                     handle.seek(int(offset))
                     left = length
+                    view = memoryview(bytearray(min(length, BLOCK)))
                     while left:
-                        block = self.rfile.read(min(left, 1 << 16))
-                        if not block:
+                        got = self.rfile.readinto(view[:min(left, len(view))])
+                        if not got:
                             raise ConnectionError("upload cut off")
-                        handle.write(block)
-                        left -= len(block)
+                        handle.write(view[:got])
+                        left -= got
                         upload["touched"] = time.time()
                 arrived = True
             finally:
@@ -1221,22 +1245,29 @@ class Handler(BaseHTTPRequestHandler):
             self.send_header("Accept-Ranges", "bytes")
             if part:
                 self.send_header("Content-Range", f"bytes {start}-{end}/{size}")
-            else:
-                self.send_header("X-SHA256", sha256)
-                self.send_header("X-Size", str(size))
+            # Parts carry them too, so a download in pieces can check the whole.
+            self.send_header("X-SHA256", sha256)
+            self.send_header("X-Size", str(size))
             self.send_header("Content-Disposition", f"attachment; filename*=UTF-8''{quote(real.name)}")
             self.send_header("X-Content-Type-Options", "nosniff")
             self.send_header("Cache-Control", "no-store")
             self.end_headers()
-            handle.seek(start)
-            left = end - start + 1
-            while left:
-                block = handle.read(min(left, 1 << 16))
-                if not block:
-                    self.close_connection = True
-                    return
-                self.wfile.write(block)
-                left -= len(block)
+            count = end - start + 1
+            if hasattr(os, "sendfile"):
+                # The kernel moves the bytes, which is far faster than Python can.
+                sent = self.connection.sendfile(handle, start, count)
+            else:
+                handle.seek(start)
+                sent = 0
+                while sent < count:
+                    block = handle.read(min(count - sent, BLOCK))
+                    if not block:
+                        break
+                    self.wfile.write(block)
+                    sent += len(block)
+            if sent != count:
+                self.close_connection = True
+                return
         # Watching asks for many parts, so only the first is worth noting.
         if not part:
             self.audit(user["name"], f"downloaded {virtual}")
@@ -1388,9 +1419,25 @@ def cmd_update(args):
 
 def cmd_serve(args):
     vault = Vault(args.root)
-    server = Server((args.bind, args.port), vault)
+    # Several addresses may be given, such as the loopback for a tunnel and this
+    # machine's home network address for apps on the same network.
+    addresses = [a.strip() for a in args.bind.split(",") if a.strip()] or ["127.0.0.1"]
+    server = Server((addresses[0], args.port), vault)
+    servers = [server]
+    for extra in addresses[1:]:
+        more = Server((extra, args.port), vault)
+        more.throttle, more.slots = server.throttle, server.slots
+        servers.append(more)
+    for address in addresses:
+        try:
+            ip = ipaddress.ip_address(address)
+        except ValueError:
+            continue
+        if ip.version == 4 and ip.is_private and not ip.is_loopback and not ip.is_unspecified:
+            for one in servers:
+                one.lan_urls.append(f"http://{address}:{args.port}")
     print(f"sc-vault {VERSION} on {args.bind}:{args.port}, {vault.config['quota_gb']} GB", flush=True)
-    if args.bind not in ("127.0.0.1", "::1", "localhost"):
+    if any(a not in ("127.0.0.1", "::1", "localhost") for a in addresses):
         print("Warning: plain HTTP. Anyone on this network can read keys and clips in transit. "
               "Never forward this port to the internet.", flush=True)
 
@@ -1426,6 +1473,8 @@ def cmd_serve(args):
         raise KeyboardInterrupt
 
     signal.signal(signal.SIGTERM, stop)
+    for more in servers[1:]:
+        threading.Thread(target=more.serve_forever, daemon=True).start()
     try:
         server.serve_forever()
     except KeyboardInterrupt:
@@ -1486,7 +1535,7 @@ def main(argv=None):
     p.set_defaults(run=cmd_update)
 
     p = sub.add_parser("serve", help="run the vault")
-    p.add_argument("--bind", default="127.0.0.1")
+    p.add_argument("--bind", default="127.0.0.1", help="one address, or several separated by commas")
     p.add_argument("--port", type=int, default=8787)
     p.set_defaults(run=cmd_serve)
 

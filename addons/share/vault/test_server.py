@@ -501,6 +501,47 @@ class VaultTest(unittest.TestCase):
         blocked = self.call("ann", "GET", "/v1/info", headers={"CF-Connecting-IP": "203.0.113.5"})
         self.assertEqual(blocked[0], 429)
 
+    def test_a_part_of_a_clip_still_names_the_whole_for_checking(self):
+        self.upload("ann", "shared", "a.mp4")
+        conn = http.client.HTTPConnection(*self.http.server_address, timeout=10)
+        conn.request("GET", "/v1/file?path=shared/a.mp4",
+                     headers={"Authorization": f"Bearer {self.keys['bob']}", "Range": "bytes=10-19"})
+        res = conn.getresponse()
+        res.read()
+        conn.close()
+        self.assertEqual(res.status, 206)
+        self.assertEqual(res.getheader("X-SHA256"), hashlib.sha256(CLIP).hexdigest())
+        self.assertEqual(res.getheader("X-Size"), str(len(CLIP)))
+
+    def test_an_app_can_tell_this_vault_at_a_lan_address_before_sending_its_key(self):
+        # No key needed, and the answer is useless without knowing the id.
+        nonce = "ab" * 16
+        conn = http.client.HTTPConnection(*self.http.server_address, timeout=10)
+        conn.request("GET", f"/v1/hello?nonce={nonce}")
+        res = conn.getresponse()
+        proof = json.loads(res.read())["proof"]
+        conn.close()
+        self.assertEqual(res.status, 200)
+        info = self.call("ann", "GET", "/v1/info")[1]
+        self.assertEqual(len(info["id"]), 32)
+        self.assertEqual(proof, hashlib.sha256(f"{info['id']}:{nonce}".encode()).hexdigest())
+        self.assertNotIn(info["id"], json.dumps(proof))
+        self.assertIn("lan", info["features"])
+        for bad in ("", "xyz", "a" * 100):
+            conn = http.client.HTTPConnection(*self.http.server_address, timeout=10)
+            conn.request("GET", f"/v1/hello?nonce={bad}")
+            self.assertEqual(conn.getresponse().status, 400, bad)
+            conn.close()
+
+    def test_the_vault_id_survives_a_restart(self):
+        first = self.call("ann", "GET", "/v1/info")[1]["id"]
+        again = server.Vault(self.root)
+        self.assertEqual(again.config["id"], first)
+        again.db.close()
+
+    def test_only_a_home_network_address_is_offered_as_a_shortcut(self):
+        self.assertEqual(self.call("ann", "GET", "/v1/info")[1]["lan"], [])
+
 
 if __name__ == "__main__":
     unittest.main()

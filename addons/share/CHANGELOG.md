@@ -1,5 +1,19 @@
 # Clip sharing changelog
 
+## 2.10.0
+
+### Added
+- Drag files and folders onto a folder on the Other files page to move them into it, or onto the path at the top ("Other files > docs") to move them up, like clips. The folder you drop on is outlined first. Dropping a folder on itself or inside itself does nothing.
+- A shortcut over your home network. When you are at home, on the same network as the vault, the app talks to the vault directly instead of going out through the tunnel and back, which is many times faster (about 75 MB/s up and 100 MB/s down on a gigabit network, against the tunnel's few MB/s). The vault page shows "Home network, fast" while it is in use. Away from home nothing changes, and it goes back to the tunnel on its own. Before the key is sent to a home-network address, that address has to prove it is your vault. Needs vault server 1.8.0 on the vault's machine and an address for it, see the server notes.
+- Uploads use four parts at once, up from three.
+- Away from home, downloads of larger clips come in several parts at once.
+
+### Vault server 1.8.0
+- `serve --bind 127.0.0.1,192.168.1.50` listens on more than one address, such as the loopback for a tunnel and the machine's home network address. A private address given there is offered to apps as the shortcut above. `deploy.sh --lan-ip 192.168.1.50` sets it up. Over plain HTTP the key and clips can be read by others on that network, so use it on a network you trust.
+- The vault has an id and answers a question that only someone who knows the id can answer (`/v1/hello`), so an app can tell it from another machine at the same address before sending its key.
+- Faster transfers: the file goes out through the kernel (`sendfile`) and comes in with larger reads.
+- A part of a clip carries the checksum and size of the whole, so a download in parts can be checked.
+
 ## 2.9.1
 
 ### Fixed

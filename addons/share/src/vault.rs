@@ -8,19 +8,22 @@ use sha2::{Digest, Sha256};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::net::IpAddr;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 const PREFIX: &str = "SCV1-";
 /// The vault server released with this version of the add-on.
-pub const SERVER_VERSION: &str = "1.7.0";
+pub const SERVER_VERSION: &str = "1.8.0";
 /// The first server that can update itself.
 const FIRST_SELF_UPDATING: (u32, u32, u32) = (1, 6, 0);
 /// Small enough to pass through proxies with request size limits.
 const CHUNK: usize = 8 * 1024 * 1024;
 /// The size of each piece when several go at once.
 const PIECE: usize = 4 * 1024 * 1024;
+/// A download asks for the file in parts of this size, several at once.
+const GET_PIECE: u64 = 8 * 1024 * 1024;
+const GET_AT_ONCE: u64 = 4;
 
 /// A piece on its way out, counting what has gone so progress moves smoothly,
 /// and stopping part way when asked to.
@@ -36,7 +39,7 @@ impl Read for Counted<'_> {
         if self.halt.load(Ordering::SeqCst) {
             return Err(std::io::Error::other("stopped"));
         }
-        let n = out.len().min(32 * 1024).min(self.data.len() - self.at);
+        let n = out.len().min(256 * 1024).min(self.data.len() - self.at);
         out[..n].copy_from_slice(&self.data[self.at..self.at + n]);
         self.at += n;
         self.sent.fetch_add(n as u64, Ordering::Relaxed);
@@ -129,6 +132,10 @@ pub struct Info {
     pub other_files: bool,
     /// The vault-wide choice, which only an admin is told.
     pub other_files_setting: Option<bool>,
+    /// Lets an app tell this vault from another machine at a home address.
+    pub id: String,
+    /// Addresses on the vault's own network that skip the tunnel.
+    pub lan: Vec<String>,
 }
 
 fn version_numbers(v: &str) -> Option<(u32, u32, u32)> {
@@ -295,6 +302,70 @@ pub struct Client {
     url: String,
     token: String,
     agent: ureq::Agent,
+    /// An address on the home network that has proved it is this vault. Used
+    /// instead of the tunnel while it answers, which is far faster.
+    lan: Arc<Mutex<Option<String>>>,
+}
+
+/// An address the vault offers for the home network, if it is one: plain
+/// `http://` with a private IP and a port, and nothing else.
+fn lan_address(url: &str) -> Option<String> {
+    let rest = url.strip_prefix("http://")?;
+    let (host, port) = rest.rsplit_once(':')?;
+    let ip: std::net::Ipv4Addr = host.parse().ok()?;
+    let port: u16 = port.parse().ok().filter(|p| *p != 0)?;
+    (ip.is_private() || ip.is_loopback()).then(|| format!("http://{ip}:{port}"))
+}
+
+/// What a vault at a home address must answer to show it knows the vault id.
+fn proof_of(id: &str, nonce: &str) -> String {
+    safe::hex(&Sha256::digest(format!("{id}:{nonce}").as_bytes()))
+}
+
+/// Writes at a place in the file without moving a shared position.
+fn write_all_at(file: &std::fs::File, mut buf: &[u8], mut at: u64) -> std::io::Result<()> {
+    while !buf.is_empty() {
+        #[cfg(windows)]
+        let n = std::os::windows::fs::FileExt::seek_write(file, buf, at)?;
+        #[cfg(unix)]
+        let n = std::os::unix::fs::FileExt::write_at(file, buf, at)?;
+        if n == 0 {
+            return Err(std::io::ErrorKind::WriteZero.into());
+        }
+        buf = &buf[n..];
+        at += n as u64;
+    }
+    Ok(())
+}
+
+/// Copies exactly `len` bytes of a download into the file at `at`.
+fn copy_into(
+    mut body: impl Read,
+    file: &std::fs::File,
+    mut at: u64,
+    len: u64,
+    got: &AtomicU64,
+    stop: &AtomicBool,
+) -> Result<(), String> {
+    let mut buf = vec![0u8; 256 * 1024];
+    let mut left = len;
+    while left > 0 {
+        if stop.load(Ordering::Relaxed) {
+            return Err("cancelled".into());
+        }
+        let want = left.min(buf.len() as u64) as usize;
+        let n = body
+            .read(&mut buf[..want])
+            .map_err(|_| "the download was cut off".to_string())?;
+        if n == 0 {
+            return Err("the download was cut off".into());
+        }
+        write_all_at(file, &buf[..n], at).map_err(|e| format!("couldn't save: {e}"))?;
+        at += n as u64;
+        left -= n as u64;
+        got.fetch_add(n as u64, Ordering::Relaxed);
+    }
+    Ok(())
 }
 
 fn explain(e: ureq::Error) -> String {
@@ -334,6 +405,7 @@ impl Client {
             url: check_url(url)?,
             token: token.to_string(),
             agent,
+            lan: Arc::new(Mutex::new(None)),
         })
     }
 
@@ -341,10 +413,67 @@ impl Client {
         &self.url
     }
 
+    /// Whether calls are going over the home network instead of the tunnel.
+    pub fn on_lan(&self) -> bool {
+        self.lan.lock().is_ok_and(|l| l.is_some())
+    }
+
+    fn set_lan(&self, to: Option<String>) {
+        if let Ok(mut lan) = self.lan.lock() {
+            *lan = to;
+        }
+    }
+
     fn request(&self, method: &str, path: &str) -> ureq::Request {
+        let base = self
+            .lan
+            .lock()
+            .ok()
+            .and_then(|l| l.clone())
+            .unwrap_or_else(|| self.url.clone());
         self.agent
-            .request(method, &format!("{}{path}", self.url))
+            .request(method, &format!("{base}{path}"))
             .set("Authorization", &format!("Bearer {}", self.token))
+    }
+
+    /// Whether a machine at this address is the vault: it has to answer a fresh
+    /// question with something only the vault could work out. Nothing secret
+    /// is sent before that.
+    fn vouches(&self, base: &str, id: &str) -> bool {
+        #[derive(Deserialize)]
+        struct Proof {
+            proof: String,
+        }
+        let nonce = format!("{:016x}{:016x}", safe::random_u64(), safe::random_u64());
+        let agent = ureq::AgentBuilder::new()
+            .redirects(0)
+            .timeout_connect(Duration::from_millis(700))
+            .timeout_read(Duration::from_secs(2))
+            .user_agent("SimpleClip-share")
+            .build();
+        agent
+            .get(&format!("{base}/v1/hello?nonce={nonce}"))
+            .call()
+            .ok()
+            .filter(|r| r.status() == 200)
+            .and_then(|r| r.into_json::<Proof>().ok())
+            .is_some_and(|p| p.proof == proof_of(id, &nonce))
+    }
+
+    /// Switches to the vault's address on the home network when it is there,
+    /// and back to the tunnel when it is not.
+    pub fn try_lan(&self, id: &str, offered: &[String]) {
+        let known = id.len() == 32 && id.bytes().all(|b| b.is_ascii_hexdigit());
+        let found = known
+            .then(|| {
+                offered
+                    .iter()
+                    .take(3)
+                    .filter_map(|u| lan_address(u))
+                    .find(|u| self.vouches(u, id))
+            })
+            .flatten();
+        self.set_lan(found);
     }
 
     fn ok(res: Result<ureq::Response, ureq::Error>) -> Result<ureq::Response, String> {
@@ -414,11 +543,22 @@ impl Client {
     }
 
     pub fn info(&self) -> Result<Info, String> {
-        let mut i: Info = Self::json(self.request("GET", "/v1/info").call())?;
+        let first = Self::json(self.request("GET", "/v1/info").call());
+        let mut i: Info = match first {
+            // The home network went out of reach, so go back to the tunnel.
+            Err(_) if self.on_lan() => {
+                self.set_lan(None);
+                Self::json(self.request("GET", "/v1/info").call())?
+            }
+            other => other?,
+        };
         i.name = safe::clean_text(&i.name, 60);
         i.user = safe::clean_text(&i.user, 40);
         i.role = safe::clean_text(&i.role, 10);
         i.version = safe::clean_text(&i.version, 20);
+        i.id = safe::clean_text(&i.id, 40);
+        i.lan.truncate(3);
+        self.try_lan(&i.id, &i.lan);
         Ok(i)
     }
 
@@ -709,7 +849,7 @@ impl Client {
         // while it answers each. An older one takes them one by one, in order.
         let at_once = started["pieces"].as_u64().unwrap_or(1).clamp(1, 4);
         let (workers, piece) = if at_once > 1 {
-            (at_once.min(3), PIECE)
+            (at_once.min(4), PIECE)
         } else {
             (1, CHUNK)
         };
@@ -728,6 +868,84 @@ impl Client {
         out
     }
 
+    /// Brings a download in as several parts at once, each written where it
+    /// belongs. The first part has already been asked for.
+    fn fetch_pieces(
+        &self,
+        url: &str,
+        first: ureq::Response,
+        file: &std::fs::File,
+        size: u64,
+        stop: &AtomicBool,
+        step: &mut dyn FnMut(u64, u64),
+    ) -> Result<(), String> {
+        file.set_len(size)
+            .map_err(|e| format!("couldn't save: {e}"))?;
+        let got = AtomicU64::new(0);
+        let head = size.min(GET_PIECE);
+        copy_into(first.into_reader().take(head), file, 0, head, &got, stop)?;
+        step(got.load(Ordering::Relaxed), size);
+        let pieces = size.div_ceil(GET_PIECE);
+        let next = AtomicU64::new(1);
+        let failed: Mutex<Option<String>> = Mutex::new(None);
+        let workers = pieces.saturating_sub(1).min(GET_AT_ONCE) as usize;
+        let alive = AtomicUsize::new(workers);
+        std::thread::scope(|scope| {
+            for _ in 0..workers {
+                scope.spawn(|| {
+                    loop {
+                        if stop.load(Ordering::Relaxed) || failed.lock().is_ok_and(|f| f.is_some())
+                        {
+                            break;
+                        }
+                        let n = next.fetch_add(1, Ordering::SeqCst);
+                        if n >= pieces {
+                            break;
+                        }
+                        let (start, end) = (n * GET_PIECE, ((n + 1) * GET_PIECE).min(size) - 1);
+                        let one = self
+                            .request("GET", url)
+                            .set("Range", &format!("bytes={start}-{end}"))
+                            .call()
+                            .map_err(explain)
+                            .and_then(|res| {
+                                if res.status() != 206 {
+                                    return Err("the vault did not send the part asked for".into());
+                                }
+                                copy_into(
+                                    res.into_reader().take(end - start + 1),
+                                    file,
+                                    start,
+                                    end - start + 1,
+                                    &got,
+                                    stop,
+                                )
+                            });
+                        if let Err(e) = one {
+                            if let Ok(mut f) = failed.lock() {
+                                f.get_or_insert(e);
+                            }
+                            break;
+                        }
+                    }
+                    alive.fetch_sub(1, Ordering::SeqCst);
+                });
+            }
+            while alive.load(Ordering::SeqCst) > 0 {
+                step(got.load(Ordering::Relaxed), size);
+                std::thread::sleep(Duration::from_millis(60));
+            }
+        });
+        if let Some(e) = failed.into_inner().ok().flatten() {
+            return Err(e);
+        }
+        if stop.load(Ordering::Relaxed) {
+            return Err("cancelled".into());
+        }
+        step(size, size);
+        Ok(())
+    }
+
     pub fn download(
         &self,
         path: &str,
@@ -740,12 +958,27 @@ impl Client {
             .next()
             .and_then(safe::clean_upload_name)
             .ok_or("that file name cannot be used")?;
-        let res = Self::ok(
-            self.request("GET", &format!("/v1/file?path={}", encode(path)))
-                .call(),
-        )?;
+        let url = format!("/v1/file?path={}", encode(path));
+        // Ask for the first part only. A vault that takes parts and names the
+        // whole file lets the rest come in at the same time. An older one sends
+        // no checksum with a part, so the whole file is asked for instead.
+        // On the home network one stream already fills the line, so parts would
+        // only add a second pass to check the file.
+        let mut ask = self.request("GET", &url);
+        if !self.on_lan() {
+            ask = ask.set("Range", &format!("bytes=0-{}", GET_PIECE - 1));
+        }
+        let first = ask.call().map_err(explain)?;
+        let (res, parallel) = if first.status() == 206 && first.header("X-SHA256").is_some() {
+            (first, true)
+        } else if first.status() == 206 {
+            drop(first);
+            (Self::ok(self.request("GET", &url).call())?, false)
+        } else {
+            (Self::ok(Ok(first))?, false)
+        };
         let size: u64 = res
-            .header("Content-Length")
+            .header(if parallel { "X-Size" } else { "Content-Length" })
             // Some proxies drop the length, so the vault repeats it.
             .or_else(|| res.header("X-Size"))
             .and_then(|v| v.parse().ok())
@@ -760,32 +993,51 @@ impl Client {
         let get = || -> Result<PathBuf, String> {
             let write = |e: std::io::Error| format!("couldn't save: {e}");
             let mut out = std::fs::File::options()
+                .read(true)
                 .write(true)
                 .create_new(true)
                 .open(&part)
                 .map_err(write)?;
-            let mut body = res.into_reader().take(size);
-            let mut buf = vec![0u8; 256 * 1024];
-            let mut hash = Sha256::new();
-            let mut done = 0u64;
-            loop {
-                if stop.load(Ordering::Relaxed) {
-                    return Err("cancelled".into());
+            let (done, digest) = if parallel {
+                self.fetch_pieces(&url, res, &out, size, stop, step)?;
+                let mut hash = Sha256::new();
+                out.seek(SeekFrom::Start(0)).map_err(write)?;
+                let mut buf = vec![0u8; 1024 * 1024];
+                let mut done = 0u64;
+                loop {
+                    let n = out.read(&mut buf).map_err(write)?;
+                    if n == 0 {
+                        break;
+                    }
+                    hash.update(&buf[..n]);
+                    done += n as u64;
                 }
-                let n = body
-                    .read(&mut buf)
-                    .map_err(|_| "the download was cut off".to_string())?;
-                if n == 0 {
-                    break;
+                (done, safe::hex(&hash.finalize()))
+            } else {
+                let mut body = res.into_reader().take(size);
+                let mut buf = vec![0u8; 256 * 1024];
+                let mut hash = Sha256::new();
+                let mut done = 0u64;
+                loop {
+                    if stop.load(Ordering::Relaxed) {
+                        return Err("cancelled".into());
+                    }
+                    let n = body
+                        .read(&mut buf)
+                        .map_err(|_| "the download was cut off".to_string())?;
+                    if n == 0 {
+                        break;
+                    }
+                    out.write_all(&buf[..n]).map_err(write)?;
+                    hash.update(&buf[..n]);
+                    done += n as u64;
+                    step(done, size);
                 }
-                out.write_all(&buf[..n]).map_err(write)?;
-                hash.update(&buf[..n]);
-                done += n as u64;
-                step(done, size);
-            }
-            out.flush().map_err(write)?;
+                out.flush().map_err(write)?;
+                (done, safe::hex(&hash.finalize()))
+            };
             drop(out);
-            if done != size || safe::hex(&hash.finalize()) != want {
+            if done != size || digest != want {
                 return Err("the download arrived damaged".into());
             }
             if safe::is_clip_name(&name) && !safe::looks_like_media(&part, &name) {

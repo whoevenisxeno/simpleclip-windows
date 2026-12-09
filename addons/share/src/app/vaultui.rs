@@ -144,6 +144,10 @@ pub struct VaultState {
     /// Showing the files that are not clips, instead of the clips.
     pub other_view: bool,
     pub files_search: String,
+    /// Files and folders being dragged on the Other files page, by path.
+    files_drag: Vec<String>,
+    /// The crumb at the top that the drag is over, as a path inside the root.
+    files_over: Option<String>,
     /// Previews of other files, by path and checksum.
     peeks: HashMap<String, Looks>,
     /// The cards that are open.
@@ -1789,6 +1793,29 @@ fn files_view(app: &mut App, ui: &mut egui::Ui, ctx: &egui::Context) {
         .show(ui, |ui| files_body(app, ui, ctx));
 }
 
+/// A grab area behind a card, placed where the card was last drawn. It has to
+/// come before the card's own buttons, or it would take their clicks.
+fn grab_behind(ui: &egui::Ui, id: egui::Id) -> Option<egui::Response> {
+    let rect: egui::Rect = ui.data(|d| d.get_temp(id))?;
+    Some(ui.interact(rect, id, egui::Sense::drag()))
+}
+
+/// Whether the pointer is over this place, outlined so a drop is seen to land.
+fn drop_here(ui: &egui::Ui, rect: egui::Rect, p: &theme::Palette, round: f32) -> bool {
+    let over = ui
+        .ctx()
+        .pointer_interact_pos()
+        .is_some_and(|at| rect.contains(at));
+    if over {
+        ui.painter().rect_stroke(
+            rect,
+            egui::Rounding::same(round),
+            egui::Stroke::new(2.0_f32, p.accent),
+        );
+    }
+    over
+}
+
 /// What is inside a folder, counted all the way down.
 struct Inside {
     files: usize,
@@ -2041,6 +2068,9 @@ with a key that can upload can add them.",
             looks.got = Some(got);
         }
     }
+    let dragging = !app.vault.files_drag.is_empty();
+    let mut over: Option<String> = None;
+    let mut start_drag: Option<String> = None;
     let mut open_folder: Option<String> = None;
     let mut download_folder: Option<String> = None;
     let mut download: Option<String> = None;
@@ -2057,7 +2087,9 @@ with a key that can upload can add them.",
     };
     for d in &folders {
         let stats = inside(&app.vault.tree, &d.path);
-        card(&p).show(ui, |ui| {
+        let gid = egui::Id::new(("sc-drag", d.path.as_str()));
+        let grab = grab_behind(ui, gid);
+        let shown = card(&p).show(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.horizontal(|ui| {
                 let (rect, _) =
@@ -2154,13 +2186,28 @@ with a key that can upload can add them.",
                 });
             });
         });
+        let rect = shown.response.rect;
+        ui.data_mut(|data| data.insert_temp(gid, rect));
+        if d.can_change && grab.is_some_and(|g| g.drag_started()) {
+            start_drag = Some(d.path.clone());
+        }
+        let inside_dragged = app
+            .vault
+            .files_drag
+            .iter()
+            .any(|m| *m == d.path || d.path.starts_with(&format!("{m}/")));
+        if dragging && !inside_dragged && drop_here(ui, rect, &p, theme::radius::CARD) {
+            over = Some(d.path.clone());
+        }
         ui.add_space(8.0);
     }
     for e in &files {
         let key = format!("{}:{}", e.path, e.sha);
         let open = app.vault.open_peek.contains(&key);
         let can_peek = !e.name.to_lowercase().ends_with(".lnk");
-        card(&p).show(ui, |ui| {
+        let gid = egui::Id::new(("sc-drag", e.path.as_str()));
+        let grab = grab_behind(ui, gid);
+        let shown = card(&p).show(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.horizontal(|ui| {
                 card_picture(app, ui, e);
@@ -2245,8 +2292,53 @@ with a key that can upload can add them.",
                 peek_panel(ui, &key, app.vault.peeks.get_mut(&key));
             }
         });
+        ui.data_mut(|data| data.insert_temp(gid, shown.response.rect));
+        if e.can_change && grab.is_some_and(|g| g.drag_started()) {
+            start_drag = Some(e.path.clone());
+        }
         ui.add_space(8.0);
     }
+    if let Some(path) = start_drag {
+        app.vault.files_drag = vec![path];
+    }
+    if !app.vault.files_drag.is_empty() {
+        let name = app.vault.files_drag[0]
+            .rsplit('/')
+            .next()
+            .unwrap_or_default()
+            .to_string();
+        ctx.set_cursor_icon(egui::CursorIcon::Grabbing);
+        if let Some(at) = ctx.pointer_interact_pos() {
+            egui::Area::new(egui::Id::new("files-drag-note"))
+                .order(egui::Order::Tooltip)
+                .fixed_pos(at + egui::vec2(14.0, 10.0))
+                .interactable(false)
+                .show(ctx, |ui| {
+                    egui::Frame::popup(ui.style()).show(ui, |ui| {
+                        ui.label(format!("Move {name}"));
+                    });
+                });
+        }
+        if ctx.input(|i| i.pointer.any_released()) {
+            let moving = std::mem::take(&mut app.vault.files_drag);
+            if let Some(dest) = over.take().or(app.vault.files_over.take()) {
+                let ids: Vec<String> = moving
+                    .into_iter()
+                    .filter(|m| {
+                        parent_of(m) != dest && *m != dest && !dest.starts_with(&format!("{m}/"))
+                    })
+                    .collect();
+                if !ids.is_empty() {
+                    let to = app.vault.full(&dest);
+                    app.vault_move(ctx, &ids, to);
+                }
+            }
+        } else if !ctx.input(|i| i.pointer.any_down()) {
+            app.vault.files_drag.clear();
+        }
+        ctx.request_repaint();
+    }
+    app.vault.files_over = None;
     if let Some((key, path, size)) = toggle {
         if !app.vault.open_peek.remove(&key) {
             app.vault.open_peek.insert(key.clone());
@@ -2310,6 +2402,9 @@ fn storage_line(app: &mut App, ui: &mut egui::Ui) {
                         .on_hover_text(url.clone());
                         if url.starts_with("http://") {
                             tag(ui, "Not encrypted (HTTP)", p.orange);
+                        }
+                        if app.vault.client().is_some_and(|c| c.on_lan()) {
+                            tag(ui, "Home network, fast", p.green);
                         }
                     });
                     small(
@@ -2384,6 +2479,11 @@ fn places(app: &mut App, ui: &mut egui::Ui, ctx: &egui::Context) {
             app.vault.switch(root, ctx);
         }
         let files_page = kinds(app, ui);
+        app.vault.files_over = None;
+        if !files_page {
+            app.vault.files_drag.clear();
+        }
+        let dragging = !app.vault.files_drag.is_empty();
         let here = if files_page {
             app.vault.files_here.clone()
         } else {
@@ -2413,8 +2513,12 @@ fn places(app: &mut App, ui: &mut egui::Ui, ctx: &egui::Context) {
             )
             .on_hover_cursor(egui::CursorIcon::PointingHand)
         };
-        if crumb(ui, top, false).clicked() {
+        let first = crumb(ui, top, false);
+        if first.clicked() {
             go = Some(String::new());
+        }
+        if dragging && drop_here(ui, first.rect.expand(3.0), &p, 4.0) {
+            app.vault.files_over = Some(vault::FILES_DIR.to_string());
         }
         let mut path = String::new();
         for (n, part) in parts.iter().enumerate() {
@@ -2424,8 +2528,12 @@ fn places(app: &mut App, ui: &mut egui::Ui, ctx: &egui::Context) {
             } else {
                 format!("{path}/{part}")
             };
-            if crumb(ui, part, n + 1 == parts.len()).clicked() {
+            let one = crumb(ui, part, n + 1 == parts.len());
+            if one.clicked() {
                 go = Some(path.clone());
+            }
+            if dragging && drop_here(ui, one.rect.expand(3.0), &p, 4.0) {
+                app.vault.files_over = Some(vault::files_path(&path));
             }
         }
     });
