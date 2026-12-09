@@ -183,6 +183,41 @@ fn is_zero(n: &u64) -> bool {
     *n == 0
 }
 
+/// Where other files live in a vault, apart from the clips. A folder with
+/// this name at the top of Shared or My folder holds all of them, and the
+/// Clips page never shows it.
+pub const FILES_DIR: &str = "Other files";
+
+/// Whether a path inside a root is in the other-files tree.
+pub fn in_files(inside: &str) -> bool {
+    inside == FILES_DIR
+        || inside
+            .strip_prefix(FILES_DIR)
+            .is_some_and(|r| r.starts_with('/'))
+}
+
+/// The same for a full path such as `shared/Other files/maps`.
+pub fn full_in_files(full: &str) -> bool {
+    full.split_once('/')
+        .is_some_and(|(_, inside)| in_files(inside))
+}
+
+/// A path inside the other-files tree, without the folder that holds it.
+pub fn files_rel(inside: &str) -> &str {
+    inside
+        .strip_prefix(FILES_DIR)
+        .map_or(inside, |r| r.trim_start_matches('/'))
+}
+
+/// The path inside the root for a place in the other-files tree.
+pub fn files_path(rel: &str) -> String {
+    if rel.is_empty() {
+        FILES_DIR.to_string()
+    } else {
+        format!("{FILES_DIR}/{rel}")
+    }
+}
+
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(default)]
 pub struct Entry {
@@ -772,6 +807,18 @@ impl Client {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn other_files_have_a_tree_of_their_own() {
+        assert!(in_files("Other files") && in_files("Other files/maps/a.zip"));
+        assert!(!in_files("Other files2") && !in_files("clips/Other files") && !in_files(""));
+        assert!(full_in_files("shared/Other files/x") && !full_in_files("shared/best"));
+        assert!(!full_in_files("shared") && !full_in_files("mine/Other filesx"));
+        assert_eq!(files_rel("Other files/maps/a.zip"), "maps/a.zip");
+        assert_eq!(files_rel("Other files"), "");
+        assert_eq!(files_path(""), "Other files");
+        assert_eq!(files_path("maps"), "Other files/maps");
+    }
 
     #[test]
     fn a_picture_not_named_by_simpleclip_is_just_a_file() {

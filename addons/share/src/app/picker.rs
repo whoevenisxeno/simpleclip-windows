@@ -70,6 +70,20 @@ impl App {
         }
         match target {
             Target::Vault(folder) => {
+                let files: Vec<PathBuf> = files
+                    .into_iter()
+                    .filter(|f| {
+                        f.file_name()
+                            .and_then(|n| n.to_str())
+                            .is_some_and(crate::safe::is_clip_name)
+                    })
+                    .collect();
+                if files.is_empty() {
+                    return self.note(
+                        false,
+                        "Only clips go here: videos and SimpleClip's own screenshots. Other files go on the Other files page",
+                    );
+                }
                 let compress = self.picker.as_ref().map(|p| p.compress);
                 self.open_send(ctx, files, Some(folder.clone()));
                 if let Some(compress) = compress {
@@ -131,8 +145,8 @@ pub fn footer(app: &mut App, ctx: &egui::Context, free: bool) {
     };
     let target = picker.target.clone();
     let compress = picker.compress;
-    let any_file = matches!(target, Target::Vault(_))
-        && app.vault.info.as_ref().is_some_and(|i| i.other_files);
+    // Clips and other files are uploaded from their own pages.
+    let any_file = false;
     let (files, bytes) = chosen(picker);
     let p = pal(ctx);
     let (mut confirm, mut cancel, mut browse) = (false, false, false);
