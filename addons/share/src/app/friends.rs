@@ -222,6 +222,7 @@ fn their_clips(app: &mut App, ui: &mut egui::Ui, _ctx: &egui::Context, session: 
             preview: Source::Friend { session, id: i.id },
             can_change: false,
             badge: None,
+            new: 0,
         })
         .collect();
     if items.is_empty() {

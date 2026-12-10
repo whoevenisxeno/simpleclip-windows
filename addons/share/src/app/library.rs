@@ -41,6 +41,8 @@ pub struct Item {
     pub can_change: bool,
     /// A small label on the picture, such as "On this PC".
     pub badge: Option<&'static str>,
+    /// Not seen yet: 1 for a file, or how many such files a folder holds.
+    pub new: usize,
 }
 
 impl Item {
@@ -110,6 +112,8 @@ pub struct View {
     pub selected: BTreeSet<String>,
     anchor: Option<String>,
     dragging: Vec<String>,
+    /// The new files that were on screen in the last frame.
+    pub looked: Vec<String>,
 }
 
 impl View {
@@ -367,6 +371,31 @@ fn pill(ui: &Ui, text: &str, at: egui::Pos2) {
         .galley(tag.center() - galley.size() / 2.0, galley, Color32::WHITE);
 }
 
+/// Whether most of something is inside what can be seen.
+pub fn in_sight(ui: &Ui, rect: Rect) -> bool {
+    ui.clip_rect().intersect(rect).height() >= rect.height() * 0.6
+}
+
+/// The label on something not seen yet. Returns how wide it came out.
+fn new_pill(ui: &Ui, item: &Item, at: egui::Pos2) -> f32 {
+    let p = pal_ui(ui);
+    let text = if item.dir {
+        format!("{} new", item.new)
+    } else {
+        "New".to_string()
+    };
+    let ink = theme::on_accent(&p);
+    let galley = ui
+        .painter()
+        .layout_no_wrap(text, FontId::new(11.0, theme::semibold()), ink);
+    let tag = Rect::from_min_size(at, galley.size() + vec2(14.0, 6.0));
+    ui.painter()
+        .rect_filled(tag, Rounding::same(tag.height() / 2.0), p.accent);
+    ui.painter()
+        .galley(tag.center() - galley.size() / 2.0, galley, ink);
+    tag.width()
+}
+
 fn picture(ui: &Ui, thumbs: &mut Thumbs, item: &Item, rect: Rect, rounding: f32) {
     let p = pal_ui(ui);
     let round = Rounding::same(rounding);
@@ -569,6 +598,12 @@ impl<'a, C: Clone> Frame<'a, '_, C> {
                     + 14.0;
                 pill(ui, badge, galley_at - vec2(width, 0.0));
             }
+            if item.new > 0 {
+                new_pill(ui, item, image.left_bottom() + vec2(8.0, -27.0));
+                if !item.dir && in_sight(ui, whole) {
+                    self.view.looked.push(item.id.clone());
+                }
+            }
             if hovered && !item.dir {
                 ui.painter().rect_filled(
                     image,
@@ -691,8 +726,14 @@ impl<'a, C: Clone> Frame<'a, '_, C> {
                 vec2(64.0, ROW - 12.0),
             );
             picture(ui, self.thumbs, item, image, 5.0);
-            let left = image.right() + 12.0;
+            let mut left = image.right() + 12.0;
             let top = rect.center().y - 9.0;
+            if item.new > 0 {
+                left += new_pill(ui, item, pos2(left, top - 1.0)) + 8.0;
+                if !item.dir && in_sight(ui, rect) {
+                    self.view.looked.push(item.id.clone());
+                }
+            }
             let wide = rect.width() > 620.0;
             let name_end = if wide {
                 rect.right() - 380.0
@@ -794,6 +835,7 @@ pub fn show<C: Clone>(
     setup: &Setup<C>,
 ) -> Vec<Out<C>> {
     let p = pal_ui(ui);
+    view.looked.clear();
     let mut shown = visible(items, view, folder);
     // Selected things that are gone must not be acted on.
     view.selected.retain(|id| items.iter().any(|i| &i.id == id));
@@ -981,6 +1023,7 @@ mod tests {
             preview: Source::None,
             can_change: true,
             badge: None,
+            new: 0,
         }
     }
 

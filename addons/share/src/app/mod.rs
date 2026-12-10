@@ -2,6 +2,7 @@
 
 mod alert;
 mod estimate;
+mod fresh;
 mod friends;
 mod hosted;
 mod hosting;
@@ -115,6 +116,8 @@ pub struct App {
     came_from_clips: bool,
     pub notes: Vec<(bool, String)>,
     pub vault: vaultui::VaultState,
+    /// Which things in the vault you have seen.
+    pub fresh: fresh::Fresh,
     pub help: setup::HelpState,
     /// Set when we are a page inside SimpleClip.
     host: Option<hosted::Host>,
@@ -187,6 +190,7 @@ impl App {
             came_from_clips: false,
             notes: Vec::new(),
             vault: Default::default(),
+            fresh: fresh::Fresh::load(),
             help: Default::default(),
             host,
             idle_since: Instant::now(),
