@@ -148,7 +148,7 @@ fn handle(raw: isize) -> HWND {
 }
 
 /// Is the person already looking at Sharing?
-fn watching(switches: &Switches) -> bool {
+pub fn watching(switches: &Switches) -> bool {
     let window = switches.window.load(Ordering::Relaxed);
     if window == 0 || unsafe { GetForegroundWindow() } != handle(window) {
         return false;

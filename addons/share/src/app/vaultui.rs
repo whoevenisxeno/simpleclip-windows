@@ -7,6 +7,7 @@ use super::picker::Target;
 use super::squeeze::Squeeze;
 use super::thumbs::Source;
 use super::watch::Watch;
+use super::{alert, fresh};
 use super::{background, file_label, take, App, Slot};
 use crate::data::Quality;
 use crate::data::{self, Settings, VaultAccount};
@@ -1114,6 +1115,8 @@ pub fn poll(app: &mut App, ctx: &egui::Context) {
             Ok(l) if l.root == app.vault.root => {
                 app.vault.info = Some(l.info);
                 app.vault.tree = l.entries;
+                let place = place(app);
+                app.fresh.listed(&place, &app.vault.tree);
                 app.vault.loaded = true;
                 app.vault.error = None;
                 let here = app.vault.here.clone();
@@ -1299,11 +1302,54 @@ pub fn transfer_bar(app: &mut App, ui: &mut egui::Ui) {
 }
 
 /// The vault's listing as library items.
-pub fn items(app: &App) -> Vec<Item> {
+/// Which vault, and which side of it, the "New" labels are about.
+fn place(app: &App) -> String {
+    let url = app.settings.vault.as_ref().map_or("", |v| v.url.as_str());
+    format!("{url} {}", app.vault.root)
+}
+
+fn is_new(app: &App, place: &str, e: &Entry) -> bool {
+    app.vault
+        .info
+        .as_ref()
+        .is_some_and(|i| app.fresh.is_new(place, e, &i.user))
+}
+
+/// How many new files a folder holds, at any depth, of those `counts` takes.
+fn new_where(app: &App, place: &str, counts: impl Fn(&Entry) -> bool) -> usize {
     app.vault
         .tree
         .iter()
-        .filter(|e| !e.other && !vault::in_files(&e.path))
+        .filter(|e| counts(e) && is_new(app, place, e))
+        .count()
+}
+
+/// A file that belongs on the Clips side.
+fn is_clip(e: &Entry) -> bool {
+    !e.other && !vault::in_files(&e.path)
+}
+
+/// Remembers the new files that are in front of you.
+fn looked(app: &mut App, ui: &egui::Ui, paths: &[String]) {
+    let marks: Vec<String> = if ui.is_enabled() && alert::watching(&app.alerts) {
+        paths
+            .iter()
+            .filter_map(|p| app.vault.entry(p))
+            .map(fresh::mark)
+            .collect()
+    } else {
+        Vec::new()
+    };
+    let place = place(app);
+    app.fresh.look(&place, &marks, Instant::now());
+}
+
+pub fn items(app: &App) -> Vec<Item> {
+    let place = place(app);
+    app.vault
+        .tree
+        .iter()
+        .filter(|e| is_clip(e))
         .map(|e| {
             let taken = if e.meta.taken > 0 {
                 e.meta.taken
@@ -1348,6 +1394,11 @@ pub fn items(app: &App) -> Vec<Item> {
                 },
                 can_change: e.can_change,
                 badge: on_pc.then_some("On this PC"),
+                new: if e.dir {
+                    new_where(app, &place, |o| is_clip(o) && o.path.starts_with(&inside))
+                } else {
+                    usize::from(is_new(app, &place, e))
+                },
             }
         })
         .collect()
@@ -1532,6 +1583,8 @@ pub fn show(app: &mut App, ui: &mut egui::Ui, ctx: &egui::Context) {
     let mut view = std::mem::take(&mut app.vault.view);
     let outs = library::show(ui, &mut view, &mut app.thumbs, &list, &here, &setup);
     app.vault.view = view;
+    let seen = app.vault.view.looked.clone();
+    looked(app, ui, &seen);
     for out in outs {
         match out {
             Out::Open(id) => app.open_item(ctx, &id),
@@ -1580,14 +1633,26 @@ fn kinds(app: &mut App, ui: &mut egui::Ui) -> bool {
         .iter()
         .filter(|e| !e.dir && (e.other || vault::in_files(&e.path)))
         .count();
-    let others = if count > 0 {
-        format!("Other files ({count})")
+    let place = place(app);
+    let new_clips = new_where(app, &place, is_clip);
+    let new_files = new_where(app, &place, |e| !is_clip(e));
+    let clips = if new_clips > 0 {
+        format!("Clips ({new_clips} new)")
     } else {
-        "Other files".to_string()
+        "Clips".to_string()
+    };
+    let others = match (count, new_files) {
+        (0, _) => "Other files".to_string(),
+        (_, 0) => format!("Other files ({count})"),
+        _ => format!("Other files ({count}, {new_files} new)"),
     };
     let mut now = app.vault.other_view;
     ui.add_space(6.0);
-    widgets::segmented(ui, &mut now, &[(false, "Clips"), (true, others.as_str())]);
+    widgets::segmented(
+        ui,
+        &mut now,
+        &[(false, clips.as_str()), (true, others.as_str())],
+    );
     app.vault.other_view = now;
     now
 }
@@ -2085,8 +2150,12 @@ with a key that can upload can add them.",
             .shadow(theme::card_shadow(p))
             .inner_margin(egui::Margin::same(12.0))
     };
+    let place = place(app);
+    let mut seen: Vec<String> = Vec::new();
     for d in &folders {
         let stats = inside(&app.vault.tree, &d.path);
+        let under = format!("{}/", d.path);
+        let new = new_where(app, &place, |e| e.path.starts_with(&under));
         let gid = egui::Id::new(("sc-drag", d.path.as_str()));
         let grab = grab_behind(ui, gid);
         let shown = card(&p).show(ui, |ui| {
@@ -2104,16 +2173,22 @@ with a key that can upload can add them.",
                         ui.spacing_mut().item_spacing.y = 3.0;
                         ui.add_space(4.0);
                         let name = ui
-                            .add(
-                                egui::Label::new(
-                                    RichText::new(&d.name)
-                                        .font(FontId::new(15.0, theme::semibold()))
-                                        .color(p.text),
+                            .horizontal(|ui| {
+                                if new > 0 {
+                                    tag(ui, &format!("{new} new"), p.accent);
+                                }
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new(&d.name)
+                                            .font(FontId::new(15.0, theme::semibold()))
+                                            .color(p.text),
+                                    )
+                                    .truncate()
+                                    .sense(egui::Sense::click()),
                                 )
-                                .truncate()
-                                .sense(egui::Sense::click()),
-                            )
-                            .on_hover_cursor(egui::CursorIcon::PointingHand);
+                                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                            })
+                            .inner;
                         if name.clicked() {
                             open_folder = Some(d.path.clone());
                         }
@@ -2205,6 +2280,7 @@ with a key that can upload can add them.",
         let key = format!("{}:{}", e.path, e.sha);
         let open = app.vault.open_peek.contains(&key);
         let can_peek = !e.name.to_lowercase().ends_with(".lnk");
+        let new = is_new(app, &place, e);
         let gid = egui::Id::new(("sc-drag", e.path.as_str()));
         let grab = grab_behind(ui, gid);
         let shown = card(&p).show(ui, |ui| {
@@ -2220,14 +2296,19 @@ with a key that can upload can add them.",
                         ui.set_width(room);
                         ui.spacing_mut().item_spacing.y = 3.0;
                         ui.add_space(4.0);
-                        ui.add(
-                            egui::Label::new(
-                                RichText::new(&e.name)
-                                    .font(FontId::new(15.0, theme::semibold()))
-                                    .color(p.text),
-                            )
-                            .truncate(),
-                        );
+                        ui.horizontal(|ui| {
+                            if new {
+                                tag(ui, "New", p.accent);
+                            }
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(&e.name)
+                                        .font(FontId::new(15.0, theme::semibold()))
+                                        .color(p.text),
+                                )
+                                .truncate(),
+                            );
+                        });
                         let old = !vault::in_files(&e.path);
                         let shown = if old {
                             e.path.as_str()
@@ -2293,11 +2374,15 @@ with a key that can upload can add them.",
             }
         });
         ui.data_mut(|data| data.insert_temp(gid, shown.response.rect));
+        if new && library::in_sight(ui, shown.response.rect) {
+            seen.push(e.path.clone());
+        }
         if e.can_change && grab.is_some_and(|g| g.drag_started()) {
             start_drag = Some(e.path.clone());
         }
         ui.add_space(8.0);
     }
+    looked(app, ui, &seen);
     if let Some(path) = start_drag {
         app.vault.files_drag = vec![path];
     }

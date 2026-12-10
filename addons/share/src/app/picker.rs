@@ -44,6 +44,7 @@ pub fn item_of(c: &media::LocalClip) -> Item {
         preview: Source::Local(c.path.clone()),
         can_change: true,
         badge: c.edited.then_some("Edited"),
+        new: 0,
     }
 }
 
