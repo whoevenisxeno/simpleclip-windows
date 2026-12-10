@@ -44,11 +44,11 @@
                        "id":  "share",
                        "title":  "Clip sharing",
                        "about":  "Send clips straight to a friend, peer to peer, or to a private vault server. Nothing opens until you say so.",
-                       "version":  "2.9.1",
+                       "version":  "2.10.0",
                        "min_app":  "7.4.0",
-                       "url":  "https://raw.githubusercontent.com/whoevenisxeno/simpleclip-windows/addons/packages/share-2.9.1.zip",
-                       "size":  5340488,
-                       "sha256":  "72d8669e2e6a5edf90e9507f09ce1ae2ca78aaf211476f33a53bf3b27533fe6a"
+                       "url":  "https://raw.githubusercontent.com/whoevenisxeno/simpleclip-windows/addons/packages/share-2.10.0.zip",
+                       "size":  5374846,
+                       "sha256":  "623d5fadbc35f56e474f22664b86ec9531224ce28ade664432b9b43f21281dbd"
                    },
                    {
                        "id":  "voice",
