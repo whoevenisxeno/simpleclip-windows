@@ -180,8 +180,8 @@ mod tests {
 
     #[test]
     fn names_and_folders_are_hidden_whatever_their_case() {
-        let secrets = vec![r"C:\Users\Franky".to_string(), "Franky".to_string()];
-        let line = r"clips in c:\users\franky\Videos by FRANKY";
+        let secrets = vec![r"C:\Users\Alex".to_string(), "Alex".to_string()];
+        let line = r"clips in c:\users\alex\Videos by ALEX";
         let hidden = hide(line, &secrets);
         assert_eq!(hidden, r"clips in <home>\Videos by <user>");
     }
