@@ -302,7 +302,7 @@ fn run_action(daemon: &Daemon, action: sc_core::config::HotkeyAction, secs: u32)
             notify(
                 "SimpleClip",
                 if paused {
-                    "Recording paused"
+                    "Recording paused. What it was holding can still be saved."
                 } else {
                     "Recording resumed"
                 },

@@ -135,6 +135,8 @@ pub fn cards(list: &[Entry], have: &[(PathBuf, Manifest)], app: &str) -> Vec<Car
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum Reply {
+    /// "Yes, show my button", to the question asked after an edit.
+    Offer,
     Open(PathBuf),
     Toast(String),
     Error(String),
@@ -157,6 +159,9 @@ pub fn parse_reply(out: &str) -> Reply {
     };
     if let Some(e) = text("error") {
         return Reply::Error(e);
+    }
+    if o.get("offer").and_then(Value::as_bool) == Some(true) {
+        return Reply::Offer;
     }
     if let Some(p) = text("open") {
         return Reply::Open(PathBuf::from(p));
@@ -205,6 +210,9 @@ pub fn home_buttons(
     list
 }
 
+/// A button in this place is offered after a clip has been edited, if the
+/// add-on says it can.
+pub const EDITED: &str = "edited";
 /// A button in this place is a sidebar entry with a page of its own.
 pub const PAGE: &str = "sidebar";
 /// Windows limits how long a command can be.
@@ -713,6 +721,32 @@ impl Shop {
         self.more = picked.collect();
         self.press(h, first, &[], clips, ctx);
         self.more.clear();
+    }
+
+    /// Asks the add-ons with something to offer for a clip that was just
+    /// edited whether they can right now. Each one that says yes comes back.
+    pub fn ask_edited(
+        &self,
+        clips: Vec<PathBuf>,
+        ctx: &egui::Context,
+    ) -> crossbeam_channel::Receiver<Home> {
+        let (tx, rx) = crossbeam_channel::unbounded();
+        for h in self.buttons_at(EDITED) {
+            let context = Context {
+                clips: clips.clone(),
+                theme: self.theme.clone(),
+            };
+            let (tx, ctx) = (tx.clone(), ctx.clone());
+            std::thread::spawn(move || {
+                let args = ["--button", &h.button.id, "--ask"].map(OsString::from);
+                let wait = Duration::from_secs(5);
+                if run_button_with(&h.exe, &args, wait, &context) == Reply::Offer {
+                    let _ = tx.send(h);
+                    ctx.request_repaint();
+                }
+            });
+        }
+        rx
     }
 
     pub fn set_theme_text(&mut self, theme: String) {
@@ -1276,6 +1310,8 @@ mod tests {
         assert_eq!(parse_reply("  \n  "), Reply::Quiet);
         assert_eq!(parse_reply("{\"other\":1}"), Reply::Quiet);
         assert_eq!(parse_reply("{\"open\":\"\"}"), Reply::Quiet);
+        assert_eq!(parse_reply("{\"offer\":true}"), Reply::Offer);
+        assert_eq!(parse_reply("{\"offer\":false}"), Reply::Quiet);
         assert!(matches!(parse_reply("done!"), Reply::Error(_)));
         assert!(matches!(parse_reply("[1,2]"), Reply::Error(_)));
     }

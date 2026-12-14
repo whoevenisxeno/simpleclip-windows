@@ -1,5 +1,13 @@
 # Clip sharing changelog
 
+## 2.11.0
+
+### Added
+- After you edit a clip, SimpleClip's "Clip saved" prompt offers "Send to vault" when you have a vault. It opens the send sheet with the clip on it. Needs SimpleClip 8.8.0.
+
+### Changed
+- A clip that is already compressed is not offered compression again, and is uploaded as it is.
+
 ## 2.10.0
 
 ### Added

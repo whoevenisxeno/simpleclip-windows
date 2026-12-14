@@ -439,6 +439,9 @@ impl eframe::App for ScApp {
             self.toast(text, if ok { ToastKind::Ok } else { ToastKind::Warn });
         }
         screens::sheet::show(self, ctx);
+        // A button pressed on any screen gets its answer.
+        #[cfg(windows)]
+        screens::dashboard::addon_replies(self);
         screens::share::show(self, ctx);
         #[cfg(windows)]
         let update_open = self.updater.open;

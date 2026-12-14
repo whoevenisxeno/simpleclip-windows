@@ -2442,10 +2442,18 @@ fn finish(app: &mut ScApp, original: &Path, done: Done, replace: bool) {
         secs,
     } = done;
     app.editor.save_open = false;
+    // An edit keeps the bitrate of its source, so it stays compressed.
+    let compressed = app.library.is_compressed(original);
     if !replace {
         app.library.set_trimmed(&new_path, true);
+        if compressed {
+            app.library.set_compressed(&new_path, true);
+        }
         if app.cfg.general.share_prompt {
-            app.share = Some(crate::screens::share::ShareState::new(new_path.clone()));
+            app.share = Some(crate::screens::share::ShareState::edited(
+                new_path.clone(),
+                compressed,
+            ));
         }
         app.editor.result = Some(new_path);
         app.gallery.rescan();
@@ -2477,8 +2485,14 @@ fn finish(app: &mut ScApp, original: &Path, done: Done, replace: bool) {
     };
     app.library.rekey_if_missing(original, &final_path);
     app.library.set_trimmed(&final_path, true);
+    if compressed {
+        app.library.set_compressed(&final_path, true);
+    }
     if app.cfg.general.share_prompt {
-        app.share = Some(crate::screens::share::ShareState::new(final_path.clone()));
+        app.share = Some(crate::screens::share::ShareState::edited(
+            final_path.clone(),
+            compressed,
+        ));
     }
     app.thumbs.forget(original);
     app.thumbs.forget(&final_path);

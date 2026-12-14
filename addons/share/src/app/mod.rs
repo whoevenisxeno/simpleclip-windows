@@ -436,6 +436,12 @@ impl App {
                 self.picker = None;
                 self.vault.details = None;
                 self.came_from_clips = self.is_page();
+                // "Send to vault" after an edit: the sheet, set on the vault.
+                if r.action == "vault" {
+                    if let Some(files) = self.send.clone() {
+                        self.open_send(ctx, files, Some("shared".into()));
+                    }
+                }
             }
             if r.action == "vault" {
                 self.tab = Tab::Vault;

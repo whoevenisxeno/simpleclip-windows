@@ -2,6 +2,15 @@
 
 Versions: a big update raises the first number, a minor update the middle one, and a bug fix the last one.
 
+## 8.8.0
+
+### Added
+- After you edit a clip, the "Clip saved" prompt offers "Send to vault" when Clip sharing (2.11.0 or later) is installed and has a vault. Add-ons can offer their own button there.
+
+### Changed
+- "Compress for Discord" is not offered for an edit of a clip that was already compressed, and the edit is marked compressed too.
+- Home shows that what was held before you paused can still be saved, with the save keys, and so does the "Recording paused" notification. Saving while paused already worked, but nothing said so.
+
 ## 8.7.1
 
 ### Fixed

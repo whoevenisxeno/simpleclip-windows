@@ -1,3 +1,4 @@
+use crate::addon::Home;
 use crate::app::{ScApp, ToastKind};
 use crate::screens::{gallery, sheet};
 use crate::theme::{self, icon, pal};
@@ -34,6 +35,12 @@ pub struct ShareState {
     opts: CompressOptions,
     pick: SizePick,
     facts: Facts,
+    /// Came from the editor, so add-ons may have somewhere to send it.
+    ask_addons: bool,
+    asking: Option<Receiver<Home>>,
+    offers: Vec<Home>,
+    /// Already compressed, so compressing it is not offered.
+    compressed: bool,
 }
 
 fn read_facts(path: &std::path::Path) -> Facts {
@@ -58,6 +65,19 @@ impl ShareState {
             opts: CompressOptions::default(),
             pick: SizePick::Mb(10),
             facts: None,
+            ask_addons: false,
+            asking: None,
+            offers: Vec::new(),
+            compressed: false,
+        }
+    }
+
+    /// The prompt after saving an edit.
+    pub fn edited(path: PathBuf, compressed: bool) -> Self {
+        Self {
+            ask_addons: true,
+            compressed,
+            ..Self::new(path)
         }
     }
 
@@ -76,11 +96,10 @@ impl ShareState {
         let pick = pick_for(opts.target_mb);
         let stage = Stage::Working(start_job(&path, &opts));
         Self {
-            path,
             stage,
             opts,
             pick,
-            facts: None,
+            ..Self::new(path)
         }
     }
 
@@ -258,6 +277,8 @@ struct Actions {
     want_close: bool,
     retry: bool,
     scrim: bool,
+    /// An add-on's button was pressed for this clip.
+    press: Option<Home>,
 }
 
 fn dialog(st: &mut ShareState, ctx: &egui::Context) -> Actions {
@@ -271,8 +292,10 @@ fn dialog(st: &mut ShareState, ctx: &egui::Context) -> Actions {
         }
     ) {
         560.0
-    } else {
+    } else if st.offers.is_empty() {
         440.0
+    } else {
+        520.0
     };
     act.scrim = sheet::modal(ctx, "share-dialog", width, |ui| {
         let (heading, name) = match &st.stage {
@@ -309,13 +332,26 @@ fn dialog(st: &mut ShareState, ctx: &egui::Context) -> Actions {
                 if !choosing {
                     widgets::secondary(ui, "Do you want to share it?");
                     ui.add_space(10.0);
-                    ui.horizontal(|ui| {
-                        ui.spacing_mut().item_spacing.x = 8.0;
-                        if widgets::primary_button(ui, Some(icon::COPY), "Copy file").clicked() {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing = egui::vec2(8.0, 8.0);
+                        for h in &st.offers {
+                            if widgets::primary_button(ui, Some(icon::SHARE), &h.button.label)
+                                .clicked()
+                            {
+                                act.press = Some(h.clone());
+                            }
+                        }
+                        let copy = if st.offers.is_empty() {
+                            widgets::primary_button(ui, Some(icon::COPY), "Copy file")
+                        } else {
+                            widgets::quiet_button(ui, Some(icon::COPY), "Copy file")
+                        };
+                        if copy.clicked() {
                             act.copy_path = Some(st.path.clone());
                         }
-                        if widgets::quiet_button(ui, Some(icon::SHARE), "Compress for Discord")
-                            .clicked()
+                        if !st.compressed
+                            && widgets::quiet_button(ui, Some(icon::SHARE), "Compress for Discord")
+                                .clicked()
                         {
                             act.set_choosing = Some(true);
                         }
@@ -454,7 +490,24 @@ pub fn show(app: &mut ScApp, ctx: &egui::Context) {
         st.stage = n;
     }
 
+    if st.ask_addons {
+        st.ask_addons = false;
+        app.settings.addon.refresh();
+        let clips = gallery::library_dirs(app);
+        st.asking = Some(app.settings.addon.ask_edited(clips, ctx));
+    }
+    if let Some(rx) = &st.asking {
+        st.offers.extend(rx.try_iter());
+    }
+
     let act = dialog(&mut st, ctx);
+    if let Some(h) = act.press {
+        let clips = gallery::library_dirs(app);
+        app.settings
+            .addon
+            .press(&h, Some(st.path.clone()), &[], clips, ctx);
+        return;
+    }
     if let Some(path) = act.copy_path {
         copy(app, &path);
     }
@@ -526,8 +579,34 @@ mod tests {
             seen.scrim |= a.scrim;
             seen.copy_path = seen.copy_path.take().or(a.copy_path);
             seen.set_choosing = seen.set_choosing.or(a.set_choosing);
+            seen.press = seen.press.take().or(a.press);
         });
         seen
+    }
+
+    #[test]
+    fn after_an_edit_add_ons_can_offer_and_compressed_clips_are_not_compressed_again() {
+        let vault = Home {
+            addon: "share".into(),
+            exe: "sc-share.exe".into(),
+            button: sc_core::store::Button {
+                id: "vault".into(),
+                label: "Send to vault".into(),
+                place: "edited".into(),
+                ..Default::default()
+            },
+        };
+        let mut h = Harness::new().sized(1100.0, 800.0);
+        let mut st = ShareState::edited(PathBuf::from("clip.mp4"), false);
+        st.offers.push(vault.clone());
+        two_frames(&mut h, &mut st);
+        assert!(h.has("Compress for Discord") && h.has("Copy file"));
+        assert_eq!(click(&mut h, &mut st, "Send to vault").press, Some(vault));
+
+        let mut st = ShareState::edited(PathBuf::from("clip-10mb.mp4"), true);
+        two_frames(&mut h, &mut st);
+        assert!(h.has("Copy file"));
+        assert!(!h.has("Compress for Discord") && !h.has("Send to vault"));
     }
 
     #[test]

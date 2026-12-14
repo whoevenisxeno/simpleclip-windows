@@ -9,6 +9,7 @@ use super::thumbs::Source;
 use super::{background, file_label, take, App, Slot, Tab};
 use crate::look::theme::{self, icon, pal_ui};
 use crate::look::widgets::{self, button_if, primary_button, quiet_button, small, Tone};
+use crate::media;
 use crate::safe;
 use crate::vault::Client;
 use eframe::egui::{self, FontId};
@@ -467,6 +468,13 @@ pub fn sheet(app: &mut App, ctx: &egui::Context) {
         })
         .cloned()
         .collect();
+    // Clips that are compressed already are not offered it again.
+    let library = media::Library::load_cached(&mut app.local_tags);
+    let squeezable: Vec<PathBuf> = clips
+        .iter()
+        .filter(|f| !media::already_compressed(f, library))
+        .cloned()
+        .collect();
     let form = std::cell::RefCell::new(form);
     let mut pick = None;
     let mut footer_pick = None;
@@ -523,7 +531,7 @@ pub fn sheet(app: &mut App, ctx: &egui::Context) {
                 if let Some(problem) = &form.problem {
                     small(ui, format!("Couldn't list the folders: {problem}"));
                 }
-                if !clips.is_empty() {
+                if !squeezable.is_empty() {
                     label(ui, "Size");
                     egui::Frame::none()
                         .fill(p.bg)
@@ -533,7 +541,11 @@ pub fn sheet(app: &mut App, ctx: &egui::Context) {
                         .show(ui, |ui| {
                             ui.set_width(ui.available_width());
                             ui.spacing_mut().item_spacing.y = 6.0;
-                            compress_row(app, ui, &mut form.compress, &clips);
+                            compress_row(app, ui, &mut form.compress, &squeezable);
+                            let done = clips.len() - squeezable.len();
+                            if done > 0 {
+                                small(ui, format!("{done} already compressed, sent as they are."));
+                            }
                         });
                 }
                 ui.add_space(12.0);

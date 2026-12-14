@@ -56,6 +56,18 @@ fn button(request: inbox::Request, hosted: bool) {
     println!("{answer}");
 }
 
+/// SimpleClip asks this after a clip is edited: is there a vault to offer?
+fn offer() {
+    let settings = data::load();
+    let connected = settings.terms >= data::TERMS && settings.vault.is_some();
+    let answer = if connected {
+        serde_json::json!({ "offer": true })
+    } else {
+        serde_json::json!({})
+    };
+    println!("{answer}");
+}
+
 /// SimpleClip calls this before deleting the add-on.
 fn uninstall() {
     if let Some(port) = data::load().mapped_port {
@@ -67,7 +79,7 @@ fn uninstall() {
 fn main() {
     let mut args = std::env::args_os().skip(1);
     let mut request = inbox::Request::default();
-    let (mut parent, mut hosted) = (None, false);
+    let (mut parent, mut hosted, mut ask) = (None, false, false);
     while let Some(arg) = args.next() {
         match arg.to_str() {
             Some("--uninstall") => return uninstall(),
@@ -82,11 +94,15 @@ fn main() {
             // SimpleClip 7.7.0 and later: show ourselves inside its window.
             Some("--host") => parent = args.next().and_then(|a| a.to_str()?.parse::<isize>().ok()),
             Some("--hosted") => hosted = true,
+            Some("--ask") => ask = true,
             Some("--set") => {
                 args.next();
             }
             _ => {}
         }
+    }
+    if ask {
+        return offer();
     }
     if parent.is_none() && !request.action.is_empty() {
         return button(request, hosted);

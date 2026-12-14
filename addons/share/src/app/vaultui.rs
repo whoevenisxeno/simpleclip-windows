@@ -935,12 +935,13 @@ impl App {
                 .file_name()
                 .and_then(|n| n.to_str())
                 .is_some_and(safe::is_clip_name);
+            let squeeze = clip && !media::already_compressed(&file, &library);
             self.vault.queue(Task::Upload {
                 name,
                 file,
                 folder,
                 meta,
-                shrink: how.filter(|_| clip),
+                shrink: how.filter(|_| squeeze),
                 ahead: None,
                 make,
             });

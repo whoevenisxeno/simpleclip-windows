@@ -72,7 +72,7 @@ fn header(app: &ScApp, ui: &mut Ui, paused: bool, waiting: bool) {
             .color(p.text),
         );
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            if !paused && !app.cfg.hotkeys.save.is_empty() {
+            if !app.cfg.hotkeys.save.is_empty() {
                 ui.label(
                     RichText::new("saves from any game")
                         .size(13.0)
@@ -470,7 +470,12 @@ fn hero(app: &mut ScApp, ui: &mut Ui, s: &StatusReport, paused: bool) {
                     .font(FontId::new(22.0, theme::semibold()))
                     .color(p.text),
             );
-            let line = if paused {
+            let line = if paused && ready > 0 {
+                format!(
+                    "Nothing new is being kept, but the {ready} seconds from before you paused \
+can still be saved."
+                )
+            } else if paused {
                 "Nothing new is being kept. Resume to go on.".to_string()
             } else if s.waiting {
                 "Recording starts by itself when a game opens.".to_string()
@@ -787,7 +792,7 @@ pub fn addon_replies(app: &mut ScApp) {
         Reply::Open(_) => app.toast("That clip is no longer there", ToastKind::Warn),
         Reply::Toast(t) => app.toast(t, ToastKind::Ok),
         Reply::Error(e) => app.toast(e, ToastKind::Warn),
-        Reply::Quiet => {}
+        Reply::Quiet | Reply::Offer => {}
     }
 }
 

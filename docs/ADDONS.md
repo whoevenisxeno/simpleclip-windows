@@ -38,6 +38,7 @@ older app. Set `min_app` when you really need something newer.
 | `clips` | a floating button in Clips | 7.1.0 |
 | `clip` | a button on a clip | 7.2.0 |
 | `sidebar` | an entry under Clips, with a page of your own | 7.7.0 |
+| `edited` | a button on the prompt after a clip is edited | 8.8.0 |
 
 Plus:
 
@@ -66,6 +67,11 @@ Print one line of JSON and exit: `{"toast":"text"}`, `{"error":"text"}`,
 
 SimpleClip reads your output until it closes. If you start another process that
 stays running, first stop it inheriting your output handle, or the button hangs.
+
+An `edited` button is only shown if you want it. After an edit, SimpleClip runs
+your program with `--button <id> --ask`: print `{"offer":true}` to show it, or
+`{}` not to. Answer within 5 seconds and don't open anything. When it is pressed
+it runs like a `clip` button.
 
 ## What SimpleClip tells you
 

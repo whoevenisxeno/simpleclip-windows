@@ -272,6 +272,29 @@ pub fn popup(title: &str, line: &str) -> bool {
 }
 
 /// The description, bookmarks, game and date of one of your clips.
+/// Whether compressing again would only cost picture: SimpleClip marked it as
+/// compressed, or its name ends in a size such as `-10mb` or `-25mb-2`.
+pub fn already_compressed(file: &Path, library: &Library) -> bool {
+    if library
+        .clips
+        .get(file.to_string_lossy().as_ref())
+        .is_some_and(|m| m.compressed)
+    {
+        return true;
+    }
+    let Some(stem) = file.file_stem().and_then(|s| s.to_str()) else {
+        return false;
+    };
+    let number = |p: &str| !p.is_empty() && p.chars().all(|c| c.is_ascii_digit());
+    let size = |p: &str| p.strip_suffix("mb").is_some_and(number);
+    let parts: Vec<&str> = stem.split('-').collect();
+    match parts.as_slice() {
+        [.., last] if size(last) => true,
+        [.., before, last] => size(before) && number(last),
+        _ => false,
+    }
+}
+
 pub fn meta_of(file: &Path, library: &Library) -> Meta {
     let name = file
         .file_name()
@@ -425,6 +448,19 @@ pub fn time_label(t: SystemTime) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn compressed_clips_are_known_by_their_mark_or_their_name() {
+        let marked = Library::parse(r#"{"clips":{"V/a.mp4":{"compressed":true}}}"#);
+        let is = |name: &str| already_compressed(Path::new(name), &marked);
+        assert!(is("V/a.mp4"));
+        assert!(is("V/sc-game-20261019-10mb.mp4"));
+        assert!(is("V/sc-game-20261019-trim-25mb-2.mp4"));
+        assert!(!is("V/sc-game-20261019.mp4"));
+        assert!(!is("V/sc-game-20261019-trim.mp4"));
+        assert!(!is("V/my-2-clips.mp4"));
+        assert!(!is("V/mb.mp4"));
+    }
 
     #[test]
     fn games_are_named_as_simpleclip_names_them() {
