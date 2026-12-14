@@ -106,6 +106,9 @@ impl Daemon {
     pub fn save_clip(&self, last_secs: Option<u32>) -> Result<(PathBuf, f64), String> {
         #[cfg(any(target_os = "linux", windows))]
         {
+            if self.capture_state() == CaptureState::Paused {
+                return Err("buffering is paused".into());
+            }
             let guard = self.pipeline.lock().unwrap();
             let p = guard.as_ref().ok_or("capture is not running")?;
             let cfg = self.config.read().unwrap();
@@ -196,6 +199,10 @@ impl Daemon {
                 } else {
                     CaptureState::Active
                 });
+                #[cfg(windows)]
+                if paused {
+                    crate::notify::buffering_paused(&self.config.read().unwrap());
+                }
             }
         }
         #[cfg(not(any(target_os = "linux", windows)))]

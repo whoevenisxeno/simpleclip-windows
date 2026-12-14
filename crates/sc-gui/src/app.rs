@@ -778,7 +778,9 @@ impl ScApp {
                 };
                 let fill = s.buffer_fill.clamp(0.0, 1.0);
                 let ready = (fill * s.buffer_secs as f32).round() as u32;
-                let sub = if fill >= 0.995 {
+                let sub = if s.state == Paused {
+                    "Clipping is off".to_string()
+                } else if fill >= 0.995 {
                     format!("{} s ready", s.buffer_secs)
                 } else {
                     format!("{ready} of {} s ready", s.buffer_secs)

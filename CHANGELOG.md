@@ -2,6 +2,12 @@
 
 Versions: a big update raises the first number, a minor update the middle one, and a bug fix the last one.
 
+## 8.9.0
+
+### Changed
+- Pausing buffering turns clipping off. What was held is dropped, and the save keys, the tray and the app cannot save until you resume.
+- A new orange pause icon: on a "Buffering paused" card, shown when you pause and when you try to clip while paused, and in the tray while paused.
+
 ## 8.8.0
 
 ### Added

@@ -72,7 +72,7 @@ fn header(app: &ScApp, ui: &mut Ui, paused: bool, waiting: bool) {
             .color(p.text),
         );
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            if !app.cfg.hotkeys.save.is_empty() {
+            if !paused && !app.cfg.hotkeys.save.is_empty() {
                 ui.label(
                     RichText::new("saves from any game")
                         .size(13.0)
@@ -470,13 +470,8 @@ fn hero(app: &mut ScApp, ui: &mut Ui, s: &StatusReport, paused: bool) {
                     .font(FontId::new(22.0, theme::semibold()))
                     .color(p.text),
             );
-            let line = if paused && ready > 0 {
-                format!(
-                    "Nothing new is being kept, but the {ready} seconds from before you paused \
-can still be saved."
-                )
-            } else if paused {
-                "Nothing new is being kept. Resume to go on.".to_string()
+            let line = if paused {
+                "Nothing is being recorded, and no clips can be saved until you resume.".to_string()
             } else if s.waiting {
                 "Recording starts by itself when a game opens.".to_string()
             } else if ready >= s.buffer_secs {
@@ -489,8 +484,9 @@ can still be saved."
             ui.horizontal_wrapped(|ui| {
                 ui.spacing_mut().item_spacing = vec2(10.0, 10.0);
                 use widgets::Tone;
-                if widgets::sized_button(ui, Tone::Primary, Some(icon::SAVE), "Save clip", 46.0)
-                    .clicked()
+                if !paused
+                    && widgets::sized_button(ui, Tone::Primary, Some(icon::SAVE), "Save clip", 46.0)
+                        .clicked()
                 {
                     send(app, Request::Save { last_secs: None });
                 }

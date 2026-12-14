@@ -29,6 +29,7 @@ pub enum Kind {
     Saved,
     Error,
     Info,
+    Paused,
 }
 
 #[derive(Clone)]
@@ -391,7 +392,7 @@ unsafe fn paint_card(popup: &Popup, look: &Look, s: f32, width: i32, height: i32
 }
 
 /// The logo where the badge goes: a tick once something was saved, a cross
-/// when it was not.
+/// when it was not, pause bars while buffering is paused.
 fn draw_mark(card: &mut [u8], popup: &Popup, look: &Look, s: f32, width: i32, height: i32) {
     let size = ((BADGE + 6.0) * s) as i32;
     let badge = (BADGE * s) as i32;
@@ -405,6 +406,7 @@ fn draw_mark(card: &mut [u8], popup: &Popup, look: &Look, s: f32, width: i32, he
         Kind::Saved => logo::Glyph::Tick,
         Kind::Error => logo::Glyph::Cross,
         Kind::Info => logo::Glyph::Letters,
+        Kind::Paused => logo::Glyph::Pause,
     };
     let colors = logo::for_glyph(glyph, logo::themed(look.accent, look.dark));
     let mark = match glyph {
@@ -601,7 +603,18 @@ mod card_pictures {
             lines: vec!["The disk is full.".into()],
             ..saved.clone()
         };
-        for (name, popup) in [("detailed", saved), ("minimal", line), ("failed", failed)] {
+        let paused = Popup {
+            kind: Kind::Paused,
+            title: "Buffering paused".into(),
+            lines: vec!["No clips until you resume.".into()],
+            ..saved.clone()
+        };
+        for (name, popup) in [
+            ("detailed", saved),
+            ("minimal", line),
+            ("failed", failed),
+            ("paused", paused),
+        ] {
             let (w, h) = size_of(&popup, 1.0);
             let mut card = unsafe { paint_card(&popup, &look, 1.0, w, h) };
             draw_mark(&mut card, &popup, &look, 1.0, w, h);

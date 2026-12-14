@@ -123,21 +123,25 @@ pub fn shared_art(accent: [u8; 3]) -> &'static str {
 }
 
 /// What the front frame carries. The tick and the cross say how something
-/// went, with the same two frames fading behind them.
+/// went and the bars that buffering is paused, with the same two frames
+/// fading behind them.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum Glyph {
     #[default]
     Letters,
     Tick,
     Cross,
+    Pause,
 }
 
-/// The colours a glyph is drawn in: mint when it worked, red when it did not.
+/// The colours a glyph is drawn in: mint when it worked, red when it did not,
+/// amber while paused.
 pub fn for_glyph(glyph: Glyph, c: Colors) -> Colors {
     match glyph {
         Glyph::Letters => c,
         Glyph::Tick => saved(c),
         Glyph::Cross => failed(c),
+        Glyph::Pause => held(c),
     }
 }
 
@@ -145,6 +149,15 @@ pub fn failed(mut c: Colors) -> Colors {
     c.front = [0xff, 0x4d, 0x55];
     c.mid = [0xb0, 0x35, 0x3c];
     c.back = [0x6a, 0x21, 0x26];
+    c.s = INK;
+    c.c = INK;
+    c
+}
+
+pub fn held(mut c: Colors) -> Colors {
+    c.front = [0xff, 0xae, 0x1f];
+    c.mid = [0xb3, 0x78, 0x14];
+    c.back = [0x6c, 0x48, 0x0c];
     c.s = INK;
     c.c = INK;
     c
@@ -273,6 +286,7 @@ fn ink(glyph: Glyph, c: &Colors, p: (f32, f32), stroke: f32) -> Option<[u8; 3]> 
         }
         Glyph::Tick => &[((29.0, 51.0), (45.0, 67.0)), ((45.0, 67.0), (76.0, 34.0))],
         Glyph::Cross => &[((35.0, 33.0), (69.0, 67.0)), ((69.0, 33.0), (35.0, 67.0))],
+        Glyph::Pause => &[((41.0, 35.0), (41.0, 65.0)), ((63.0, 35.0), (63.0, 65.0))],
     };
     // A single sign reads better a little heavier than the two letters.
     lines
@@ -318,7 +332,7 @@ pub fn render(px: u32, colors: &Colors) -> Vec<u8> {
     draw(px, shape(px), colors, Glyph::Letters)
 }
 
-/// The mark carrying a tick or a cross.
+/// The mark carrying a tick, a cross or the pause bars.
 pub fn render_glyph(px: u32, colors: &Colors, glyph: Glyph) -> Vec<u8> {
     draw(px, shape(px), colors, glyph)
 }
@@ -395,7 +409,7 @@ mod tests {
 
     #[test]
     fn a_tick_and_a_cross_keep_both_frames_behind_them() {
-        for glyph in [Glyph::Tick, Glyph::Cross] {
+        for glyph in [Glyph::Tick, Glyph::Cross, Glyph::Pause] {
             let c = for_glyph(glyph, themed(BLUE, true));
             let img = render_glyph(24, &c, glyph);
             let seen = |want: [u8; 3]| img.chunks(4).any(|p| p[3] == 255 && p[..3] == want);

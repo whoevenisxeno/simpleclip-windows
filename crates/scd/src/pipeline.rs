@@ -585,8 +585,19 @@ impl Pipeline {
         self.sync_ns.store(ms as i64 * 1_000_000, Ordering::Relaxed);
     }
 
+    /// Pausing drops what was held: nothing from before it can be clipped.
     pub fn set_paused(&self, paused: bool) {
         self.change_gate(|g| g.paused.store(paused, Ordering::Relaxed));
+        if paused {
+            self.clear_rings();
+        }
+    }
+
+    fn clear_rings(&self) {
+        self.video_ring.lock().unwrap().clear();
+        for t in &self.audio_tracks {
+            t.ring.lock().unwrap().clear();
+        }
     }
 
     /// Rests the recorder while no game is open. What it already holds stays
@@ -602,10 +613,7 @@ impl Pipeline {
             let next = self.gate.copy();
             change(&next);
             if !next.closed() {
-                self.video_ring.lock().unwrap().clear();
-                for t in &self.audio_tracks {
-                    t.ring.lock().unwrap().clear();
-                }
+                self.clear_rings();
                 self.gate.run.fetch_add(1, Ordering::Relaxed);
             }
         }

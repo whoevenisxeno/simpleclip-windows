@@ -299,14 +299,10 @@ fn run_action(daemon: &Daemon, action: sc_core::config::HotkeyAction, secs: u32)
         TogglePause => {
             let paused = daemon.capture_state() != CaptureState::Paused;
             daemon.set_paused(paused);
-            notify(
-                "SimpleClip",
-                if paused {
-                    "Recording paused. What it was holding can still be saved."
-                } else {
-                    "Recording resumed"
-                },
-            );
+            // Pausing shows its own card.
+            if !paused {
+                notify("SimpleClip", "Recording resumed");
+            }
         }
         OpenApp => open_gui(),
         OpenFolder => open_folder(&daemon.config.read().unwrap().save.resolve_dir()),
@@ -336,6 +332,10 @@ fn mask_alt() {
 }
 
 fn save_from_hotkey(daemon: &Daemon, last_secs: Option<u32>) {
+    if daemon.capture_state() == CaptureState::Paused {
+        crate::notify::buffering_paused(&daemon.config.read().unwrap());
+        return;
+    }
     if let Err(e) = daemon.save_clip(last_secs) {
         tracing::warn!(error = %e, "hotkey save failed");
         notify("SimpleClip", &format!("Couldn't save clip: {e}"));
@@ -537,13 +537,18 @@ pub fn set_autostart(on: bool) {
 }
 
 /// Drawn on the spot so that it carries the current accent.
-fn tray_icon_image(accent: [u8; 3], active: bool) -> tray_icon::Icon {
+fn tray_icon_image(accent: [u8; 3], paused: bool, waiting: bool) -> tray_icon::Icon {
     const N: u32 = 32;
-    let mut colors = logo::system(accent);
-    if !active {
-        colors = logo::paused(colors);
-    }
-    tray_icon::Icon::from_rgba(logo::render(N, &colors), N, N).expect("valid icon")
+    let colors = logo::system(accent);
+    let pixels = if paused {
+        let glyph = logo::Glyph::Pause;
+        logo::render_glyph(N, &logo::for_glyph(glyph, colors), glyph)
+    } else if waiting {
+        logo::render(N, &logo::paused(colors))
+    } else {
+        logo::render(N, &colors)
+    };
+    tray_icon::Icon::from_rgba(pixels, N, N).expect("valid icon")
 }
 
 fn accent_of(daemon: &Daemon) -> [u8; 3] {
@@ -635,7 +640,7 @@ pub fn run_tray(daemon: Daemon) {
         .with_menu(Box::new(menu))
         .with_menu_on_left_click(false)
         .with_tooltip("SimpleClip - buffering")
-        .with_icon(tray_icon_image(accent_of(&daemon), true))
+        .with_icon(tray_icon_image(accent_of(&daemon), false, false))
         .build()
         .expect("tray icon");
 
@@ -707,7 +712,7 @@ pub fn run_tray(daemon: Daemon) {
             shown_paused = paused;
             shown_waiting = waiting;
             shown_accent = accent;
-            let _ = tray.set_icon(Some(tray_icon_image(accent, !paused && !waiting)));
+            let _ = tray.set_icon(Some(tray_icon_image(accent, paused, waiting)));
             let _ = tray.set_tooltip(Some(if paused {
                 "SimpleClip - paused"
             } else if waiting {

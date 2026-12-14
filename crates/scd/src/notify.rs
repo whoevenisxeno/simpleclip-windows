@@ -79,6 +79,23 @@ pub fn clip_saved(c: &SavedClip, cfg: &Config) {
     }
 }
 
+/// Shown on pausing, and again for a clip asked for while paused.
+#[cfg(windows)]
+pub fn buffering_paused(cfg: &Config) {
+    crate::popup::configure(&cfg.general);
+    let minimal = cfg.general.popup_style == sc_core::config::PopupStyle::Minimal;
+    crate::popup::show(crate::popup::Popup {
+        kind: crate::popup::Kind::Paused,
+        compact: minimal,
+        title: "Buffering paused".into(),
+        lines: if minimal {
+            Vec::new()
+        } else {
+            vec!["No clips until you resume.".into()]
+        },
+    });
+}
+
 #[cfg(windows)]
 pub fn screenshot_saved(path: &Path, width: u32, height: u32, cfg: &Config) {
     if cfg.general.notify {
