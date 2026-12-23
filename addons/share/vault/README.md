@@ -4,6 +4,9 @@ A private clip folder on your own server. Friends add it in Clip sharing and
 use it like a folder of their own: make folders, upload, download, rename and
 delete.
 
+It can also show the clips on a [web page](#watch-in-a-browser), so people can watch
+them without installing anything.
+
 It is one Python file with no packages to install (Python 3.9 or newer, Linux).
 `deploy.sh` runs the vault shut in, seeing only its own folder, where the
 system supports it (systemd 257 or newer); see [SECURITY.md](../SECURITY.md).
@@ -30,6 +33,29 @@ Read [../SECURITY.md](../SECURITY.md) before you give anyone a key.
 | `admin` | change anything | full (their own only) |
 
 A member cannot delete or rename a folder that holds someone else's clips.
+
+## Watch in a browser (off by default)
+
+The vault's own address can open a web page that looks like SimpleClip. People
+sign in with their vault key and see what it lets them see: Shared, their own
+folder and other files. They can search, group by date, game, folder, person or
+bookmark, watch, download and copy a link to a clip. It can't change anything.
+
+```sh
+$V web-page on      # or deploy with --web
+$V web-page off
+```
+
+No restart is needed. A copied link opens only for someone with a key.
+"Stay signed in" lasts 30 days, otherwise 12 hours or until the browser closes.
+`new-key` and `remove-user` end that person's sign-ins at once.
+
+Clips play as they are, so it depends on the browser: H.264 works everywhere,
+HEVC and AV1 not on every device. When a browser can't play one it says so and
+offers the download.
+
+The page is built into `server.py`. Its sources are in `web/`. After changing
+them, run `python web/build.py`.
 
 ## Other kinds of files (off by default)
 

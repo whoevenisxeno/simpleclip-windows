@@ -1,6 +1,7 @@
 """python -m unittest -v test_server   (from this folder)"""
 
 import contextlib
+import gzip
 import hashlib
 import http.client
 import io
@@ -91,6 +92,140 @@ class VaultTest(unittest.TestCase):
         status, data = self.call("bob", "GET", "/v1/file?path=shared/ace.mp4")
         self.assertEqual((status, data), (200, CLIP))
         self.assertEqual(self.call("ann", "GET", "/v1/info")[1]["used"], 2 * len(CLIP))
+
+    # -- the web page
+
+    def web(self, method, path, body=None, cookie=None, **headers):
+        """As a browser: no key in a header, and the whole answer back."""
+        conn = http.client.HTTPConnection(*self.http.server_address, timeout=10)
+        head = {"Cookie": cookie} if cookie else {}
+        if body is not None:
+            head["Content-Type"] = "application/json"
+        conn.request(method, path, body=None if body is None else json.dumps(body),
+                     headers={**head, **{k.replace("_", "-"): v for k, v in headers.items()}})
+        res = conn.getresponse()
+        data = res.read()
+        conn.close()
+        return res.status, res.headers, data
+
+    def sign_in(self, who, **headers):
+        self.config(web_page=True)
+        key = server.make_key("https://vault.example.com", self.keys[who])
+        status, got, _ = self.web("POST", "/v1/web/login", {"key": f" {key}\n"}, **headers)
+        self.assertEqual(status, 200)
+        return got["Set-Cookie"]
+
+    def test_the_web_page_is_off_until_the_owner_turns_it_on(self):
+        self.assertEqual(self.web("GET", "/")[0], 401)
+        self.assertEqual(self.web("POST", "/v1/web/login", {"key": self.keys["ann"]})[0], 401)
+        self.run_cli("web-page", "on")
+        status, headers, body = self.web("GET", "/")
+        self.assertEqual((status, headers["Content-Type"]), (200, "text/html; charset=utf-8"))
+        self.assertIn(b"SimpleClip", body)
+        self.assertIn("default-src 'none'", headers["Content-Security-Policy"])
+        self.assertNotIn("unsafe", headers["Content-Security-Policy"])
+        zipped = self.web("GET", "/", Accept_Encoding="gzip")
+        self.assertEqual(gzip.decompress(zipped[2]), body)
+        self.assertEqual(self.web("GET", "/", If_None_Match=headers["ETag"])[0], 304)
+        self.assertEqual(self.web("GET", "/config.json")[0], 404)
+        self.assertEqual(self.web("GET", "/../users.json")[0], 404)
+        self.run_cli("web-page", "off")
+        self.assertEqual(self.web("GET", "/")[0], 401)
+
+    def test_the_packed_web_page_matches_its_sources(self):
+        folder = Path(server.__file__).parent / "web"
+        self.assertTrue(server.WEB)
+        for name, (_, packed) in server.WEB.items():
+            source = (folder / name[1:]).read_bytes()
+            if not name.endswith(".woff2"):
+                source = source.replace(b"\r\n", b"\n")
+            self.assertEqual(gzip.decompress(server.base64.b64decode(packed)), source, f"run web/build.py: {name}")
+
+    def test_a_browser_signs_in_with_a_key_and_can_only_look(self):
+        self.upload("ann", "shared", "ace.mp4")
+        self.upload("bob", "mine", "secret.mp4")
+        cookie = self.sign_in("ann")
+        self.assertIn("HttpOnly", cookie)
+        self.assertIn("SameSite=Strict", cookie)
+        self.assertNotIn(self.keys["ann"], cookie)
+        cookie = cookie.split(";")[0]
+        self.assertEqual(json.loads(self.web("GET", "/v1/info", cookie=cookie)[2])["user"], "ann")
+        listed = json.loads(self.web("GET", "/v1/all?path=shared", cookie=cookie)[2])["entries"]
+        self.assertEqual([e["path"] for e in listed], ["ace.mp4"])
+        self.assertEqual(json.loads(self.web("GET", "/v1/all?path=mine", cookie=cookie)[2])["entries"], [])
+        status, headers, data = self.web("GET", "/v1/file?path=shared/ace.mp4&view=1", cookie=cookie, Range="bytes=4-7")
+        self.assertEqual((status, data, headers["Content-Type"]), (206, b"ftyp", "video/mp4"))
+        self.assertTrue(headers["Content-Disposition"].startswith("inline"))
+        status, headers, data = self.web("GET", "/v1/file?path=shared/ace.mp4", cookie=cookie)
+        self.assertEqual((data, headers["Content-Type"]), (CLIP, "application/octet-stream"))
+        self.assertTrue(headers["Content-Disposition"].startswith("attachment"))
+        for method, path in (("POST", "/v1/delete"), ("POST", "/v1/mkdir"), ("POST", "/v1/upload"), ("POST", "/v1/settings"),
+                             ("PUT", "/v1/sharing"), ("PUT", "/v1/thumb?path=shared/ace.mp4"), ("GET", "/v1/sharing")):
+            body = None if method == "GET" else {"path": "shared/ace.mp4"}
+            self.assertEqual(self.web(method, path, body, cookie)[0], 403, path)
+        self.assertEqual(self.names("ann", "shared"), ["ace.mp4"])
+
+    def test_other_files_are_never_shown_in_the_browser(self):
+        self.config(other_files=True)
+        self.upload("ann", "shared", "page.html", b"<script>alert(1)</script>")
+        cookie = self.sign_in("ann").split(";")[0]
+        _, headers, _ = self.web("GET", "/v1/file?path=shared/page.html&view=1", cookie=cookie)
+        self.assertEqual(headers["Content-Type"], "application/octet-stream")
+        self.assertTrue(headers["Content-Disposition"].startswith("attachment"))
+
+    def test_a_sign_in_ends_with_the_key_the_sign_out_or_the_time(self):
+        def works(cookie):
+            return self.web("GET", "/v1/info", cookie=cookie)[0] == 200
+
+        one, two, three = (self.sign_in("ann").split(";")[0] for _ in range(3))
+        self.assertNotIn(one.split("=")[1], self.vault.sessions_path.read_text())
+        # A restart keeps people signed in.
+        again = server.Vault(self.root)
+        self.assertEqual(again.session_user(two.split("=")[1])["name"], "ann")
+        again.db.close()
+        self.assertEqual(self.web("POST", "/v1/web/logout", {}, one)[0], 200)
+        self.assertEqual([works(one), works(two), works(three)], [False, True, True])
+        self.vault.sessions[server.token_hash(two.split("=")[1])]["ends"] = 1
+        self.assertEqual([works(two), works(three)], [False, True])
+        self.run_cli("new-key", "ann")
+        self.assertFalse(works(three))
+        bob = self.sign_in("bob").split(";")[0]
+        self.assertTrue(works(bob))
+        self.run_cli("web-page", "off")
+        self.assertFalse(works(bob))
+        for _ in range(server.MAX_SESSIONS + 5):
+            self.vault.open_session(self.vault.login(self.keys["bob"]), True)
+        self.assertEqual(sum(s["user"] == "bob" for s in self.vault.sessions.values()), server.MAX_SESSIONS)
+
+    def test_signing_in_is_guarded(self):
+        cookie = self.sign_in("ann", X_Forwarded_Proto="https")
+        self.assertTrue(cookie.startswith("__Host-scvault="))
+        self.assertIn("; Secure", cookie)
+        # Plain HTTP through a tunnel: the page moves to HTTPS, a key is refused.
+        status, headers, _ = self.web("GET", "/", X_Forwarded_Proto="http", Host="vault.example.com")
+        self.assertEqual((status, headers["Location"]), (308, "https://vault.example.com/"))
+        self.assertEqual(self.web("POST", "/v1/web/login", {"key": self.keys["ann"]}, X_Forwarded_Proto="http")[0], 403)
+        # The kinds another site could send without asking first.
+        self.assertEqual(self.web("POST", "/v1/web/login", {"key": self.keys["ann"]}, Content_Type="text/plain")[0], 415)
+        # Opening the page without a sign-in is not a guess. A wrong key is.
+        for _ in range(server.FAIL_LIMIT + 3):
+            self.assertEqual(self.web("GET", "/v1/info")[0], 401)
+        for bad in ("SCV1-nonsense", "SCV1-" + "A" * 3000, 5, None, "", *["guess"] * server.FAIL_LIMIT):
+            last = self.web("POST", "/v1/web/login", {"key": bad})[0]
+        self.assertEqual(last, 429)
+
+    def test_clip_length_comes_from_the_header(self):
+        def box(kind, body):
+            return (len(body) + 8).to_bytes(4, "big") + kind + body
+
+        old = box(b"mvhd", bytes(12) + (1000).to_bytes(4, "big") + (33500).to_bytes(4, "big") + bytes(80))
+        new = box(b"mvhd", b"\1" + bytes(19) + (600).to_bytes(4, "big") + (7200).to_bytes(8, "big") + bytes(80))
+        path = self.root / "x.mp4"
+        for data, seconds in ((box(b"ftyp", b"mp42") + box(b"moov", old), 33.5),
+                              (box(b"ftyp", b"mp42") + box(b"mdat", bytes(999)) + box(b"moov", new), 12.0),
+                              (CLIP, None), (b"", None), (b"\0" * 64, None), (box(b"moov", old)[:30], None)):
+            path.write_bytes(data)
+            self.assertEqual(server.clip_seconds(path), seconds)
 
     def test_wrong_keys_are_refused_and_slowed(self):
         statuses = [self.call("nobody", "GET", "/v1/info")[0] for _ in range(server.FAIL_LIMIT + 2)]

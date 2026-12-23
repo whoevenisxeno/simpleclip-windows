@@ -1,0 +1,69 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="color-scheme" content="dark">
+<meta name="theme-color" content="#000000">
+<meta name="robots" content="noindex, nofollow">
+<title>SimpleClip vault</title>
+<link rel="icon" href="/icon.svg" type="image/svg+xml">
+<link rel="preload" href="/geist-600.woff2" as="font" type="font/woff2" crossorigin>
+<link rel="stylesheet" href="/app.css">
+<script src="/app.js" defer></script>
+</head>
+<body>
+<svg hidden>
+  <symbol id="i-clips" viewBox="0 0 24 24"><rect x="3" y="6" width="13" height="12" rx="2.5"/><path d="m16 10.5 5-2.5v8l-5-2.5"/></symbol>
+  <symbol id="i-person" viewBox="0 0 24 24"><circle cx="12" cy="8" r="4"/><path d="M4.5 20c1-4 4-5.5 7.5-5.5s6.5 1.5 7.5 5.5"/></symbol>
+  <symbol id="i-files" viewBox="0 0 24 24"><path d="M6 3h8l5 5v12a1 1 0 0 1-1 1H6a1 1 0 0 1-1-1V4a1 1 0 0 1 1-1z"/><path d="M14 3v5h5"/></symbol>
+  <symbol id="i-search" viewBox="0 0 24 24"><circle cx="11" cy="11" r="6.5"/><path d="m16 16 4.5 4.5"/></symbol>
+  <symbol id="i-refresh" viewBox="0 0 24 24"><path d="M20 12a8 8 0 1 1-2.5-5.8"/><path d="M20 3.5V8h-4.5"/></symbol>
+  <symbol id="i-download" viewBox="0 0 24 24"><path d="M12 4v11m-4.5-4.5L12 15l4.5-4.5M5 20h14"/></symbol>
+  <symbol id="i-link" viewBox="0 0 24 24"><path d="M10 14a4 4 0 0 0 5.7 0l3-3A4 4 0 0 0 13 5.3l-1 1M14 10a4 4 0 0 0-5.7 0l-3 3a4 4 0 0 0 5.7 5.7l1-1"/></symbol>
+  <symbol id="i-play" viewBox="0 0 24 24"><path d="M8 5.5v13l10.5-6.5z" fill="currentColor"/></symbol>
+  <symbol id="i-pause" viewBox="0 0 24 24"><path d="M8.5 5.5v13M15.5 5.5v13" stroke-width="3"/></symbol>
+  <symbol id="i-sound" viewBox="0 0 24 24"><path d="M4 9.5v5h3.5L12 18.5v-13L7.5 9.5z"/><path d="M15.5 9a4.2 4.2 0 0 1 0 6M18 6.5a8 8 0 0 1 0 11"/></symbol>
+  <symbol id="i-muted" viewBox="0 0 24 24"><path d="M4 9.5v5h3.5L12 18.5v-13L7.5 9.5zM16 9.5l5 5m0-5-5 5"/></symbol>
+  <symbol id="i-full" viewBox="0 0 24 24"><path d="M4 9V4h5M20 9V4h-5M4 15v5h5M20 15v5h-5"/></symbol>
+  <symbol id="i-close" viewBox="0 0 24 24"><path d="m6 6 12 12M18 6 6 18"/></symbol>
+  <symbol id="i-left" viewBox="0 0 24 24"><path d="m14.5 5.5-6.5 6.5 6.5 6.5"/></symbol>
+  <symbol id="i-right" viewBox="0 0 24 24"><path d="m9.5 5.5 6.5 6.5-6.5 6.5"/></symbol>
+  <symbol id="i-out" viewBox="0 0 24 24"><path d="M10 4H5v16h5M9.5 12H20m-4-4 4 4-4 4"/></symbol>
+</svg>
+
+<main id="login" hidden>
+  <div class="stack door">
+    <i class="l b2"></i><i class="l b1"></i>
+    <form class="front" id="key-form">
+      <div class="brand"><img src="/icon.svg" alt="" width="44" height="44">SimpleClip</div>
+      <h1>Open the vault</h1>
+      <p class="mut">Sign in with the vault key you use in SimpleClip.</p>
+      <label class="lbl" for="key">Vault key</label>
+      <input class="field" id="key" type="password" autocomplete="current-password" spellcheck="false" autocapitalize="off" placeholder="SCV1-..." aria-describedby="key-error" required>
+      <p id="key-error" class="bad" role="alert"></p>
+      <label class="keep"><input type="checkbox" class="sw" id="keep" role="switch" checked><span>Stay signed in on this device</span></label>
+      <button class="btn pri big" id="enter">Open vault</button>
+    </form>
+  </div>
+</main>
+
+<div id="app" hidden>
+  <header class="side">
+    <a class="brand" href="#/shared"><img src="/icon.svg" alt="" width="34" height="34">SimpleClip</a>
+    <nav id="nav" aria-label="Vault"></nav>
+    <section class="status" aria-label="Space">
+      <b id="vault-name"></b>
+      <div class="meter" id="meter" aria-hidden="true"></div>
+      <span class="dim" id="space"></span>
+    </section>
+    <div class="foot"><span id="who"></span><button class="quiet" id="leave" title="Sign out"><svg class="ic"><use href="#i-out"/></svg><span>Sign out</span></button></div>
+  </header>
+  <main class="main" id="main" tabindex="-1"></main>
+</div>
+
+<dialog id="watch" aria-labelledby="watch-title"></dialog>
+<div id="toast" role="status"></div>
+<noscript>This page needs JavaScript to show your clips.</noscript>
+</body>
+</html>

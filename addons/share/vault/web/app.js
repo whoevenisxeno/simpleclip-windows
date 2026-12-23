@@ -1,0 +1,694 @@
+"use strict";
+// Everything from the vault is put on the page as text, never as HTML.
+
+const FILES = "Other files";
+const $ = (s) => document.querySelector(s);
+
+const memory = {
+  get(key, or) { try { return localStorage.getItem(`sc.${key}`) ?? or; } catch { return or; } },
+  set(key, value) { try { localStorage.setItem(`sc.${key}`, value); } catch { /* private window */ } },
+};
+
+function h(tag, props, ...kids) {
+  const el = document.createElement(tag);
+  for (const [key, value] of Object.entries(props || {})) {
+    if (value == null || value === false) continue;
+    if (key.startsWith("on")) el.addEventListener(key.slice(2), value);
+    else if (key === "class") el.className = value;
+    else el.setAttribute(key, value === true ? "" : value);
+  }
+  el.append(...kids.flat().filter((k) => k != null && k !== false && k !== ""));
+  return el;
+}
+
+function icon(name) {
+  const ns = "http://www.w3.org/2000/svg";
+  const svg = document.createElementNS(ns, "svg");
+  svg.setAttribute("class", "ic");
+  svg.setAttribute("aria-hidden", "true");
+  const use = document.createElementNS(ns, "use");
+  use.setAttribute("href", `#i-${name}`);
+  svg.append(use);
+  return svg;
+}
+
+const stack = (cls, front) => h("div", { class: `stack ${cls}` }, h("i", { class: "l b2" }), h("i", { class: "l b1" }), front);
+
+let toastTimer;
+function toast(text) {
+  const el = $("#toast");
+  // An open dialog covers the page, so the note has to be inside it.
+  ($("#watch").open ? $("#watch") : document.body).append(el);
+  el.textContent = text;
+  requestAnimationFrame(() => el.classList.add("on"));
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => el.classList.remove("on"), 3200);
+}
+
+// -- words ---------------------------------------------------------------
+
+function sizeText(n) {
+  if (n < 1e3) return `${n} B`;
+  if (n < 1e6) return `${(n / 1e3).toFixed(0)} KB`;
+  if (n < 1e9) return `${(n / 1e6).toFixed(1)} MB`;
+  return `${(n / 1e9).toFixed(1)} GB`;
+}
+
+const pad = (n) => String(n).padStart(2, "0");
+
+function clock(seconds) {
+  const s = Math.max(0, Math.floor(seconds || 0));
+  const m = Math.floor(s / 60);
+  return s >= 3600 ? `${Math.floor(m / 60)}:${pad(m % 60)}:${pad(s % 60)}` : `${m}:${pad(s % 60)}`;
+}
+
+function midnight(back = 0) {
+  const d = new Date();
+  d.setHours(0, 0, 0, 0);
+  d.setDate(d.getDate() - back);
+  return d.getTime() / 1000;
+}
+
+function when(ts) {
+  const d = new Date(ts * 1000);
+  let day = d.toLocaleDateString("en-GB", { weekday: "short", day: "numeric", month: "short", year: "numeric" }).replace(",", "");
+  if (ts >= midnight() && ts < midnight(-1)) day = "Today";
+  else if (ts >= midnight(1) && ts < midnight()) day = "Yesterday";
+  return `${day} ${pad(d.getHours())}:${pad(d.getMinutes())}`;
+}
+
+function period(ts) {
+  if (ts >= midnight()) return "Today";
+  if (ts >= midnight(1)) return "Yesterday";
+  if (ts >= midnight(6)) return "This week";
+  return new Date(ts * 1000).toLocaleDateString("en-GB", { month: "long", year: "numeric" });
+}
+
+const amount = (n, one, many = `${one}s`) => `${n} ${n === 1 ? one : many}`;
+const total = (items) => items.reduce((sum, i) => sum + i.size, 0);
+const counted = (items) => `${amount(items.length, "clip")} \u2022 ${sizeText(total(items))}`;
+const capital = (s) => s.charAt(0).toUpperCase() + s.slice(1);
+
+// The app's own rules for names it made itself: sc-<game>-<date>-<time>.
+const stemOf = (name) => (name.includes(".") ? name.slice(0, name.lastIndexOf(".")) : name);
+const ownName = (stem) => stem === "sc" || stem.startsWith("sc-");
+function gameOf(stem) {
+  if (!ownName(stem)) return "Other";
+  const parts = stem.split("-").slice(1);
+  while (parts.length && /^(\d+|\d+mb|trim.*)$/.test(parts[parts.length - 1])) parts.pop();
+  return capital(parts.join(" ")) || "Desktop";
+}
+
+// -- the vault -----------------------------------------------------------
+
+class SignedOut extends Error {}
+
+async function ask(path, body) {
+  let answer;
+  try {
+    answer = await fetch(path, body === undefined ? {} : {
+      method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body),
+    });
+  } catch { throw new Error("The vault can't be reached. Check your connection."); }
+  const value = await answer.json().catch(() => ({}));
+  if (answer.ok) return value;
+  const text = `${capital(value.error || "the vault did not answer")}.`;
+  throw answer.status === 401 ? new SignedOut(text) : new Error(text);
+}
+
+const parentOf = (path) => path.slice(0, path.lastIndexOf("/"));
+const link = (path) => `#/${path.split("/").map(encodeURIComponent).join("/")}`;
+const fileUrl = (path) => `/v1/file?path=${encodeURIComponent(path)}`;
+const viewUrl = (clip) => `${fileUrl(clip.path)}&view=1`;
+const thumbUrl = (clip) => `/v1/thumb?path=${encodeURIComponent(clip.path)}&v=${clip.sha}`;
+
+const vault = { info: null, clips: [], files: [], folders: [], raw: "", at: 0 };
+
+function read(place, e) {
+  const path = `${place}/${e.path}`;
+  const stem = stemOf(e.name);
+  const meta = e.meta || {};
+  const game = meta.game || gameOf(stem);
+  return {
+    path, place, game, name: e.name, size: e.size, sha: e.sha, thumb: e.thumb, seconds: e.seconds,
+    folder: parentOf(path), owner: e.owner, ts: meta.taken || e.added, note: meta.note || "", tags: meta.tags || [],
+    title: ownName(stem) ? game : stem,
+    picture: /\.(png|jpe?g)$/i.test(e.name),
+  };
+}
+
+/** Returns true if anything changed since last time. */
+async function load() {
+  const info = await ask("/v1/info");
+  const places = info.role === "viewer" ? ["shared"] : ["shared", "mine"];
+  const lists = await Promise.all(places.map((p) => ask(`/v1/all?path=${p}`)));
+  const raw = JSON.stringify([info, lists]);
+  vault.at = Date.now();
+  if (raw === vault.raw) return false;
+  Object.assign(vault, { info, raw, clips: [], files: [], folders: [] });
+  places.forEach((place, n) => {
+    for (const e of lists[n].entries) {
+      const kept = e.path === FILES || e.path.startsWith(`${FILES}/`);
+      if (!e.dir) (kept || e.other ? vault.files : vault.clips).push(read(place, e));
+      else if (!kept) vault.folders.push(`${place}/${e.path}`);
+    }
+  });
+  const newest = (a, b) => b.ts - a.ts || a.path.localeCompare(b.path);
+  vault.clips.sort(newest);
+  vault.files.sort(newest);
+  return true;
+}
+
+// -- the page ------------------------------------------------------------
+
+const PLACES = { shared: "Shared", mine: "My folder", files: FILES };
+const GROUPS = { date: "Date", game: "Game", folder: "Folder", person: "Person", bookmark: "Bookmark" };
+const NO_BOOKMARK = "No bookmark";
+const KEYS = {
+  date: (c) => [period(c.ts)],
+  game: (c) => [c.game],
+  person: (c) => [c.owner],
+  bookmark: (c) => (c.tags.length ? c.tags.map((t) => t.name) : [NO_BOOKMARK]),
+};
+const view = { place: "shared", folder: "shared", group: memory.get("group", "date"), only: null, search: "", shown: [] };
+
+const inside = (folder) => (item) => item.folder === folder || item.folder.startsWith(`${folder}/`);
+
+function drawSide() {
+  const { info } = vault;
+  const count = (place) => vault.clips.filter((c) => c.place === place).length;
+  const rows = [["shared", "clips", count("shared")]];
+  if (info.role !== "viewer") rows.push(["mine", "person", count("mine")]);
+  if (vault.files.length) rows.push(["files", "files", vault.files.length]);
+  $("#nav").replaceChildren(...rows.map(([place, glyph, n]) => h("a", {
+    class: "nav", href: `#/${place}`, "aria-current": view.place === place && "page",
+  }, icon(glyph), PLACES[place], h("em", {}, String(n)))));
+  $("#vault-name").textContent = info.name;
+  document.title = info.name;
+  const share = info.quota ? info.used / info.quota : 0;
+  const lit = info.used ? Math.min(15, Math.max(1, Math.round(share * 15))) : 0;
+  $("#meter").replaceChildren(...Array.from({ length: 15 }, (_, n) => h("i", { class: n < lit && "on" })));
+  $("#space").textContent = `${sizeText(info.used)} of ${sizeText(info.quota).replace(".0", "")} used`;
+  $("#who").textContent = info.user;
+}
+
+function thumb(clip) {
+  const box = h("span", { class: "thumb" }, icon("clips"));
+  if (clip?.thumb) {
+    box.append(h("img", { src: thumbUrl(clip), alt: "", loading: "lazy", decoding: "async", onerror: (e) => e.target.remove() }));
+  }
+  return box;
+}
+
+function dot(tag) {
+  const el = h("i", { class: "dot" });
+  el.style.background = `rgb(${tag.color.map(Number).join(" ")})`;
+  return el;
+}
+
+function detail(item) {
+  return h("span", { class: "dim" }, [when(item.ts), sizeText(item.size), item.place === "shared" && item.owner].filter(Boolean).join(" \u2022 "));
+}
+
+function card(clip) {
+  const pic = thumb(clip);
+  if (!clip.picture) pic.append(h("span", { class: "go" }, icon("play")));
+  if (clip.seconds) pic.append(h("span", { class: "len" }, clock(clip.seconds)));
+  return h("a", { class: "clip", href: link(clip.path) }, pic, h("b", {}, clip.title), detail(clip),
+    clip.tags.length > 0 && h("span", { class: "tags" }, clip.tags.map((t) => h("span", {}, dot(t), t.name))));
+}
+
+function folderCard(path) {
+  const clips = vault.clips.filter(inside(path));
+  const front = thumb(clips.find((c) => c.thumb));
+  front.classList.add("front");
+  return h("a", { class: "clip folder", href: link(path) }, stack("", front), h("b", {}, path.split("/").pop()),
+    h("span", { class: "dim" }, clips.length ? counted(clips) : "Empty"));
+}
+
+function section(title, hint, content) {
+  return h("section", { class: "group" }, h("header", {}, h("h2", {}, title), h("span", { class: "dim" }, hint)), content);
+}
+
+const grid = (cards) => h("div", { class: "grid" }, cards);
+
+function empty(title, text, ...more) {
+  return h("div", { class: "none" }, stack("", h("div", { class: "front" })), h("h2", {}, title), h("p", {}, text), more);
+}
+
+function grouped(clips) {
+  const groups = new Map();
+  for (const clip of clips) {
+    for (const key of KEYS[view.group](clip)) {
+      if (!groups.has(key)) groups.set(key, []);
+      groups.get(key).push(clip);
+    }
+  }
+  const rows = [...groups];
+  // Dates are in order already. The rest go by how much they hold.
+  if (view.group !== "date") {
+    rows.sort((a, b) => (a[0] === NO_BOOKMARK) - (b[0] === NO_BOOKMARK) || b[1].length - a[1].length || a[0].localeCompare(b[0]));
+  }
+  return rows;
+}
+
+/** The part below the search box, redrawn while typing. */
+function drawResults() {
+  const box = $("#results");
+  if (!box) return;
+  const words = view.search.toLowerCase().split(/\s+/).filter(Boolean);
+  const matches = (c) => {
+    const text = [c.title, c.name, c.game, c.owner, c.note, c.folder, ...c.tags.map((t) => t.name)].join(" ").toLowerCase();
+    return words.every((w) => text.includes(w));
+  };
+  const all = vault.clips.filter(inside(view.folder));
+  const found = all.filter(matches);
+  const folders = view.group === "folder" && !words.length
+    ? vault.folders.filter((f) => parentOf(f) === view.folder).sort((a, b) => a.localeCompare(b, undefined, { numeric: true })) : [];
+  const out = [];
+  view.shown = found;
+
+  if (!all.length && !folders.length) {
+    out.push(empty("No clips here yet", view.place === "mine"
+      ? "Only you see this folder here. Send a clip to it from SimpleClip and it shows up."
+      : "Send a clip to the vault from SimpleClip and it shows up here."));
+  } else if (!found.length && words.length) {
+    out.push(empty("Nothing found", `No clip here matches "${view.search.trim()}".`, h("button", {
+      class: "btn",
+      onclick: () => { view.search = ""; $("#search").value = ""; $("#search").focus(); drawResults(); },
+    }, "Clear search")));
+  } else if (view.group === "folder") {
+    if (folders.length) out.push(section("Folders", amount(folders.length, "folder"), grid(folders.map(folderCard))));
+    view.shown = words.length ? found : found.filter((c) => c.folder === view.folder);
+    if (view.shown.length) out.push(section(words.length ? "Found" : "Clips", counted(view.shown), grid(view.shown.map(card))));
+  } else {
+    let rows = grouped(found);
+    if (!rows.some(([name]) => name === view.only)) view.only = null;
+    if (view.group !== "date" && rows.length > 1) {
+      const chip = (label, value, n) => h("button", {
+        class: "chip", "aria-pressed": String(view.only === value), onclick: () => { view.only = value; drawResults(); },
+      }, `${label} ${n}`);
+      out.push(h("div", { class: "chips" }, chip("All", null, found.length), rows.map(([name, items]) => chip(name, name, items.length))));
+      if (view.only !== null) rows = rows.filter(([name]) => name === view.only);
+    }
+    // In the order on screen, so next and previous follow it.
+    view.shown = [...new Set(rows.flatMap(([, items]) => items))];
+    out.push(...rows.map(([name, items]) => section(name, counted(items), grid(items.map(card)))));
+  }
+  box.replaceChildren(...out);
+}
+
+function heading(title, hint, crumb) {
+  const refresh = h("button", {
+    class: "btn sq", title: "Refresh", "aria-label": "Refresh",
+    onclick: async () => {
+      refresh.disabled = true;
+      if (await update()) toast("Up to date");
+      refresh.disabled = false;
+    },
+  }, icon("refresh"));
+  return h("div", { class: "top" }, h("div", {}, crumb, h("h1", {}, title), h("span", { class: "dim" }, hint)), refresh);
+}
+
+function drawClips() {
+  const parts = view.folder.split("/");
+  const crumb = parts.length > 1 && h("nav", { class: "crumb", "aria-label": "Folder" }, parts.slice(0, -1).flatMap((part, n) => [
+    n > 0 && h("span", {}, "/"), h("a", { href: link(parts.slice(0, n + 1).join("/")) }, n ? part : PLACES[part]),
+  ]));
+  const modes = Object.entries(GROUPS).filter(([key]) =>
+    (key !== "bookmark" || vault.clips.some((c) => c.tags.length)) && (key !== "person" || view.place === "shared"));
+  if (!modes.some(([key]) => key === view.group)) view.group = "date";
+  const seg = h("div", { class: "seg", role: "group", "aria-label": "Group by" }, modes.map(([key, label]) => h("button", {
+    "aria-pressed": String(view.group === key),
+    onclick: (e) => {
+      Object.assign(view, { group: key, only: null });
+      memory.set("group", key);
+      for (const b of seg.children) b.setAttribute("aria-pressed", String(b === e.currentTarget));
+      drawResults();
+    },
+  }, label)));
+  const search = h("input", {
+    class: "field", id: "search", type: "search", placeholder: "Search", "aria-label": "Search clips", value: view.search, autocomplete: "off",
+    oninput: () => { view.search = search.value; drawResults(); },
+  });
+  $("#main").replaceChildren(
+    heading(parts.length > 1 ? parts[parts.length - 1] : PLACES[view.place], counted(vault.clips.filter(inside(view.folder))), crumb),
+    h("div", { class: "tools" }, h("div", { class: "find" }, icon("search"), search), seg),
+    h("div", { id: "results" }));
+  drawResults();
+}
+
+function drawFiles() {
+  const groups = new Map();
+  for (const file of vault.files) {
+    const [place, ...rest] = file.folder.split("/");
+    if (rest[0] === FILES) rest.shift();
+    const key = [PLACES[place], ...rest].join(" / ");
+    if (!groups.has(key)) groups.set(key, []);
+    groups.get(key).push(file);
+  }
+  const row = (f) => h("div", { class: "item" }, icon("files"), h("div", {}, h("b", {}, f.name), detail(f)),
+    h("a", { class: "btn sq", href: fileUrl(f.path), download: f.name, title: "Download", "aria-label": `Download ${f.name}` }, icon("download")));
+  const rows = [...groups].sort((a, b) => a[0].localeCompare(b[0]));
+  $("#main").replaceChildren(
+    heading(FILES, `${amount(vault.files.length, "file")} \u2022 ${sizeText(total(vault.files))}`),
+    ...(rows.length ? rows.map(([name, files]) => section(name, amount(files.length, "file"), h("div", { class: "list" }, files.map(row))))
+      : [empty("No other files", "Files that are not clips show up here.")]));
+}
+
+function draw() {
+  drawSide();
+  if (view.place === "files") drawFiles(); else drawClips();
+}
+
+// -- watching ------------------------------------------------------------
+
+const watch = { clip: null, video: null, fromPage: false };
+const SPEEDS = [1, 1.5, 2, 0.25, 0.5];
+
+function player(clip) {
+  const video = h("video", { src: viewUrl(clip), playsinline: true, preload: "auto", poster: clip.thumb && thumbUrl(clip) });
+  const volume = Number(memory.get("volume", "1"));
+  video.volume = volume >= 0 && volume <= 1 ? volume : 1;
+  video.muted = memory.get("muted", "") === "1";
+
+  const area = h("div", { class: "view loading" }, video, h("div", { class: "spin", "aria-hidden": "true" }, Array.from({ length: 5 }, () => h("i"))));
+  const toggle = h("button", { class: "toggle", onclick: () => playPause() });
+  const now = h("div", { class: "time" });
+  const seek = h("input", { class: "seek", type: "range", min: 0, max: 1, step: "any", value: 0, "aria-label": "Position" });
+  const mute = h("button", { onclick: () => { video.muted = !video.muted; } });
+  const vol = h("input", { class: "vol", type: "range", min: 0, max: 1, step: 0.01, "aria-label": "Volume" });
+  const speed = h("button", {
+    class: "speed", title: "Speed", "aria-label": "Speed 1x",
+    onclick: () => { video.playbackRate = SPEEDS[(SPEEDS.indexOf(video.playbackRate) + 1) % SPEEDS.length]; },
+  }, "1x");
+  const full = h("button", { title: "Full screen (F)", "aria-label": "Full screen", onclick: () => fullscreen() }, icon("full"));
+  const screen = h("div", { class: "front screen" }, area, h("div", { class: "ctl" }, toggle, now, seek, mute, vol, speed, full));
+
+  const length = () => (Number.isFinite(video.duration) ? video.duration : clip.seconds || 0);
+  const playPause = () => { if (video.paused) video.play().catch(() => {}); else video.pause(); };
+  const fullscreen = () => {
+    if (document.fullscreenElement) document.exitFullscreen();
+    else if (screen.requestFullscreen) screen.requestFullscreen().catch(() => {});
+    else video.webkitEnterFullscreen?.();
+  };
+  const tick = () => {
+    const all = length();
+    const at = video.currentTime;
+    now.replaceChildren(clock(at), h("span", {}, ` / ${clock(all)}`));
+    seek.max = all || 1;
+    seek.value = at;
+    seek.setAttribute("aria-valuetext", `${clock(at)} of ${clock(all)}`);
+    let got = 0;
+    for (let n = 0; n < video.buffered.length; n += 1) {
+      if (video.buffered.start(n) <= at + 0.1) got = Math.max(got, video.buffered.end(n));
+    }
+    seek.style.setProperty("--at", `${all ? (at / all) * 100 : 0}%`);
+    seek.style.setProperty("--got", `${all ? (got / all) * 100 : 0}%`);
+  };
+  const state = () => {
+    const word = video.paused ? "Play" : "Pause";
+    toggle.replaceChildren(icon(word.toLowerCase()));
+    toggle.setAttribute("aria-label", word);
+    toggle.title = `${word} (Space)`;
+  };
+  const sound = () => {
+    const off = video.muted || video.volume === 0;
+    const word = off ? "Unmute" : "Mute";
+    mute.replaceChildren(icon(off ? "muted" : "sound"));
+    mute.setAttribute("aria-label", word);
+    mute.title = `${word} (M)`;
+    vol.value = off ? 0 : video.volume;
+    vol.style.setProperty("--at", `${vol.value * 100}%`);
+    memory.set("volume", String(video.volume));
+    memory.set("muted", video.muted ? "1" : "");
+  };
+  // timeupdate comes four times a second, which makes the playhead jump.
+  const smooth = () => {
+    if (watch.video !== video) return;
+    if (!video.paused) tick();
+    requestAnimationFrame(smooth);
+  };
+  const sorry = async () => {
+    if (watch.video !== video) return;
+    area.classList.remove("loading");
+    // A sign-in that ran out looks the same to a video as a broken file.
+    try { await ask("/v1/info"); } catch (error) { fail(error); return; }
+    if (watch.video !== video || area.querySelector(".sorry")) return;
+    video.pause();
+    area.append(h("div", { class: "sorry" }, h("h2", {}, "This browser can't play this clip"), h("p", {}, "Download it to watch it on your device.")));
+  };
+
+  const on = (names, run) => { for (const name of names.split(" ")) video.addEventListener(name, run); };
+  on("click", playPause);
+  on("dblclick", fullscreen);
+  on("play pause ended", state);
+  on("timeupdate progress durationchange seeked", tick);
+  on("volumechange", sound);
+  on("ratechange", () => { speed.textContent = `${video.playbackRate}x`; speed.setAttribute("aria-label", `Speed ${video.playbackRate}x`); });
+  on("waiting seeking", () => area.classList.add("loading"));
+  on("playing canplay seeked", () => area.classList.remove("loading"));
+  on("error", sorry);
+  // Sound but no picture means the browser lacks the video format.
+  on("loadeddata", () => { if (!video.videoWidth) sorry(); });
+  seek.addEventListener("input", () => { video.currentTime = Number(seek.value); tick(); });
+  vol.addEventListener("input", () => { video.volume = Number(vol.value); video.muted = false; });
+  let idle;
+  screen.addEventListener("pointermove", () => {
+    screen.classList.remove("idle");
+    clearTimeout(idle);
+    idle = setTimeout(() => { if (!video.paused) screen.classList.add("idle"); }, 2200);
+  });
+
+  Object.assign(watch, { video, playPause, fullscreen });
+  state();
+  sound();
+  tick();
+  smooth();
+  video.play().catch(() => {});
+  return screen;
+}
+
+function stopVideo() {
+  const { video } = watch;
+  watch.video = null;
+  if (!video) return;
+  // Letting go of the address ends the download at once.
+  video.pause();
+  video.removeAttribute("src");
+  video.load();
+}
+
+function openClip(clip) {
+  stopVideo();
+  watch.clip = clip;
+  const dialog = $("#watch");
+  const list = view.shown.includes(clip) ? view.shown : vault.clips.filter(inside(clip.folder));
+  const at = list.indexOf(clip);
+  watch.step = (by) => { if (list[at + by]) location.replace(link(list[at + by].path)); };
+  const step = (by, glyph, label) => h("button", {
+    class: "btn sq", disabled: !list[at + by], title: label, "aria-label": label, onclick: () => watch.step(by),
+  }, icon(glyph));
+  const front = clip.picture
+    ? h("div", { class: "front screen" }, h("div", { class: "view" }, h("img", { src: viewUrl(clip), alt: clip.title })))
+    : player(clip);
+  const row = (label, value) => value && h("div", {}, h("dt", {}, label), h("dd", {}, value));
+  const shared = clip.place === "shared";
+  dialog.replaceChildren(
+    h("div", { class: "wbar" },
+      h("div", { class: "brand" }, h("img", { src: "/icon.svg", alt: "", width: 30, height: 30 }), h("span", { class: "name" }, "SimpleClip")),
+      h("span", { class: "dim" }, `${at + 1} of ${list.length}`), step(-1, "left", "Previous clip (P)"), step(1, "right", "Next clip (N)"),
+      h("button", { class: "btn sq", title: "Close (Esc)", "aria-label": "Close", onclick: closeClip }, icon("close"))),
+    h("div", { class: "wbody" }, stack("stage land", front),
+      h("div", { class: "about" },
+        h("h1", { id: "watch-title" }, clip.title),
+        h("div", { class: "do" },
+          h("a", { class: "btn pri", href: fileUrl(clip.path), download: clip.name }, icon("download"), "Download"),
+          shared && h("button", { class: "btn", onclick: () => copyLink(clip) }, icon("link"), "Copy link")),
+        clip.tags.length > 0 && h("div", { class: "chips" }, clip.tags.map((t) => h("span", { class: "chip" }, dot(t), t.name))),
+        clip.note && h("div", {}, h("span", { class: "lbl" }, "Note"), h("p", { class: "note" }, clip.note)),
+        h("dl", {},
+          row("Date", when(clip.ts)),
+          row("Game", clip.game !== "Other" && clip.game),
+          row("Length", clip.seconds && clock(clip.seconds)),
+          row("Size", sizeText(clip.size)),
+          row("Added by", shared && clip.owner),
+          row("Folder", clip.folder.split("/").slice(1).join(" / ") || PLACES[clip.place])))));
+  if (!dialog.open) dialog.showModal();
+  dialog.scrollTop = 0;
+  document.body.classList.add("lock");
+  dialog.querySelector(".toggle")?.focus();
+}
+
+async function copyLink(clip) {
+  const url = location.origin + location.pathname + link(clip.path);
+  try {
+    await navigator.clipboard.writeText(url);
+    toast("Link copied. It opens for anyone with a key to this vault.");
+  } catch { prompt("Copy this link", url); }
+}
+
+/** Leaves the clip for the page it was opened from. */
+function closeClip() {
+  if (watch.fromPage) history.back();
+  else location.replace(link(view.folder));
+}
+
+function hideClip() {
+  const { clip } = watch;
+  stopVideo();
+  watch.clip = null;
+  document.body.append($("#toast"));
+  if ($("#watch").open) $("#watch").close();
+  $("#watch").replaceChildren();
+  document.body.classList.remove("lock");
+  if (clip) document.querySelector(`a.clip[href="${CSS.escape(link(clip.path))}"]`)?.focus({ preventScroll: true });
+}
+
+$("#watch").addEventListener("cancel", (e) => { e.preventDefault(); closeClip(); });
+$("#watch").addEventListener("keydown", (e) => {
+  if (e.ctrlKey || e.metaKey || e.altKey) return;
+  const { video } = watch;
+  const key = e.key.toLowerCase();
+  const range = e.target.matches("input[type=range]");
+  const onVolume = e.target.matches(".vol");
+  if (key === "n") watch.step(1);
+  else if (key === "p") watch.step(-1);
+  else if (!video) {
+    if (key === "arrowright") watch.step(1);
+    else if (key === "arrowleft") watch.step(-1);
+    else return;
+  } else if (key === "k" || (key === " " && !e.target.matches("button, a"))) watch.playPause();
+  else if (key === "f") watch.fullscreen();
+  else if (key === "m") video.muted = !video.muted;
+  else if (key === "arrowleft" && !onVolume) video.currentTime = Math.max(0, video.currentTime - 5);
+  else if (key === "arrowright" && !onVolume) video.currentTime = Math.min(video.duration || 0, video.currentTime + 5);
+  else if (key === "arrowup" && !range) { video.muted = false; video.volume = Math.min(1, video.volume + 0.1); }
+  else if (key === "arrowdown" && !range) video.volume = Math.max(0, video.volume - 0.1);
+  else return;
+  e.preventDefault();
+});
+
+// -- where we are --------------------------------------------------------
+
+// The folder on the page now, "" for none.
+let drawn = "";
+
+function show(place, folder) {
+  if (drawn === folder) return;
+  if (drawn) {
+    view.search = "";
+    window.scrollTo(0, 0);
+  }
+  Object.assign(view, { place, folder, only: null });
+  drawn = folder;
+  draw();
+}
+
+function route() {
+  if (!vault.info) return;
+  let parts = [];
+  try { parts = location.hash.replace(/^#\/?/, "").split("/").filter(Boolean).map(decodeURIComponent); } catch { /* not an address of ours */ }
+  const place = Object.hasOwn(PLACES, parts[0] ?? "") ? parts[0] : "shared";
+  const path = [place, ...parts.slice(1)].join("/");
+  const clip = vault.clips.find((c) => c.path === path);
+  if (clip) {
+    if (!watch.clip) watch.fromPage = Boolean(drawn);
+    // A link straight to a clip: put its folder behind it.
+    if (!drawn) show(clip.place, clip.folder);
+    if (watch.clip !== clip) openClip(clip);
+    return;
+  }
+  hideClip();
+  if (place === "files") show(place, place);
+  else if (path === place || vault.folders.includes(path)) show(place, path);
+  else {
+    toast("That is not in the vault any more");
+    history.replaceState(null, "", link(place));
+    show(place, place);
+  }
+}
+
+/** Asks the vault again. Returns false if that failed. */
+async function update() {
+  try {
+    if (await load() && drawn) {
+      const typing = document.activeElement?.id === "search";
+      draw();
+      if (typing) $("#search")?.focus();
+    }
+    return true;
+  } catch (error) {
+    fail(error);
+    return false;
+  }
+}
+
+function fail(error) {
+  if (error instanceof SignedOut) signedOut("Your sign-in ended. Enter your key again.");
+  else toast(error.message);
+}
+
+function signedOut(message = "") {
+  hideClip();
+  drawn = "";
+  Object.assign(vault, { info: null, raw: "", clips: [], files: [], folders: [] });
+  $("#main").replaceChildren();
+  $("#app").hidden = true;
+  $("#login").hidden = false;
+  $("#login .stack").className = "stack door land";
+  $("#key-error").textContent = message;
+  $("#key").focus();
+}
+
+function waiting() {
+  $("#login").hidden = true;
+  $("#app").hidden = false;
+  $("#main").replaceChildren(h("h1", {}, "Opening the vault"),
+    h("div", { class: "group grid wait" }, Array.from({ length: 6 }, () => h("div", { class: "clip" }, h("span", { class: "thumb" })))));
+}
+
+async function start() {
+  try {
+    await load();
+    $("#login").hidden = true;
+    $("#app").hidden = false;
+    route();
+  } catch (error) {
+    if (error instanceof SignedOut) { signedOut(); return; }
+    waiting();
+    $("#main").replaceChildren(empty("The vault didn't open", error.message,
+      h("button", { class: "btn", onclick: () => { waiting(); start(); } }, "Try again")));
+  }
+}
+
+$("#key-form").addEventListener("submit", async (e) => {
+  e.preventDefault();
+  const button = $("#enter");
+  button.disabled = true;
+  $("#key-error").textContent = "";
+  try {
+    await ask("/v1/web/login", { key: $("#key").value, keep: $("#keep").checked });
+    $("#key").value = "";
+    $("#login .stack").className = "stack door leaving";
+    const calm = matchMedia("(prefers-reduced-motion:reduce)").matches;
+    await new Promise((done) => { setTimeout(done, calm ? 0 : 280); });
+    waiting();
+    await start();
+  } catch (error) {
+    $("#key-error").textContent = error.message;
+    $("#key").select();
+  }
+  button.disabled = false;
+});
+
+$("#leave").addEventListener("click", async () => {
+  try { await ask("/v1/web/logout", {}); } catch (error) { toast(error.message); return; }
+  signedOut();
+});
+
+window.addEventListener("hashchange", route);
+document.addEventListener("visibilitychange", () => {
+  if (!document.hidden && vault.info && !watch.clip && Date.now() - vault.at > 60_000) update();
+});
+start();

@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Puts the vault on a Linux server over SSH, as your own user. No root.
 #
-#   ./deploy.sh user@server [--key FILE] [--quota-gb 100] [--port 8787] [--lan | --lan-ip ADDR] [--no-auto-update]
+#   ./deploy.sh user@server [--key FILE] [--quota-gb 100] [--port 8787] [--lan | --lan-ip ADDR] [--web] [--no-auto-update]
 #   ./deploy.sh user@server [--key FILE] --remove            keeps the clips
 #   ./deploy.sh user@server [--key FILE] --remove --purge    deletes them too
 #
@@ -10,11 +10,12 @@
 # With --lan-ip 192.168.1.50 it answers the server itself (for a tunnel) and that
 # one home network address. The app then uses that address when you are at
 # home, which is much faster than going out through the tunnel and back.
+# With --web the vault's address also opens a page for watching clips in a browser.
 # Each night the vault installs a newer server if one is out and signed with the
 # release key. --no-auto-update turns that off.
 set -euo pipefail
 
-[ $# -ge 1 ] || { sed -n '2,12p' "$0"; exit 2; }
+[ $# -ge 1 ] || { sed -n '2,15p' "$0"; exit 2; }
 host=$1; shift
 ssh_args=()
 quota=100
@@ -23,6 +24,7 @@ bind=127.0.0.1
 remove=0
 purge=0
 auto=1
+web=0
 while [ $# -gt 0 ]; do
   case $1 in
     --key) ssh_args=(-i "$2"); shift 2 ;;
@@ -32,6 +34,7 @@ while [ $# -gt 0 ]; do
     --lan-ip)
       [[ ${2:-} =~ ^[0-9]{1,3}(\.[0-9]{1,3}){3}$ ]] || { echo "--lan-ip needs an address like 192.168.1.50" >&2; exit 2; }
       bind=127.0.0.1,$2; shift 2 ;;
+    --web) web=1; shift ;;
     --no-auto-update) auto=0; shift ;;
     --remove) remove=1; shift ;;
     --purge) purge=1; shift ;;
@@ -65,6 +68,9 @@ run 'tr -d "\r" > ~/sc-vault/server.py' < "$here/server.py"
 run 'tr -d "\r" > ~/sc-vault/updater.py' < "$here/updater.py"
 
 run "test -f ~/sc-vault/data/config.json || python3 ~/sc-vault/server.py --root ~/sc-vault/data init --quota-gb $quota"
+
+# Left alone without --web, so deploying again doesn't turn it off.
+[ $web -eq 0 ] || run "python3 ~/sc-vault/server.py --root ~/sc-vault/data web-page on"
 
 # The vault opens files other people send, so it is shut in: it sees nothing of
 # your home folder but its own, cannot use sudo or Docker even if your account

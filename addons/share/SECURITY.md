@@ -157,6 +157,28 @@ or for any other damage.
   no `sudo` or Docker, or set `"make_previews": false`. Keep FFmpeg updated.
 - **A vault is not a backup.** Data can be lost.
 
+### The vault's web page
+
+Off unless the vault's owner turns it on (`web-page on`).
+
+- **Type your key only on your vault's own address**, and only over HTTPS. On a
+  home network address the page is plain HTTP, like the app there: others on
+  that network could read the key, the sign-in and the clips.
+- Signing in swaps the key for a sign-in secret kept in a cookie that scripts
+  can't read and other sites can't use. The browser may offer to save the key
+  itself: say no on a shared computer. The server stores only a hash of the
+  secret.
+- A sign-in can look and download. It can't upload, rename, move, delete or
+  change settings, even for an admin.
+- It lasts 30 days with "Stay signed in", otherwise 12 hours at most. Signing
+  out, a new key or removing the person ends it. On a shared computer, switch
+  that off and sign out: preview pictures stay in the browser's cache until then.
+- The page loads nothing from anywhere else, and the browser is told to refuse
+  it. Only clips and pictures are shown. Other files are only downloaded.
+- With the page on, anyone who opens the address can see that it is a SimpleClip
+  vault. Nothing about its contents or members is shown without a key.
+- Clips are played by the browser, straight from the vault.
+
 ### Vault updates
 
 A vault installs newer server code by itself, once a night, unless its owner

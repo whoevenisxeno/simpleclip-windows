@@ -1,5 +1,11 @@
 # Clip sharing changelog
 
+## Vault server 1.9.0
+
+### Added
+- A web page for the vault, at the vault's own address. Sign in with your vault key and watch, search, download and link to the clips from any browser or phone, in SimpleClip's look. It shows what your key lets you see and can't change anything. Off by default: the owner turns it on with `server.py web-page on` or `deploy.sh --web`. See the server notes and SECURITY.md.
+- The clip list says how long each mp4 and mov runs.
+
 ## 2.11.0
 
 ### Added
