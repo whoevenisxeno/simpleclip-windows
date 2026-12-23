@@ -54,7 +54,8 @@ function sizeText(n) {
   return `${(n / 1e9).toFixed(1)} GB`;
 }
 
-const touch = matchMedia("(hover: none) and (pointer: coarse)").matches;
+// Not "hover: none": some phones with a pen say they can hover.
+const touch = matchMedia("(pointer: coarse)").matches;
 const pad = (n) => String(n).padStart(2, "0");
 
 function clock(seconds) {
@@ -120,7 +121,7 @@ async function ask(path, body) {
 const parentOf = (path) => path.slice(0, path.lastIndexOf("/"));
 const link = (path) => `#/${path.split("/").map(encodeURIComponent).join("/")}`;
 const fileUrl = (path) => `/v1/file?path=${encodeURIComponent(path)}`;
-const viewUrl = (clip) => `${fileUrl(clip.path)}&view=1`;
+const viewUrl = (clip) => `${fileUrl(clip.path)}&view=1&v=${clip.sha}`;
 const thumbUrl = (clip) => `/v1/thumb?path=${encodeURIComponent(clip.path)}&v=${clip.sha}`;
 
 const vault = { info: null, clips: [], files: [], folders: [], raw: "", at: 0 };
@@ -367,6 +368,50 @@ function draw() {
 const watch = { clip: null, video: null, fromPage: false };
 const SPEEDS = [1, 1.5, 2, 0.25, 0.5];
 
+/** Tells the vault's log why a clip would not play, once per clip. */
+function reportTrouble(video, clip, why) {
+  if (video.reported) return;
+  video.reported = true;
+  const what = `${why}, ready ${video.readyState}, network ${video.networkState}, error ${video.error?.code || 0} ${video.error?.message || ""}, ${clip.path}`;
+  ask("/v1/web/trouble", { what }).catch(() => {});
+}
+
+function cantPlay(video, clip, area) {
+  return async () => {
+    if (watch.video !== video) return;
+    area.classList.remove("loading");
+    // A sign-in that ran out looks the same to a video as a broken file.
+    try { await ask("/v1/info"); } catch (error) { fail(error); return; }
+    if (watch.video !== video || area.querySelector(".sorry")) return;
+    reportTrouble(video, clip, "failed");
+    video.pause();
+    area.append(h("div", { class: "sorry" }, h("h2", {}, "This browser can't play this clip"), h("p", {}, "Download it to watch it on your device.")));
+  };
+}
+
+function watchLoading(video, clip, sorry) {
+  video.addEventListener("error", sorry);
+  // Sound but no picture means the browser lacks the video format.
+  video.addEventListener("loadeddata", () => { if (!video.videoWidth) sorry(); });
+  setTimeout(() => { if (watch.video === video && !video.paused && video.readyState < 3) reportTrouble(video, clip, "slow after 15 s"); }, 15_000);
+}
+
+/** Phones get their own player. It knows about full screen, turning the phone
+ *  and slow connections in ways a page can't. */
+function phonePlayer(clip) {
+  const video = h("video", { src: viewUrl(clip), controls: true, playsinline: true, preload: "auto", poster: clip.thumb && thumbUrl(clip) });
+  const area = h("div", { class: "view" }, video);
+  video.addEventListener("loadedmetadata", () => area.classList.toggle("tall", video.videoHeight > video.videoWidth));
+  watchLoading(video, clip, cantPlay(video, clip, area));
+  Object.assign(watch, {
+    video,
+    playPause: () => { if (video.paused) video.play().catch(() => {}); else video.pause(); },
+    fullscreen: () => (video.requestFullscreen ? video.requestFullscreen().catch(() => {}) : video.webkitEnterFullscreen?.()),
+  });
+  video.play().catch(() => {});
+  return h("div", { class: "front screen phone" }, area);
+}
+
 function player(clip) {
   const video = h("video", { src: viewUrl(clip), playsinline: true, preload: "auto", poster: clip.thumb && thumbUrl(clip) });
   const volume = Number(memory.get("volume", "1"));
@@ -392,9 +437,7 @@ function player(clip) {
   const fullscreen = () => {
     if (document.fullscreenElement) document.exitFullscreen();
     else if (screen.requestFullscreen) {
-      screen.requestFullscreen()
-        .then(() => touch && video.videoWidth > video.videoHeight && window.screen.orientation?.lock?.("landscape"))
-        .catch(() => {});
+      screen.requestFullscreen().catch(() => {});
     }
     else video.webkitEnterFullscreen?.();
   };
@@ -437,55 +480,26 @@ function player(clip) {
     if (!video.paused) tick();
     requestAnimationFrame(smooth);
   };
-  const sorry = async () => {
-    if (watch.video !== video) return;
-    area.classList.remove("loading");
-    // A sign-in that ran out looks the same to a video as a broken file.
-    try { await ask("/v1/info"); } catch (error) { fail(error); return; }
-    if (watch.video !== video || area.querySelector(".sorry")) return;
-    video.pause();
-    area.append(h("div", { class: "sorry" }, h("h2", {}, "This browser can't play this clip"), h("p", {}, "Download it to watch it on your device.")));
-  };
 
   const on = (names, run) => { for (const name of names.split(" ")) video.addEventListener(name, run); };
-  let tapped = 0;
-  on("click", (e) => {
-    playPause();
-    if (!touch) return;
-    // Two quick taps on a side skip. The second one undid the first's pause.
-    const box = video.getBoundingClientRect();
-    const side = (e.clientX - box.left) / box.width;
-    const twice = e.timeStamp - tapped < 320;
-    tapped = twice ? 0 : e.timeStamp;
-    if (!twice || (side > 0.35 && side < 0.65)) return;
-    const by = side < 0.5 ? -5 : 5;
-    video.currentTime = Math.max(0, Math.min(length(), video.currentTime + by));
-    const note = h("span", { class: "skip" }, by < 0 ? "-5 s" : "+5 s");
-    note.style[by < 0 ? "left" : "right"] = "14%";
-    note.addEventListener("animationend", () => note.remove());
-    area.querySelector(".skip")?.remove();
-    area.append(note);
-  });
-  on("dblclick", () => { if (!touch) fullscreen(); });
+  on("click", playPause);
+  on("dblclick", fullscreen);
   on("play pause ended", state);
   on("timeupdate progress durationchange seeked", tick);
   on("volumechange", sound);
   on("ratechange", () => { speed.textContent = `${video.playbackRate}x`; speed.setAttribute("aria-label", `Speed ${video.playbackRate}x`); });
   on("waiting seeking", () => area.classList.add("loading"));
   on("playing canplay seeked", () => area.classList.remove("loading"));
-  on("error", sorry);
-  // Sound but no picture means the browser lacks the video format.
+  watchLoading(video, clip, cantPlay(video, clip, area));
   on("loadedmetadata", () => area.classList.toggle("tall", video.videoHeight > video.videoWidth));
-  on("loadeddata", () => { if (!video.videoWidth) sorry(); });
   seek.addEventListener("input", () => { video.currentTime = Number(seek.value); tick(); });
   vol.addEventListener("input", () => { video.volume = Number(vol.value); video.muted = false; });
   let idle;
-  for (const name of ["pointermove", "pointerdown"]) screen.addEventListener(name, () => {
+  screen.addEventListener("pointermove", () => {
     screen.classList.remove("idle");
     clearTimeout(idle);
     idle = setTimeout(() => { if (!video.paused) screen.classList.add("idle"); }, 2200);
   });
-  screen.addEventListener("fullscreenchange", () => screen.dispatchEvent(new Event("pointermove")));
 
   Object.assign(watch, { video, playPause, fullscreen });
   state();
@@ -503,7 +517,10 @@ function swipes(area) {
     const t = e.touches[0];
     // The edges belong to the phone's own back gesture.
     const edge = t.clientX < 24 || t.clientX > innerWidth - 24;
-    from = e.touches.length === 1 && !edge && !document.fullscreenElement ? { x: t.clientX, y: t.clientY, top: $("#watch").scrollTop } : null;
+    // The lower part holds the player's own controls.
+    const box = area.getBoundingClientRect();
+    const controls = !watch.clip?.picture && t.clientY > box.top + box.height * 0.65;
+    from = e.touches.length === 1 && !edge && !controls && !document.fullscreenElement && !watch.video?.webkitDisplayingFullscreen ? { x: t.clientX, y: t.clientY, top: $("#watch").scrollTop } : null;
   }, { passive: true });
   area.addEventListener("touchend", (e) => {
     if (!from) return;
@@ -543,7 +560,7 @@ function openClip(clip) {
   }, icon(glyph));
   const front = clip.picture
     ? h("div", { class: "front screen" }, h("div", { class: "view" }, h("img", { src: viewUrl(clip), alt: clip.title })))
-    : player(clip);
+    : (touch ? phonePlayer : player)(clip);
   swipes(front.querySelector(".view"));
   const row = (label, value) => value && h("div", {}, h("dt", {}, label), h("dd", {}, value));
   const shared = clip.place === "shared";
@@ -567,7 +584,10 @@ function openClip(clip) {
           row("Size", sizeText(clip.size)),
           row("Added by", shared && clip.owner),
           row("Folder", clip.folder.split("/").slice(1).join(" / ") || PLACES[clip.place])))));
-  if (!dialog.open) dialog.showModal();
+  if (!dialog.open) {
+    dialog.showModal();
+    watch.opened = performance.now();
+  }
   dialog.scrollTop = 0;
   document.body.classList.add("lock");
   // On a phone nothing needs a focus ring until a keyboard is used.
@@ -603,6 +623,12 @@ function hideClip() {
   if (clip) document.querySelector(`a.clip[href="${CSS.escape(link(clip.path))}"]`)?.focus({ preventScroll: true });
 }
 
+// The second of two quick taps on a clip must not press what appeared under it.
+$("#watch").addEventListener("click", (e) => {
+  if (performance.now() - watch.opened > 450) return;
+  e.preventDefault();
+  e.stopPropagation();
+}, true);
 $("#watch").addEventListener("cancel", (e) => { e.preventDefault(); closeClip(); });
 $("#watch").addEventListener("keydown", (e) => {
   if (e.ctrlKey || e.metaKey || e.altKey) return;

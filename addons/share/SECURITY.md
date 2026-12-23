@@ -178,12 +178,14 @@ Off unless the vault's owner turns it on (`web-page on`).
 - It lasts 30 days with "Stay signed in", otherwise 12 hours at most. Signing
   out, changing the key or password it was made with, or removing the person
   ends it. On a shared computer, switch
-  that off and sign out: preview pictures stay in the browser's cache until then.
+  that off and sign out: previews and watched clips stay in the browser's cache until then.
 - The page loads nothing from anywhere else, and the browser is told to refuse
   it. Only clips and pictures are shown. Other files are only downloaded.
 - With the page on, anyone who opens the address can see that it is a SimpleClip
   vault. Nothing about its contents or members is shown without a key.
-- Clips are played by the browser, straight from the vault.
+- Clips are played by the browser, straight from the vault. When one won't play,
+  the page tells the vault, whose log then holds the clip's name, the reason and
+  the browser's description of itself.
 
 ### Vault updates
 

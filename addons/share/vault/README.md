@@ -57,7 +57,8 @@ trust someone's password, change or remove it too: a new key leaves it alone.
 A password works on the web page only. The app needs the key.
 
 On a phone it can be added to the home screen. Swipe a clip sideways for the
-next one and down to close it, and double tap a side to skip 5 seconds.
+next one and down to close it. Phones use their own video player. When a clip won't play,
+the page says why in the vault's log, with the kind of browser it was.
 
 Clips play as they are, so it depends on the browser: H.264 works everywhere,
 HEVC and AV1 not on every device. When a browser can't play one it says so and
