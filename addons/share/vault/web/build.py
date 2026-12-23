@@ -16,6 +16,9 @@ KINDS = {
     "app.css": "text/css; charset=utf-8",
     "app.js": "text/javascript; charset=utf-8",
     "icon.svg": "image/svg+xml",
+    "icon-180.png": "image/png",
+    "icon-512.png": "image/png",
+    "manifest.json": "application/manifest+json",
     "geist-400.woff2": "font/woff2",
     "geist-600.woff2": "font/woff2",
     "OFL.txt": "text/plain; charset=utf-8",
@@ -24,7 +27,7 @@ KINDS = {
 
 def content(name):
     data = (HERE / name).read_bytes()
-    return data if name.endswith(".woff2") else data.replace(b"\r\n", b"\n")
+    return data if name.endswith((".woff2", ".png")) else data.replace(b"\r\n", b"\n")
 
 
 def block():

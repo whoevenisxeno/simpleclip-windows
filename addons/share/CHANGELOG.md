@@ -4,7 +4,12 @@
 
 ### Added
 - A web page for the vault, at the vault's own address. Sign in with your vault key and watch, search, download and link to the clips from any browser or phone, in SimpleClip's look. It shows what your key lets you see and can't change anything. Off by default: the owner turns it on with `server.py web-page on` or `deploy.sh --web`. See the server notes and SECURITY.md.
+- The owner can give someone a password for the web page with `server.py set-password NAME`. They sign in with their name and that password, for when they don't have the full key at hand.
+- The page is made for phones too: menu at the bottom, swipe between clips, double tap to skip, and it can be added to the home screen.
 - The clip list says how long each mp4 and mov runs.
+
+### Fixed
+- Running an owner's command such as `status` or `add-user` threw away uploads that were still coming in.
 
 ## 2.11.0
 

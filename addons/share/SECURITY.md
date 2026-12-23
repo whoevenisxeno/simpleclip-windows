@@ -168,10 +168,16 @@ Off unless the vault's owner turns it on (`web-page on`).
   can't read and other sites can't use. The browser may offer to save the key
   itself: say no on a shared computer. The server stores only a hash of the
   secret.
+- The owner can give someone a password for the page. A password is easier to
+  guess than a key, so use a long one that is used nowhere else. The server keeps
+  only a slow, salted hash (scrypt), and slows down guessing both per address and
+  per name. Someone guessing at your name can make you wait a few minutes to use
+  your password. Your key still works meanwhile.
 - A sign-in can look and download. It can't upload, rename, move, delete or
   change settings, even for an admin.
 - It lasts 30 days with "Stay signed in", otherwise 12 hours at most. Signing
-  out, a new key or removing the person ends it. On a shared computer, switch
+  out, changing the key or password it was made with, or removing the person
+  ends it. On a shared computer, switch
   that off and sign out: preview pictures stay in the browser's cache until then.
 - The page loads nothing from anywhere else, and the browser is told to refuse
   it. Only clips and pictures are shown. Other files are only downloaded.

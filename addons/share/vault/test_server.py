@@ -137,7 +137,7 @@ class VaultTest(unittest.TestCase):
         self.assertTrue(server.WEB)
         for name, (_, packed) in server.WEB.items():
             source = (folder / name[1:]).read_bytes()
-            if not name.endswith(".woff2"):
+            if not name.endswith((".woff2", ".png")):
                 source = source.replace(b"\r\n", b"\n")
             self.assertEqual(gzip.decompress(server.base64.b64decode(packed)), source, f"run web/build.py: {name}")
 
@@ -213,6 +213,62 @@ class VaultTest(unittest.TestCase):
         for bad in ("SCV1-nonsense", "SCV1-" + "A" * 3000, 5, None, "", *["guess"] * server.FAIL_LIMIT):
             last = self.web("POST", "/v1/web/login", {"key": bad})[0]
         self.assertEqual(last, 429)
+
+    def set_password(self, name, text, *more):
+        stdin, server.sys.stdin = server.sys.stdin, io.StringIO(text + "\r\n")
+        try:
+            return self.run_cli("set-password", name, *more)
+        finally:
+            server.sys.stdin = stdin
+
+    def test_a_password_works_on_the_web_page_only(self):
+        self.config(web_page=True)
+
+        def enter(name, password):
+            status, headers, _ = self.web("POST", "/v1/web/login", {"name": name, "password": password})
+            return status, (headers["Set-Cookie"] or "").split(";")[0]
+
+        def works(cookie):
+            return self.web("GET", "/v1/info", cookie=cookie)[0] == 200
+
+        self.assertEqual(enter("ann", "")[0], 401)
+        with self.assertRaises(SystemExit):
+            self.set_password("ann", "short")
+        with self.assertRaises(SystemExit):
+            self.set_password("nobody", "long enough")
+        self.set_password("ann", "corr\u00e8ct horse")
+        self.assertNotIn("horse", self.vault.users_path.read_text())
+        self.assertIn("password", self.run_cli("status"))
+        status, cookie = enter(" Ann ", "corr\u00e8ct horse")
+        self.assertEqual(status, 200)
+        self.assertEqual(json.loads(self.web("GET", "/v1/info", cookie=cookie)[2])["user"], "ann")
+        for name, password in (("ann", "wrong one"), ("bob", "corr\u00e8ct horse"), ("nobody", "x"), (5, None), ("ann", "x" * 999)):
+            self.assertEqual(enter(name, password)[0], 401)
+        # The app's side takes keys only, and the key goes on working.
+        self.assertEqual(self.call("ann", "GET", "/v1/info", token="corr-ct horse")[0], 401)
+        self.assertEqual(self.call("ann", "GET", "/v1/info")[0], 200)
+        by_key = self.sign_in("ann").split(";")[0]
+        self.set_password("ann", "another one")
+        self.assertEqual([works(cookie), works(by_key)], [False, True])
+        cookie = enter("ann", "another one")[1]
+        self.set_password("ann", "", "--remove")
+        self.assertEqual([works(cookie), works(by_key), enter("ann", "another one")[0]], [False, True, 401])
+
+    def test_guessing_at_one_name_from_many_addresses_is_slowed(self):
+        self.config(web_page=True)
+        self.set_password("ann", "long enough")
+        for n in range(server.NAME_FAIL_LIMIT):
+            self.http.throttle.fail("name:ann")
+        self.assertEqual(self.web("POST", "/v1/web/login", {"name": "ann", "password": "long enough"})[0], 429)
+        self.assertEqual(self.web("POST", "/v1/web/login", {"key": self.keys["ann"]})[0], 200)
+
+    def test_owner_commands_leave_running_uploads_alone(self):
+        part = self.vault.uploads_dir / "x.part"
+        part.touch()
+        self.run_cli("status")
+        self.assertTrue(part.exists())
+        self.vault.forget_unfinished()
+        self.assertFalse(part.exists())
 
     def test_clip_length_comes_from_the_header(self):
         def box(kind, body):

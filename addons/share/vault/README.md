@@ -37,18 +37,27 @@ A member cannot delete or rename a folder that holds someone else's clips.
 ## Watch in a browser (off by default)
 
 The vault's own address can open a web page that looks like SimpleClip. People
-sign in with their vault key and see what it lets them see: Shared, their own
+sign in with their vault key, or with a name and password you give them, and see
+what their key lets them see: Shared, their own
 folder and other files. They can search, group by date, game, folder, person or
 bookmark, watch, download and copy a link to a clip. It can't change anything.
 
 ```sh
 $V web-page on      # or deploy with --web
 $V web-page off
+$V set-password alex            # asks for it, 8 characters or more
+$V set-password alex --remove   # only the key works again
 ```
 
 No restart is needed. A copied link opens only for someone with a key.
 "Stay signed in" lasts 30 days, otherwise 12 hours or until the browser closes.
-`new-key` and `remove-user` end that person's sign-ins at once.
+`remove-user` ends all of that person's sign-ins at once, `new-key` those made
+with the key and `set-password` those made with the password. If you no longer
+trust someone's password, change or remove it too: a new key leaves it alone.
+A password works on the web page only. The app needs the key.
+
+On a phone it can be added to the home screen. Swipe a clip sideways for the
+next one and down to close it, and double tap a side to skip 5 seconds.
 
 Clips play as they are, so it depends on the browser: H.264 works everywhere,
 HEVC and AV1 not on every device. When a browser can't play one it says so and

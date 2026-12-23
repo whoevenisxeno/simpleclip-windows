@@ -54,6 +54,7 @@ function sizeText(n) {
   return `${(n / 1e9).toFixed(1)} GB`;
 }
 
+const touch = matchMedia("(hover: none) and (pointer: coarse)").matches;
 const pad = (n) => String(n).padStart(2, "0");
 
 function clock(seconds) {
@@ -372,7 +373,8 @@ function player(clip) {
   video.volume = volume >= 0 && volume <= 1 ? volume : 1;
   video.muted = memory.get("muted", "") === "1";
 
-  const area = h("div", { class: "view loading" }, video, h("div", { class: "spin", "aria-hidden": "true" }, Array.from({ length: 5 }, () => h("i"))));
+  const area = h("div", { class: "view loading" }, video, h("div", { class: "spin", "aria-hidden": "true" }, Array.from({ length: 5 }, () => h("i"))),
+    h("div", { class: "tap", "aria-hidden": "true" }, icon("play")));
   const toggle = h("button", { class: "toggle", onclick: () => playPause() });
   const now = h("div", { class: "time" });
   const seek = h("input", { class: "seek", type: "range", min: 0, max: 1, step: "any", value: 0, "aria-label": "Position" });
@@ -389,7 +391,11 @@ function player(clip) {
   const playPause = () => { if (video.paused) video.play().catch(() => {}); else video.pause(); };
   const fullscreen = () => {
     if (document.fullscreenElement) document.exitFullscreen();
-    else if (screen.requestFullscreen) screen.requestFullscreen().catch(() => {});
+    else if (screen.requestFullscreen) {
+      screen.requestFullscreen()
+        .then(() => touch && video.videoWidth > video.videoHeight && window.screen.orientation?.lock?.("landscape"))
+        .catch(() => {});
+    }
     else video.webkitEnterFullscreen?.();
   };
   const tick = () => {
@@ -408,6 +414,8 @@ function player(clip) {
   };
   const state = () => {
     const word = video.paused ? "Play" : "Pause";
+    area.classList.toggle("still", video.paused);
+    if (video.paused) screen.classList.remove("idle");
     toggle.replaceChildren(icon(word.toLowerCase()));
     toggle.setAttribute("aria-label", word);
     toggle.title = `${word} (Space)`;
@@ -440,8 +448,25 @@ function player(clip) {
   };
 
   const on = (names, run) => { for (const name of names.split(" ")) video.addEventListener(name, run); };
-  on("click", playPause);
-  on("dblclick", fullscreen);
+  let tapped = 0;
+  on("click", (e) => {
+    playPause();
+    if (!touch) return;
+    // Two quick taps on a side skip. The second one undid the first's pause.
+    const box = video.getBoundingClientRect();
+    const side = (e.clientX - box.left) / box.width;
+    const twice = e.timeStamp - tapped < 320;
+    tapped = twice ? 0 : e.timeStamp;
+    if (!twice || (side > 0.35 && side < 0.65)) return;
+    const by = side < 0.5 ? -5 : 5;
+    video.currentTime = Math.max(0, Math.min(length(), video.currentTime + by));
+    const note = h("span", { class: "skip" }, by < 0 ? "-5 s" : "+5 s");
+    note.style[by < 0 ? "left" : "right"] = "14%";
+    note.addEventListener("animationend", () => note.remove());
+    area.querySelector(".skip")?.remove();
+    area.append(note);
+  });
+  on("dblclick", () => { if (!touch) fullscreen(); });
   on("play pause ended", state);
   on("timeupdate progress durationchange seeked", tick);
   on("volumechange", sound);
@@ -450,15 +475,17 @@ function player(clip) {
   on("playing canplay seeked", () => area.classList.remove("loading"));
   on("error", sorry);
   // Sound but no picture means the browser lacks the video format.
+  on("loadedmetadata", () => area.classList.toggle("tall", video.videoHeight > video.videoWidth));
   on("loadeddata", () => { if (!video.videoWidth) sorry(); });
   seek.addEventListener("input", () => { video.currentTime = Number(seek.value); tick(); });
   vol.addEventListener("input", () => { video.volume = Number(vol.value); video.muted = false; });
   let idle;
-  screen.addEventListener("pointermove", () => {
+  for (const name of ["pointermove", "pointerdown"]) screen.addEventListener(name, () => {
     screen.classList.remove("idle");
     clearTimeout(idle);
     idle = setTimeout(() => { if (!video.paused) screen.classList.add("idle"); }, 2200);
   });
+  screen.addEventListener("fullscreenchange", () => screen.dispatchEvent(new Event("pointermove")));
 
   Object.assign(watch, { video, playPause, fullscreen });
   state();
@@ -467,6 +494,26 @@ function player(clip) {
   smooth();
   video.play().catch(() => {});
   return screen;
+}
+
+/** Sideways for the next or previous clip, down to close. */
+function swipes(area) {
+  let from = null;
+  area.addEventListener("touchstart", (e) => {
+    const t = e.touches[0];
+    // The edges belong to the phone's own back gesture.
+    const edge = t.clientX < 24 || t.clientX > innerWidth - 24;
+    from = e.touches.length === 1 && !edge && !document.fullscreenElement ? { x: t.clientX, y: t.clientY, top: $("#watch").scrollTop } : null;
+  }, { passive: true });
+  area.addEventListener("touchend", (e) => {
+    if (!from) return;
+    const x = e.changedTouches[0].clientX - from.x;
+    const y = e.changedTouches[0].clientY - from.y;
+    const { top } = from;
+    from = null;
+    if (Math.abs(x) > 60 && Math.abs(x) > Math.abs(y) * 1.5) watch.step(x < 0 ? 1 : -1);
+    else if (y > 90 && y > Math.abs(x) * 1.5 && top <= 0) closeClip();
+  }, { passive: true });
 }
 
 function stopVideo() {
@@ -485,13 +532,19 @@ function openClip(clip) {
   const dialog = $("#watch");
   const list = view.shown.includes(clip) ? view.shown : vault.clips.filter(inside(clip.folder));
   const at = list.indexOf(clip);
-  watch.step = (by) => { if (list[at + by]) location.replace(link(list[at + by].path)); };
+  watch.step = (by) => {
+    if (!list[at + by]) return;
+    location.replace(link(list[at + by].path));
+    // At once, because phones only allow sound while the tap is being handled.
+    route();
+  };
   const step = (by, glyph, label) => h("button", {
     class: "btn sq", disabled: !list[at + by], title: label, "aria-label": label, onclick: () => watch.step(by),
   }, icon(glyph));
   const front = clip.picture
     ? h("div", { class: "front screen" }, h("div", { class: "view" }, h("img", { src: viewUrl(clip), alt: clip.title })))
     : player(clip);
+  swipes(front.querySelector(".view"));
   const row = (label, value) => value && h("div", {}, h("dt", {}, label), h("dd", {}, value));
   const shared = clip.place === "shared";
   dialog.replaceChildren(
@@ -504,7 +557,7 @@ function openClip(clip) {
         h("h1", { id: "watch-title" }, clip.title),
         h("div", { class: "do" },
           h("a", { class: "btn pri", href: fileUrl(clip.path), download: clip.name }, icon("download"), "Download"),
-          shared && h("button", { class: "btn", onclick: () => copyLink(clip) }, icon("link"), "Copy link")),
+          shared && h("button", { class: "btn", onclick: () => copyLink(clip) }, icon("link"), touch && navigator.share ? "Share link" : "Copy link")),
         clip.tags.length > 0 && h("div", { class: "chips" }, clip.tags.map((t) => h("span", { class: "chip" }, dot(t), t.name))),
         clip.note && h("div", {}, h("span", { class: "lbl" }, "Note"), h("p", { class: "note" }, clip.note)),
         h("dl", {},
@@ -517,11 +570,16 @@ function openClip(clip) {
   if (!dialog.open) dialog.showModal();
   dialog.scrollTop = 0;
   document.body.classList.add("lock");
-  dialog.querySelector(".toggle")?.focus();
+  // On a phone nothing needs a focus ring until a keyboard is used.
+  (touch ? dialog : dialog.querySelector(".toggle"))?.focus();
 }
 
 async function copyLink(clip) {
   const url = location.origin + location.pathname + link(clip.path);
+  if (touch && navigator.share) {
+    try { await navigator.share({ title: clip.title, url }); } catch { /* closed again */ }
+    return;
+  }
   try {
     await navigator.clipboard.writeText(url);
     toast("Link copied. It opens for anyone with a key to this vault.");
@@ -625,7 +683,7 @@ async function update() {
 }
 
 function fail(error) {
-  if (error instanceof SignedOut) signedOut("Your sign-in ended. Enter your key again.");
+  if (error instanceof SignedOut) signedOut("Your sign-in ended. Sign in again.");
   else toast(error.message);
 }
 
@@ -638,7 +696,8 @@ function signedOut(message = "") {
   $("#login").hidden = false;
   $("#login .stack").className = "stack door land";
   $("#key-error").textContent = message;
-  $("#key").focus();
+  // On a phone this would throw the keyboard over the page.
+  chooseWay(way);
 }
 
 function waiting() {
@@ -662,14 +721,39 @@ async function start() {
   }
 }
 
+const WAYS = {
+  password: "Use the name and password you got from the vault's owner.",
+  key: "Use the vault key you have in SimpleClip.",
+};
+let way = memory.get("way", "key") === "password" ? "password" : "key";
+
+function chooseWay(next) {
+  way = next;
+  $("#how").textContent = WAYS[way];
+  for (const b of document.querySelectorAll("[data-how]")) b.setAttribute("aria-pressed", String(b.dataset.how === way));
+  for (const key of Object.keys(WAYS)) {
+    $(`#with-${key}`).hidden = key !== way;
+    $(`#with-${key}`).disabled = key !== way;
+  }
+  if (!touch) $(way === "key" ? "#key" : "#name").focus();
+}
+for (const b of document.querySelectorAll("[data-how]")) {
+  b.addEventListener("click", () => { $("#key-error").textContent = ""; chooseWay(b.dataset.how); });
+}
+
 $("#key-form").addEventListener("submit", async (e) => {
   e.preventDefault();
   const button = $("#enter");
   button.disabled = true;
   $("#key-error").textContent = "";
   try {
-    await ask("/v1/web/login", { key: $("#key").value, keep: $("#keep").checked });
+    await ask("/v1/web/login", {
+      ...(way === "key" ? { key: $("#key").value } : { name: $("#name").value, password: $("#password").value }),
+      keep: $("#keep").checked,
+    });
+    memory.set("way", way);
     $("#key").value = "";
+    $("#password").value = "";
     $("#login .stack").className = "stack door leaving";
     const calm = matchMedia("(prefers-reduced-motion:reduce)").matches;
     await new Promise((done) => { setTimeout(done, calm ? 0 : 280); });
@@ -677,7 +761,7 @@ $("#key-form").addEventListener("submit", async (e) => {
     await start();
   } catch (error) {
     $("#key-error").textContent = error.message;
-    $("#key").select();
+    $(way === "key" ? "#key" : "#password").select();
   }
   button.disabled = false;
 });
@@ -687,6 +771,14 @@ $("#leave").addEventListener("click", async () => {
   signedOut();
 });
 
+$("#main").addEventListener("click", (e) => {
+  const card = e.target.closest("a.clip");
+  if (!card || e.button || e.ctrlKey || e.metaKey || e.shiftKey || e.altKey) return;
+  e.preventDefault();
+  location.hash = card.getAttribute("href");
+  // At once, because phones only allow sound while the tap is being handled.
+  route();
+});
 window.addEventListener("hashchange", route);
 document.addEventListener("visibilitychange", () => {
   if (!document.hidden && vault.info && !watch.clip && Date.now() - vault.at > 60_000) update();

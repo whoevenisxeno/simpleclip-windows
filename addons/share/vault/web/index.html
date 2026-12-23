@@ -8,6 +8,10 @@
 <meta name="robots" content="noindex, nofollow">
 <title>SimpleClip vault</title>
 <link rel="icon" href="/icon.svg" type="image/svg+xml">
+<link rel="apple-touch-icon" href="/icon-180.png">
+<link rel="manifest" href="/manifest.json">
+<meta name="apple-mobile-web-app-title" content="Vault">
+<meta name="apple-mobile-web-app-status-bar-style" content="black">
 <link rel="preload" href="/geist-600.woff2" as="font" type="font/woff2" crossorigin>
 <link rel="stylesheet" href="/app.css">
 <script src="/app.js" defer></script>
@@ -38,9 +42,21 @@
     <form class="front" id="key-form">
       <div class="brand"><img src="/icon.svg" alt="" width="44" height="44">SimpleClip</div>
       <h1>Open the vault</h1>
-      <p class="mut">Sign in with the vault key you use in SimpleClip.</p>
-      <label class="lbl" for="key">Vault key</label>
-      <input class="field" id="key" type="password" autocomplete="current-password" spellcheck="false" autocapitalize="off" placeholder="SCV1-..." aria-describedby="key-error" required>
+      <p class="mut" id="how"></p>
+      <div class="seg" role="group" aria-label="Sign in with">
+        <button type="button" data-how="password">Password</button>
+        <button type="button" data-how="key">Vault key</button>
+      </div>
+      <fieldset id="with-password">
+        <div><label class="lbl" for="name">Name</label>
+        <input class="field" id="name" autocomplete="username" spellcheck="false" autocapitalize="off" autocorrect="off" aria-describedby="key-error" required></div>
+        <div><label class="lbl" for="password">Password</label>
+        <input class="field" id="password" type="password" autocomplete="current-password" aria-describedby="key-error" required></div>
+      </fieldset>
+      <fieldset id="with-key">
+        <div><label class="lbl" for="key">Vault key</label>
+        <input class="field" id="key" type="password" autocomplete="off" spellcheck="false" autocapitalize="off" placeholder="SCV1-..." aria-describedby="key-error" required></div>
+      </fieldset>
       <p id="key-error" class="bad" role="alert"></p>
       <label class="keep"><input type="checkbox" class="sw" id="keep" role="switch" checked><span>Stay signed in on this device</span></label>
       <button class="btn pri big" id="enter">Open vault</button>
@@ -62,7 +78,7 @@
   <main class="main" id="main" tabindex="-1"></main>
 </div>
 
-<dialog id="watch" aria-labelledby="watch-title"></dialog>
+<dialog id="watch" tabindex="-1" aria-labelledby="watch-title"></dialog>
 <div id="toast" role="status"></div>
 <noscript>This page needs JavaScript to show your clips.</noscript>
 </body>
