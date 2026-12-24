@@ -2600,7 +2600,7 @@ dependencies = [
 
 [[package]]
 name = "sc-core"
-version = "8.8.0"
+version = "8.9.0"
 dependencies = [
  "crossbeam-channel",
  "directories",
@@ -2613,7 +2613,7 @@ dependencies = [
 
 [[package]]
 name = "sc-ffmpeg"
-version = "8.8.0"
+version = "8.9.0"
 dependencies = [
  "ab_glyph",
  "crossbeam-channel",
@@ -2625,7 +2625,7 @@ dependencies = [
 
 [[package]]
 name = "sc-share"
-version = "2.11.0"
+version = "2.12.0"
 dependencies = [
  "base64",
  "clipboard-win",

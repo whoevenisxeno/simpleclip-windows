@@ -374,7 +374,15 @@ fn set_up(app: &mut App, name: &str) {
             verified: true,
         }),
         "request" => app.requests.push((demo_peer(), Instant::now())),
-        "setup" => app.tab = Tab::Setup,
+        "setup" => {
+            app.tab = Tab::Setup;
+            if let Some(i) = &mut app.vault.info {
+                i.web = Some(crate::vault::Web {
+                    password: true,
+                    sessions: 2,
+                });
+            }
+        }
         _ => {}
     }
 }

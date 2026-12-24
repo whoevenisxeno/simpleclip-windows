@@ -1,10 +1,16 @@
 # Clip sharing changelog
 
+## 2.12.0
+
+### Added
+- Setup has a **Vault web page** section when your vault's web page is on: set, change or remove your password for it, open the page, and sign out every browser at once. The app always uses your key, which can do more than the password. Needs vault server 1.9.0.
+
 ## Vault server 1.9.0
 
 ### Added
 - A web page for the vault, at the vault's own address. Sign in with your vault key and watch, search, download and link to the clips from any browser or phone, in SimpleClip's look. It shows what your key lets you see and can't change anything. Off by default: the owner turns it on with `server.py web-page on` or `deploy.sh --web`. See the server notes and SECURITY.md.
 - The owner can give someone a password for the web page with `server.py set-password NAME`. They sign in with their name and that password, for when they don't have the full key at hand.
+- Settings on the web page: choose whether a clip stops, repeats or goes on to the next one. Signed in with the key you can also set, change or remove your own password, see and sign out your other devices and, as an admin, allow other kinds of files. A password only lets you watch.
 - The page is made for phones too: menu at the bottom, the phone's own video player, swipe between clips, and it can be added to the home screen.
 - The clip list says how long each mp4 and mov runs.
 

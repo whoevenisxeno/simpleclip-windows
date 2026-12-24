@@ -40,7 +40,12 @@ The vault's own address can open a web page that looks like SimpleClip. People
 sign in with their vault key, or with a name and password you give them, and see
 what their key lets them see: Shared, their own
 folder and other files. They can search, group by date, game, folder, person or
-bookmark, watch, download and copy a link to a clip. It can't change anything.
+bookmark, watch, download and copy a link to a clip. It can't change clips or files.
+
+The key outranks the password. Signed in with the key, **Settings** lets people
+set, change or remove their own password, see where they are signed in and sign
+those out, and an admin allow other kinds of files. Signed in with a password
+they can only watch. The app does the same under Setup, **Vault web page**.
 
 ```sh
 $V web-page on      # or deploy with --web

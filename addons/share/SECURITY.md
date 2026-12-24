@@ -173,8 +173,16 @@ Off unless the vault's owner turns it on (`web-page on`).
   only a slow, salted hash (scrypt), and slows down guessing both per address and
   per name. Someone guessing at your name can make you wait a few minutes to use
   your password. Your key still works meanwhile.
-- A sign-in can look and download. It can't upload, rename, move, delete or
-  change settings, even for an admin.
+- A sign-in can look and download. It can't upload, rename, move or delete, even
+  for an admin. Made with the key, it can also change that person's own password, end their
+  own sign-ins and, for an admin, allow other kinds of files.
+- A password is worth less than the key on purpose. A sign-in made with it can
+  only watch, so whoever guesses it can't change it, lock you out, see your other
+  sign-ins or change the vault. They can still watch everything you can,
+  including your own folder. From the app, or signed in with the key, you can
+  change the password, which ends every sign-in made with the old one.
+- A browser left signed in with the key is enough to set a new password. Settings
+  lists every sign-in, to end any you don't know.
 - It lasts 30 days with "Stay signed in", otherwise 12 hours at most. Signing
   out, changing the key or password it was made with, or removing the person
   ends it. On a shared computer, switch

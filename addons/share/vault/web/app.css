@@ -141,6 +141,16 @@ button.chip:hover{background:var(--s3);color:var(--tx)}
 .item>div>*{display:block}
 .item>.ic{color:var(--tx2)}
 
+/* Settings */
+#settings{max-width:760px}
+.item>.seg{flex:none;width:auto}
+.form{padding:18px;display:flex;flex-direction:column;gap:14px}
+.form .lbl{display:block;margin-bottom:7px}
+.form .bad:empty{display:none}
+.form .do,.after{display:flex;flex-wrap:wrap;gap:8px}
+.after{margin-top:12px}
+.pair{display:grid;grid-template-columns:repeat(auto-fit,minmax(200px,1fr));gap:14px}
+
 /* Watching */
 #watch{border:0;width:100%;height:100%;max-width:none;max-height:none;background:var(--bg);color:var(--tx);overflow:auto;overscroll-behavior:contain;outline:0}
 #watch::backdrop{background:#000}
@@ -247,6 +257,8 @@ noscript{position:fixed;inset:0;display:grid;place-items:center}
   .btn{height:44px}.btn.sq{width:44px}
   .crumb a{padding:8px 0}
   .group{margin-top:24px}
+  .item:has(.seg){flex-direction:column;align-items:stretch}
+  .item>.seg{width:100%}
   .clip>b{font-size:15px}
   .dim,.tags{font-size:12.5px}
   .grid:has(.folder){grid-template-columns:repeat(2,minmax(0,1fr));gap:18px 14px}

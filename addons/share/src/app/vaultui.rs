@@ -155,6 +155,7 @@ pub struct VaultState {
     open_peek: BTreeSet<String>,
     pub details: Option<Details>,
     pub key_text: String,
+    pub web_password: String,
     error: Option<String>,
     loaded: bool,
     listing: Option<Slot<Result<Listing, String>>>,

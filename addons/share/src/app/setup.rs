@@ -33,6 +33,68 @@ fn switch(s: &mut Section, title: &str, hint: &str, on: &mut bool) -> bool {
     changed
 }
 
+/// Your sign-in on the vault's web page. The app has the key, so it decides.
+fn web_page(app: &mut App, ui: &mut egui::Ui, ctx: &egui::Context) {
+    let Some(info) = app.vault.info.clone() else {
+        return;
+    };
+    let Some(web) = info.web else {
+        return;
+    };
+    let url = app.vault.client().map(|c| c.url().to_string());
+    let (mut set, mut remove, mut sign_out) = (false, false, false);
+    widgets::section(ui, Some("Vault web page"), |s| {
+        s.row(
+            "Watch in a browser",
+            "Your vault key can do everything there. A password can only watch.",
+            |ui| {
+                if let Some(url) = &url {
+                    if quiet_button(ui, None, "Open").clicked() {
+                        ui.ctx().open_url(egui::OpenUrl::new_tab(url));
+                    }
+                }
+            },
+        );
+        let hint = format!(
+            "{} Your name there: {}",
+            if web.password { "On." } else { "Not set." },
+            info.user
+        );
+        s.row("Password", &hint, |ui| {
+            let long = (8..=200).contains(&app.vault.web_password.chars().count());
+            let action = if web.password { "Change" } else { "Set" };
+            set = button_if(ui, long, Tone::Primary, None, action);
+            let hint = widgets::hint(ui, "8 characters or more");
+            ui.add(
+                egui::TextEdit::singleline(&mut app.vault.web_password)
+                    .password(true)
+                    .hint_text(hint)
+                    .desired_width(170.0),
+            );
+            remove = web.password && quiet_button(ui, None, "Remove").clicked();
+        });
+        if web.sessions > 0 {
+            let hint = format!(
+                "You are signed in on {} browser{}. The app stays connected.",
+                web.sessions,
+                if web.sessions == 1 { "" } else { "s" }
+            );
+            s.row("Sign out everywhere", &hint, |ui| {
+                sign_out = quiet_button(ui, None, "Sign out").clicked();
+            });
+        }
+    });
+    if set {
+        let password = std::mem::take(&mut app.vault.web_password);
+        app.vault
+            .act(ctx, move |c| c.set_web_password(Some(&password)));
+    } else if remove {
+        app.vault.act(ctx, |c| c.set_web_password(None));
+    } else if sign_out {
+        app.vault.act(ctx, |c| c.sign_out_web());
+    }
+}
+
 /// How sharing behaves.
 fn preferences(app: &mut App, ui: &mut egui::Ui) {
     let before = app.settings.prefs.clone();
@@ -327,6 +389,7 @@ pub fn show(app: &mut App, ui: &mut egui::Ui, ctx: &egui::Context) {
     if take(&mut app.help.test) == Some(false) {
         app.note(false, "No popup: SimpleClip's recorder isn't answering");
     }
+    web_page(app, ui, ctx);
     preferences(app, ui);
     widgets::section(ui, Some("Connection"), |s| {
         let busy = app.help.check.is_some();

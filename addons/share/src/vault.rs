@@ -14,7 +14,7 @@ use std::time::Duration;
 
 const PREFIX: &str = "SCV1-";
 /// The vault server released with this version of the add-on.
-pub const SERVER_VERSION: &str = "1.8.0";
+pub const SERVER_VERSION: &str = "1.9.0";
 /// The first server that can update itself.
 const FIRST_SELF_UPDATING: (u32, u32, u32) = (1, 6, 0);
 /// Small enough to pass through proxies with request size limits.
@@ -132,10 +132,20 @@ pub struct Info {
     pub other_files: bool,
     /// The vault-wide choice, which only an admin is told.
     pub other_files_setting: Option<bool>,
+    /// The vault's web page. None when it is off or the vault doesn't know it.
+    pub web: Option<Web>,
     /// Lets an app tell this vault from another machine at a home address.
     pub id: String,
     /// Addresses on the vault's own network that skip the tunnel.
     pub lan: Vec<String>,
+}
+
+/// How you can sign in on the vault's web page.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default)]
+pub struct Web {
+    pub password: bool,
+    pub sessions: usize,
 }
 
 fn version_numbers(v: &str) -> Option<(u32, u32, u32)> {
@@ -504,6 +514,21 @@ impl Client {
             serde_json::json!({ "other_files": allowed }),
         )
         .map(|_| ())
+    }
+
+    /// Your password for the vault's web page. None takes it away.
+    pub fn set_web_password(&self, password: Option<&str>) -> Result<(), String> {
+        self.post(
+            "/v1/web/password",
+            serde_json::json!({ "password": password }),
+        )
+        .map(|_| ())
+    }
+
+    /// Signs you out of the vault's web page in every browser.
+    pub fn sign_out_web(&self) -> Result<(), String> {
+        self.post("/v1/web/signout", serde_json::json!({}))
+            .map(|_| ())
     }
 
     /// Tells the other members we are sharing, with our invite code. It lapses

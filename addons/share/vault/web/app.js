@@ -163,7 +163,7 @@ async function load() {
 
 // -- the page ------------------------------------------------------------
 
-const PLACES = { shared: "Shared", mine: "My folder", files: FILES };
+const PLACES = { shared: "Shared", mine: "My folder", files: FILES, settings: "Settings" };
 const GROUPS = { date: "Date", game: "Game", folder: "Folder", person: "Person", bookmark: "Bookmark" };
 const NO_BOOKMARK = "No bookmark";
 const KEYS = {
@@ -182,9 +182,10 @@ function drawSide() {
   const rows = [["shared", "clips", count("shared")]];
   if (info.role !== "viewer") rows.push(["mine", "person", count("mine")]);
   if (vault.files.length) rows.push(["files", "files", vault.files.length]);
+  rows.push(["settings", "settings"]);
   $("#nav").replaceChildren(...rows.map(([place, glyph, n]) => h("a", {
     class: "nav", href: `#/${place}`, "aria-current": view.place === place && "page",
-  }, icon(glyph), PLACES[place], h("em", {}, String(n)))));
+  }, icon(glyph), PLACES[place], n != null && h("em", {}, String(n)))));
   $("#vault-name").textContent = info.name;
   document.title = info.name;
   const share = info.quota ? info.used / info.quota : 0;
@@ -358,9 +359,116 @@ function drawFiles() {
       : [empty("No other files", "Files that are not clips show up here.")]));
 }
 
+// -- settings ------------------------------------------------------------
+
+const ENDS = { stop: "Stop", next: "Play the next", again: "Repeat" };
+
+const setting = (title, text, control) => h("div", { class: "item" }, h("div", {}, h("b", {}, title), h("span", { class: "dim" }, text)), control);
+
+/** Runs a change, then shows the settings as they are now. */
+async function change(button, path, body, done, error) {
+  button.disabled = true;
+  if (error) error.textContent = "";
+  try {
+    await ask(`/v1/web/${path}`, body);
+    toast(done);
+    await drawSettings();
+  } catch (problem) {
+    if (error && !(problem instanceof SignedOut)) error.textContent = problem.message; else fail(problem);
+  }
+  button.disabled = false;
+}
+
+function passwordForm(account) {
+  const name = vault.info.user;
+  const field = (id, label, complete) => h("div", {}, h("label", { class: "lbl", for: id }, label),
+    h("input", { class: "field", id, type: "password", autocomplete: complete, maxlength: 200, minlength: complete === "new-password" && 8, "aria-describedby": "password-error", required: true }));
+  const fresh = field("fresh", "New password", "new-password");
+  const again = field("again", "New password once more", "new-password");
+  const value = (box) => box.querySelector("input").value;
+  const error = h("p", { id: "password-error", class: "bad", role: "alert" });
+  const save = h("button", { class: "btn pri" }, account.password ? "Change password" : "Set password");
+  const remove = account.password && h("button", {
+    class: "btn", type: "button",
+    onclick: () => {
+      if (confirm("Remove your password? Only your vault key will open the vault then.")) change(remove, "password", { password: null }, "Password removed", error);
+    },
+  }, "Remove");
+  return h("form", {
+    class: "list form",
+    onsubmit: (e) => {
+      e.preventDefault();
+      if (value(fresh) !== value(again)) { error.textContent = "The two new passwords are not the same."; again.querySelector("input").select(); return; }
+      change(save, "password", { password: value(fresh) }, account.password ? "Password changed" : "Password set", error);
+    },
+  }, h("p", { class: "mut" }, "Sign in on this page with the name ", h("b", {}, name), " and this password, without the full key. It can only watch: settings and the app need the key."),
+  // For password managers, which need to know whose password this is.
+  h("input", { type: "text", autocomplete: "username", value: name, hidden: true, readonly: true }),
+  h("div", { class: "pair" }, fresh, again), error, h("div", { class: "do" }, save, remove));
+}
+
+function deviceList(sessions) {
+  const others = sessions.length > 1 && h("button", {
+    class: "btn", onclick: () => change(others, "signout", {}, "Signed out everywhere else"),
+  }, "Sign out all others");
+  return [h("div", { class: "list" }, sessions.map((s) => {
+    const out = !s.here && h("button", {
+      class: "btn", "aria-label": `Sign out ${s.browser}`, onclick: () => change(out, "signout", { id: s.id }, "Signed out"),
+    }, "Sign out");
+    return setting(s.browser, `${s.here ? "This device \u2022 " : ""}Signed in ${when(s.began)} with ${s.how === "key" ? "the vault key" : "the password"}`, out);
+  })), others && h("div", { class: "after" }, others)];
+}
+
+async function drawSettings() {
+  if (!$("#settings")) $("#main").replaceChildren(h("h1", {}, PLACES.settings), h("div", { id: "settings" }));
+  const box = $("#settings");
+  let account;
+  try { account = await ask("/v1/web/account"); } catch (error) {
+    if (error instanceof SignedOut) { fail(error); return; }
+    box.replaceChildren(empty("The settings didn't open", error.message, h("button", { class: "btn", onclick: drawSettings }, "Try again")));
+    return;
+  }
+  // Someone may have gone elsewhere, or signed out, meanwhile.
+  if (!box.isConnected || !vault.info) return;
+  const { info } = vault;
+  const end = memory.get("end", "stop");
+  const ends = h("div", { class: "seg", role: "group", "aria-label": "When a clip ends" }, Object.entries(ENDS).map(([key, label]) => h("button", {
+    "aria-pressed": String(key === end),
+    onclick: (e) => {
+      memory.set("end", key);
+      for (const b of ends.children) b.setAttribute("aria-pressed", String(b === e.currentTarget));
+    },
+  }, label)));
+  const kinds = h("input", {
+    type: "checkbox", class: "sw", role: "switch", "aria-label": "Other kinds of files", checked: info.other_files_setting,
+    onchange: async () => {
+      const allowed = kinds.checked;
+      kinds.disabled = true;
+      try {
+        await ask("/v1/web/other-files", { other_files: allowed });
+        info.other_files_setting = allowed;
+        toast(allowed ? "Other files are allowed" : "Only clips and pictures are allowed");
+      } catch (error) { kinds.checked = !allowed; fail(error); }
+      kinds.disabled = false;
+    },
+  });
+  const strong = account.how === "key";
+  box.replaceChildren(...[
+    !strong && section("Sign-in", "With your password", h("div", { class: "list" },
+      setting("Watching only", "Sign out and in again with your vault key to change the password, see your devices or change the vault."))),
+    strong && section("Password", account.password ? "On" : "Not set", passwordForm(account)),
+    strong && section("Signed in", amount(account.sessions.length, "device"), h("div", {}, deviceList(account.sessions))),
+    section("Watching", "On this device", h("div", { class: "list" }, setting("When a clip ends", "Playing the next one leaves full screen.", ends))),
+    section("Vault", info.name, h("div", { class: "list" },
+      setting("Space", `${sizeText(info.used)} of ${sizeText(info.quota)} used, ${sizeText(info.user_used)} by you`),
+      info.role === "admin" && strong
+        && setting("Other kinds of files", "Members may add any file, not only clips and pictures.", kinds))),
+  ].filter(Boolean));
+}
+
 function draw() {
   drawSide();
-  if (view.place === "files") drawFiles(); else drawClips();
+  if (view.place === "settings") drawSettings(); else if (view.place === "files") drawFiles(); else drawClips();
 }
 
 // -- watching ------------------------------------------------------------
@@ -391,6 +499,8 @@ function cantPlay(video, clip, area) {
 
 function watchLoading(video, clip, sorry) {
   video.addEventListener("error", sorry);
+  video.loop = memory.get("end", "stop") === "again";
+  video.addEventListener("ended", () => { if (watch.video === video && memory.get("end", "stop") === "next") watch.step(1); });
   // Sound but no picture means the browser lacks the video format.
   video.addEventListener("loadeddata", () => { if (!video.videoWidth) sorry(); });
   setTimeout(() => { if (watch.video === video && !video.paused && video.readyState < 3) reportTrouble(video, clip, "slow after 15 s"); }, 15_000);
@@ -684,7 +794,7 @@ function route() {
     return;
   }
   hideClip();
-  if (place === "files") show(place, place);
+  if (place === "files" || place === "settings") show(place, place);
   else if (path === place || vault.folders.includes(path)) show(place, path);
   else {
     toast("That is not in the vault any more");
@@ -697,6 +807,8 @@ function route() {
 async function update() {
   try {
     if (await load() && drawn) {
+      // Never redraw the settings under someone who is typing a password.
+      if (view.place === "settings") { drawSide(); return true; }
       const typing = document.activeElement?.id === "search";
       draw();
       if (typing) $("#search")?.focus();

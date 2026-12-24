@@ -261,6 +261,75 @@ class VaultTest(unittest.TestCase):
         self.set_password("ann", "", "--remove")
         self.assertEqual([works(cookie), works(by_key), enter("ann", "another one")[0]], [False, True, 401])
 
+    def test_people_manage_their_own_sign_in_on_the_web_page(self):
+        def account(cookie):
+            status, _, data = self.web("GET", "/v1/web/account", cookie=cookie)
+            return json.loads(data) if status == 200 else status
+
+        def post(cookie, what, body, **headers):
+            return self.web("POST", f"/v1/web/{what}", body, cookie, **headers)[0]
+
+        def enter(password):
+            status, headers, _ = self.web("POST", "/v1/web/login", {"name": "ann", "password": password},
+                                          User_Agent="Mozilla/5.0 (Linux; Android 14) Firefox/130 <b>")
+            return (headers["Set-Cookie"] or "").split(";")[0] if status == 200 else status
+
+        key, bob = (self.sign_in(who).split(";")[0] for who in ("ann", "bob"))
+        for what in ("password", "signout", "other-files", "nonsense"):
+            self.assertEqual(post(None, what, {}), 401)
+        self.assertEqual(account(None), 401)
+        self.assertEqual(post(key, "password", {"password": "made up one"}, Content_Type="text/plain"), 415)
+        for bad in ({}, {"password": "short"}, {"password": 5}, {"password": "x" * 201}):
+            self.assertEqual(post(key, "password", bad), 400)
+        self.assertFalse(account(key)["password"])
+        self.assertEqual(post(key, "password", {"password": "made up one"}), 200)
+        one, two = enter("made up one"), enter("made up one")
+        got = account(key)
+        self.assertEqual((got["password"], got["how"], len(got["sessions"]), got["sessions"][0]["here"]), (True, "key", 3, True))
+        self.assertEqual(got["sessions"][1]["browser"], "Firefox on Android")
+        self.assertNotIn(self.vault.sessions[server.token_hash(one.split("=")[1])]["key"], json.dumps(got))
+        # A password can be guessed, so it only watches: it can't lock out the key or see where else it is used.
+        for what, body in (("password", {"password": "made up two"}), ("password", {"password": None}), ("signout", {}), ("other-files", {"other_files": True})):
+            self.assertEqual(post(one, what, body), 403)
+        self.assertEqual([(s["how"], s["here"]) for s in account(one)["sessions"]], [("password", True)])
+        # Nobody reaches anyone else's sign-ins.
+        theirs = account(bob)["sessions"][0]["id"]
+        self.assertEqual(post(key, "signout", {"id": theirs}), 200)
+        self.assertEqual([account(bob)["how"], account(one)["how"]], ["key", "password"])
+        self.assertEqual(post(key, "signout", {"id": account(one)["sessions"][0]["id"]}), 200)
+        self.assertEqual([account(one), account(two)["how"]], [401, "password"])
+        self.assertEqual(post(key, "signout", {}), 200)
+        self.assertEqual([account(two), len(account(key)["sessions"]), account(bob)["how"]], [401, 1, "key"])
+        one = enter("made up one")
+        self.assertEqual(post(key, "password", {"password": "made up two"}), 200)
+        self.assertEqual([account(one), enter("made up one")], [401, 401])
+        self.assertEqual(post(key, "password", {"password": None}), 200)
+        self.assertEqual([enter("made up two"), account(key)["password"]], [401, False])
+
+    def test_the_app_manages_the_web_sign_ins_with_its_key(self):
+        def web():
+            return self.call("ann", "GET", "/v1/info")[1]["web"]
+
+        json_type = {"Content-Type": "application/json"}
+        self.assertIsNone(web())
+        self.sign_in("ann")
+        self.assertEqual(web(), {"password": False, "sessions": 1})
+        self.assertEqual(self.call("ann", "POST", "/v1/web/password", {"password": "made up one"}, json_type)[0], 200)
+        self.assertEqual(web(), {"password": True, "sessions": 1})
+        self.assertEqual(self.call("ann", "POST", "/v1/web/signout", {}, json_type)[0], 200)
+        self.assertEqual(self.call("ann", "POST", "/v1/web/password", {"password": None}, json_type)[0], 200)
+        self.assertEqual(web(), {"password": False, "sessions": 0})
+        self.assertEqual(self.call("nobody", "POST", "/v1/web/signout", {}, json_type)[0], 401)
+
+    def test_only_an_admin_with_the_key_allows_other_files_on_the_web_page(self):
+        self.config(web_page=True)
+        self.set_password("root", "long enough")
+        by_password = self.web("POST", "/v1/web/login", {"name": "root", "password": "long enough"})[1]["Set-Cookie"].split(";")[0]
+        for cookie, status in ((self.sign_in("ann"), 403), (by_password, 403), (self.sign_in("root"), 200)):
+            self.assertFalse(self.vault.other_files_setting())
+            self.assertEqual(self.web("POST", "/v1/web/other-files", {"other_files": True}, cookie.split(";")[0])[0], status)
+        self.assertTrue(self.vault.other_files_setting())
+
     def test_guessing_at_one_name_from_many_addresses_is_slowed(self):
         self.config(web_page=True)
         self.set_password("ann", "long enough")
