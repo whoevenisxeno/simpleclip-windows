@@ -20,6 +20,31 @@ pub struct Tag {
     pub color: [u8; 3],
 }
 
+/// The colours SimpleClip offers for bookmarks.
+pub const COLORS: [[u8; 3]; 8] = [
+    [0xff, 0x45, 0x3a],
+    [0xff, 0x9f, 0x0a],
+    [0xff, 0xd6, 0x0a],
+    [0x30, 0xd1, 0x58],
+    [0x64, 0xd2, 0xff],
+    [0x0a, 0x84, 0xff],
+    [0xbf, 0x5a, 0xf2],
+    [0xff, 0x37, 0x5f],
+];
+/// The most a vault keeps on one clip.
+const MAX_TAGS: usize = 8;
+
+/// Adds the tag, or takes it off if it is there.
+pub fn toggle_tag(tags: &mut Vec<Tag>, tag: &Tag) {
+    match tags.iter().position(|t| t.name == tag.name) {
+        Some(at) => {
+            tags.remove(at);
+        }
+        None if tags.len() < MAX_TAGS => tags.push(tag.clone()),
+        None => {}
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct LocalClip {
     pub path: PathBuf,

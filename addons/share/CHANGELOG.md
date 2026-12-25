@@ -1,5 +1,21 @@
 # Clip sharing changelog
 
+## 2.13.0
+
+### Added
+- Bookmarks while you watch: click one under the clip, or press 1 to 9, to put it on or take it off. "New" makes one on the spot, and "Funny" is always there.
+- Chips above the clips show everything with one bookmark, from this folder and the ones below.
+
+### Changed
+- The vault opens on its folders, like a file manager. Inside any folder, sort by date, name, size, game or person, either way round.
+- Folders show a picture of their newest clip and how much they hold.
+- Vault clips start sooner, previews load more at a time, and switching between Shared and My folder shows the last list at once.
+
+### Fixed
+- Sound and picture stay together. The picture could fall behind on 1080p60 HEVC clips, so the sound finished first, because only one processor core was decoding. It now uses several. While a clip was loading, the player also counted the wait as sound already played, so the sound ran late and went on after the picture.
+- Playing a vault clip again after it ended works. Before, it stopped at once.
+- Two quick changes to a clip's bookmarks no longer undo each other.
+
 ## 2.12.0
 
 ### Added
@@ -8,9 +24,11 @@
 ## Vault server 1.9.0
 
 ### Added
-- A web page for the vault, at the vault's own address. Sign in with your vault key and watch, search, download and link to the clips from any browser or phone, in SimpleClip's look. It shows what your key lets you see and can't change anything. Off by default: the owner turns it on with `server.py web-page on` or `deploy.sh --web`. See the server notes and SECURITY.md.
+- A web page for the vault, at the vault's own address. Sign in with your vault key and watch, search, download and link to the clips from any browser or phone, in SimpleClip's look. It shows what your key lets you see. Off by default: the owner turns it on with `server.py web-page on` or `deploy.sh --web`. See the server notes and SECURITY.md.
 - The owner can give someone a password for the web page with `server.py set-password NAME`. They sign in with their name and that password, for when they don't have the full key at hand.
 - Settings on the web page: choose whether a clip stops, repeats or goes on to the next one. Signed in with the key you can also set, change or remove your own password, see and sign out your other devices and, as an admin, allow other kinds of files. A password only lets you watch.
+- Tags on the web page: signed in with the key, tap one under a clip you may change to put it on or take it off, or make a new one. Keys 1 to 9 do the same.
+- The page opens on the folders. Sort them and the clips by date, name, size, game or person, either way round, or show every clip with one tag.
 - The page is made for phones too: menu at the bottom, the phone's own video player, swipe between clips, and it can be added to the home screen.
 - The clip list says how long each mp4 and mov runs.
 

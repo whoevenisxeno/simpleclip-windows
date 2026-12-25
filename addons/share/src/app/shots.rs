@@ -2,7 +2,7 @@
 //! save a picture of each and quit. Nothing real is read, saved or opened.
 
 use super::hosting::Way;
-use super::library::{Group, View};
+use super::library::{Group, Sort, View};
 use super::modal::Dialog;
 use super::picker::{item_of, Picker, Target};
 use super::thumbs::Source;
@@ -291,7 +291,7 @@ fn set_up(app: &mut App, name: &str) {
                 .selected
                 .insert("sc-rainbowsix-20261125-220100.mp4".into());
         }
-        "vault-games" => app.vault.view.group = Group::Game,
+        "vault-games" => app.vault.view.sort = Sort::Game,
         "vault-details" => app.vault.open_details("sc-valorant-20261127-201500.mp4"),
         "vault-files" | "vault-files-open" => {
             app.vault.other_view = true;

@@ -11,6 +11,7 @@ use eframe::egui::{
     self, pos2, text::LayoutJob, text::TextWrapping, vec2, Align2, Color32, FontFamily, FontId,
     Rect, Response, RichText, Rounding, Sense, Stroke, Ui,
 };
+use std::cmp::Ordering;
 use std::collections::BTreeSet;
 use std::time::SystemTime;
 
@@ -70,6 +71,7 @@ impl Item {
     fn detail(&self) -> String {
         if self.dir {
             return match self.count {
+                0 => "Empty".into(),
                 1 => "1 item".into(),
                 n => format!("{n} items"),
             };
@@ -103,10 +105,40 @@ pub enum Group {
     Bookmark,
 }
 
+/// The order inside a folder. The words say what comes first.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Sort {
+    #[default]
+    Newest,
+    Name,
+    Biggest,
+    Game,
+    Person,
+}
+
+impl Sort {
+    fn order(self, a: &Item, b: &Item) -> Ordering {
+        let text = |a: &str, b: &str| a.to_lowercase().cmp(&b.to_lowercase());
+        match self {
+            Sort::Newest => b.taken.cmp(&a.taken),
+            Sort::Biggest => b.bytes.cmp(&a.bytes),
+            Sort::Game if !a.dir => text(&a.game, &b.game).then(b.taken.cmp(&a.taken)),
+            Sort::Person if !a.dir => text(&a.owner, &b.owner).then(b.taken.cmp(&a.taken)),
+            _ => Ordering::Equal,
+        }
+        .then_with(|| text(&a.title(), &b.title()))
+        .then_with(|| a.id.cmp(&b.id))
+    }
+}
+
 #[derive(Default)]
 pub struct View {
     pub search: String,
     pub group: Group,
+    pub sort: Sort,
+    /// The other way round.
+    pub back: bool,
+    /// The one heading to show, or in folders the one bookmark.
     pub only: Option<String>,
     pub list: bool,
     pub selected: BTreeSet<String>,
@@ -171,6 +203,35 @@ pub fn toolbar(
         search_box(ui, &mut view.search);
         if widgets::segmented(ui, &mut view.group, groups) {
             view.only = None;
+        }
+        extra(ui);
+    });
+}
+
+/// The search box and how to sort, for a listing with folders.
+pub fn sort_bar(ui: &mut Ui, view: &mut View, people: bool, extra: impl FnOnce(&mut Ui)) {
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing.x = 10.0;
+        search_box(ui, &mut view.search);
+        let mut by = vec![
+            (Sort::Newest, "Date"),
+            (Sort::Name, "Name"),
+            (Sort::Biggest, "Size"),
+            (Sort::Game, "Game"),
+        ];
+        if people {
+            by.push((Sort::Person, "Person"));
+        }
+        if widgets::segmented(ui, &mut view.sort, &by) {
+            view.back = false;
+        }
+        let (glyph, word) = if view.back {
+            ("\u{E74A}", "Up")
+        } else {
+            ("\u{E74B}", "Down")
+        };
+        if widgets::icon_button(ui, glyph, word, "Reverse the order", false).clicked() {
+            view.back = !view.back;
         }
         extra(ui);
     });
@@ -301,31 +362,54 @@ pub fn visible<'a>(items: &'a [Item], view: &View, folder: &str) -> Vec<&'a Item
     let below = |i: &Item| {
         folder.is_empty() || i.folder == folder || i.folder.starts_with(&format!("{folder}/"))
     };
-    let mut out: Vec<&Item> = if view.group == Group::Folder {
+    let folders = view.group == Group::Folder;
+    let mut out: Vec<&Item> = if folders {
+        let tag = view.only.as_deref();
         items
             .iter()
             // Searching looks inside every folder below, as a file manager does.
             .filter(|i| {
-                if needle.is_empty() {
+                if needle.is_empty() && tag.is_none() {
                     i.folder == folder
                 } else {
                     below(i)
                 }
             })
+            .filter(|i| tag.is_none_or(|tag| i.tags.iter().any(|t| t.name == tag)))
             .filter(|i| matches(i))
             .collect()
     } else {
         items.iter().filter(|i| !i.dir && matches(i)).collect()
     };
+    let (sort, back) = if folders {
+        (view.sort, view.back)
+    } else {
+        (Sort::Newest, false)
+    };
     out.sort_by(|a, b| {
-        b.dir.cmp(&a.dir).then_with(|| {
-            if a.dir {
-                a.name.to_lowercase().cmp(&b.name.to_lowercase())
-            } else {
-                b.taken.cmp(&a.taken).then_with(|| a.name.cmp(&b.name))
-            }
-        })
+        let order = sort.order(a, b);
+        b.dir
+            .cmp(&a.dir)
+            .then(if back { order.reverse() } else { order })
     });
+    out
+}
+
+/// The bookmarks on the clips in `folder` and below, and on how many.
+fn tags_below(items: &[Item], folder: &str) -> Vec<(Tag, usize)> {
+    let start = format!("{folder}/");
+    let mut out: Vec<(Tag, usize)> = Vec::new();
+    for tag in items
+        .iter()
+        .filter(|i| folder.is_empty() || i.folder == folder || i.folder.starts_with(&start))
+        .flat_map(|i| &i.tags)
+    {
+        match out.iter_mut().find(|(t, _)| t.name == tag.name) {
+            Some((_, n)) => *n += 1,
+            None => out.push((tag.clone(), 1)),
+        }
+    }
+    out.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.name.cmp(&b.0.name)));
     out
 }
 
@@ -400,16 +484,42 @@ fn picture(ui: &Ui, thumbs: &mut Thumbs, item: &Item, rect: Rect, rounding: f32)
     let p = pal_ui(ui);
     let round = Rounding::same(rounding);
     if item.dir {
-        ui.painter().rect_filled(rect, round, p.card);
-        ui.painter()
-            .rect_stroke(rect, round, Stroke::new(1.0_f32, p.line));
-        ui.painter().text(
-            rect.center(),
-            Align2::CENTER_CENTER,
-            icon::FOLDER,
-            FontId::new((rect.height() * 0.38).min(46.0), theme::icons()),
-            p.accent,
-        );
+        // Two sheets behind a picture of what is inside, as on the web page.
+        let step = (rect.height() * 0.045).max(2.0);
+        let sheet = |n: f32| {
+            Rect::from_min_size(
+                rect.min + vec2(step * n, step * (2.0 - n)),
+                rect.size() - vec2(step * 2.0, step * 2.0),
+            )
+        };
+        for (n, light) in [(2.0, 0.10), (1.0, 0.22)] {
+            ui.painter()
+                .rect_filled(sheet(n), round, mix(p.card, p.text, light));
+            ui.painter()
+                .rect_stroke(sheet(n), round, Stroke::new(1.0_f32, p.card));
+        }
+        let front = sheet(0.0);
+        let shown = thumbs.get(&item.preview).map(|t| t.id());
+        ui.painter().rect_filled(front, round, p.card_hi);
+        if let Some(id) = shown {
+            egui::Image::new(egui::load::SizedTexture::new(id, front.size()))
+                .rounding(round)
+                .paint_at(ui, front);
+        }
+        let glyph = |at, size, color| {
+            let font = FontId::new(size, theme::icons());
+            ui.painter()
+                .text(at, Align2::CENTER_CENTER, icon::FOLDER, font, color);
+        };
+        if shown.is_none() {
+            let size = (rect.height() * 0.38).min(46.0);
+            glyph(front.center(), size, p.accent);
+        } else if rect.width() > 100.0 {
+            let at = front.right_bottom() - vec2(20.0, 19.0);
+            ui.painter()
+                .circle_filled(at, 14.0, Color32::from_black_alpha(170));
+            glyph(at, 14.0, Color32::WHITE);
+        }
         return;
     }
     match thumbs.get(&item.preview) {
@@ -784,7 +894,7 @@ impl<'a, C: Clone> Frame<'a, '_, C> {
                     56.0,
                 );
             }
-            if !item.dir && item.bytes > 0 {
+            if item.bytes > 0 {
                 ui.painter().text(
                     pos2(rect.right() - 10.0, rect.center().y),
                     Align2::RIGHT_CENTER,
@@ -840,7 +950,30 @@ pub fn show<C: Clone>(
     // Selected things that are gone must not be acted on.
     view.selected.retain(|id| items.iter().any(|i| &i.id == id));
 
-    if view.group != Group::Folder {
+    if view.group == Group::Folder {
+        let tags = tags_below(items, folder);
+        if let Some(only) = &view.only {
+            // Its last clip lost the bookmark.
+            if !tags.iter().any(|(t, _)| &t.name == only) {
+                view.only = None;
+                shown = visible(items, view, folder);
+            }
+        }
+        if !tags.is_empty() {
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = vec2(8.0, 8.0);
+                if chip(ui, "All", view.only.is_none(), None) {
+                    view.only = None;
+                }
+                for (tag, n) in &tags {
+                    let on = view.only.as_ref() == Some(&tag.name);
+                    if chip(ui, &format!("{}  {n}", tag.name), on, Some(tag.color)) {
+                        view.only = (!on).then(|| tag.name.clone());
+                    }
+                }
+            });
+        }
+    } else {
         let all = sections(&shown, view.group);
         if view.group != Group::Date && all.len() > 1 {
             ui.horizontal_wrapped(|ui| {
@@ -1049,6 +1182,39 @@ mod tests {
             ["best", "new.mp4", "old.mp4"]
         );
         assert_eq!(ids(&visible(&all, &view, "best")), ["best/ace.mp4"]);
+    }
+
+    #[test]
+    fn a_folder_is_sorted_either_way_with_folders_still_first() {
+        let mut all = library();
+        all[0].bytes = 99;
+        let mut view = View::default();
+        let mut order = |sort, back| {
+            (view.sort, view.back) = (sort, back);
+            ids(&visible(&all, &view, ""))
+        };
+        assert_eq!(order(Sort::Newest, true), ["best", "old.mp4", "new.mp4"]);
+        assert_eq!(order(Sort::Name, false), ["best", "new.mp4", "old.mp4"]);
+        assert_eq!(order(Sort::Biggest, false), ["best", "old.mp4", "new.mp4"]);
+        assert_eq!(order(Sort::Game, false), ["best", "old.mp4", "new.mp4"]);
+    }
+
+    #[test]
+    fn a_bookmark_gathers_its_clips_from_the_folders_below() {
+        let mut all = library();
+        let funny = Tag {
+            name: "Funny".into(),
+            color: [1, 2, 3],
+        };
+        all[0].tags.push(funny.clone());
+        all[2].tags.push(funny.clone());
+        assert_eq!(tags_below(&all, ""), [(funny.clone(), 2)]);
+        assert_eq!(tags_below(&all, "best"), [(funny, 1)]);
+        let view = View {
+            only: Some("Funny".into()),
+            ..View::default()
+        };
+        assert_eq!(ids(&visible(&all, &view, "")), ["best/ace.mp4", "old.mp4"]);
     }
 
     #[test]

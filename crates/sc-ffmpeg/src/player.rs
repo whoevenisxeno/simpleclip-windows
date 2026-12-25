@@ -101,11 +101,13 @@ fn run_video(
         };
         (s.index(), s.parameters(), tb, off)
     };
-    let mut decoder = ff::codec::context::Context::from_parameters(params)
-        .map_err(err)?
-        .decoder()
-        .video()
-        .map_err(err)?;
+    let mut context = ff::codec::context::Context::from_parameters(params).map_err(err)?;
+    // One core can't keep up with 1080p60 HEVC, and the picture fell behind the sound.
+    context.set_threading(ff::codec::threading::Config {
+        kind: ff::codec::threading::Type::Frame,
+        count: std::thread::available_parallelism().map_or(4, |n| n.get().min(8)),
+    });
+    let mut decoder = context.decoder().video().map_err(err)?;
     if start > 0.05 {
         let t = ((start + offset) * ff::ffi::AV_TIME_BASE as f64) as i64;
         let _ = ictx.seek(t, ..t);

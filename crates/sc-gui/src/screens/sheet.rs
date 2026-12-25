@@ -8,7 +8,7 @@ use egui::{
     pos2, vec2, Align, Align2, Color32, FontId, Layout, Order, Rect, RichText, Rounding, Sense, Ui,
 };
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 #[derive(Default)]
 pub struct SheetState {
@@ -231,6 +231,30 @@ fn ask_dialog(app: &mut ScApp, ctx: &egui::Context) {
         Some(false) => {}
         None if close => {}
         None => app.sheet.ask = Some(d),
+    }
+}
+
+/// Every bookmark, to put on a clip or take off with one click.
+pub fn bookmark_picker(app: &mut ScApp, ui: &mut Ui, path: &Path) {
+    let all = app.library.bookmarks.clone();
+    let mine: Vec<u32> = app
+        .library
+        .bookmarks_of(path)
+        .iter()
+        .map(|b| b.id)
+        .collect();
+    for b in &all {
+        if widgets::bookmark_pill(ui, &b.name, b.color, mine.contains(&b.id), false).clicked() {
+            app.library.toggle_bookmark(path, b.id);
+        }
+    }
+    let label = if all.is_empty() {
+        "Create a bookmark"
+    } else {
+        "Edit bookmarks"
+    };
+    if widgets::quiet_button(ui, None, label).clicked() {
+        app.sheet.manage = true;
     }
 }
 
@@ -505,28 +529,7 @@ fn details(app: &mut ScApp, ctx: &egui::Context) {
         field_label(ui, "Bookmarks");
         ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing = vec2(6.0, 6.0);
-            let all = app.library.bookmarks.clone();
-            let mine: Vec<u32> = app
-                .library
-                .bookmarks_of(&clip.path)
-                .iter()
-                .map(|b| b.id)
-                .collect();
-            for b in &all {
-                if widgets::bookmark_pill(ui, &b.name, b.color, mine.contains(&b.id), false)
-                    .clicked()
-                {
-                    app.library.toggle_bookmark(&clip.path, b.id);
-                }
-            }
-            let label = if all.is_empty() {
-                "Create a bookmark"
-            } else {
-                "Edit bookmarks"
-            };
-            if widgets::quiet_button(ui, None, label).clicked() {
-                app.sheet.manage = true;
-            }
+            bookmark_picker(app, ui, &clip.path);
         });
 
         ui.add_space(2.0);

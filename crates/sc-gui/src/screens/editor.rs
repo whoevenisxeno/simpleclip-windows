@@ -735,6 +735,11 @@ pub fn view(app: &mut ScApp, ui: &mut Ui, path: &Path) {
     if let Some((text, ok)) = app.editor.toast.take() {
         app.toast(text, if ok { ToastKind::Ok } else { ToastKind::Error });
     }
+    let path = app.editor.path.clone();
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing = vec2(6.0, 6.0);
+        crate::screens::sheet::bookmark_picker(app, ui, &path);
+    });
     ui.add_space(8.0);
     tools(&mut app.editor, ui);
     if result_notice(&mut app.editor, ui) {

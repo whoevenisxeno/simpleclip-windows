@@ -2,7 +2,7 @@
 //! Only vault clips can be watched: a friend's clips are downloaded.
 
 use super::player::{self, Player};
-use super::vaultui::After;
+use super::vaultui::{self, After};
 use super::{background, take, App, Slot};
 use crate::data::Prefs;
 use crate::look::theme::{self, icon, pal_ui};
@@ -17,7 +17,7 @@ use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 /// Seconds of video to have ready before playing, on a quick connection.
-const START_WITH: f64 = 3.0;
+const START_WITH: f64 = 1.5;
 /// Below this many seconds ready, playback stops to load more.
 const RUN_LOW: f64 = 0.7;
 /// Reading ahead when only what is coming up is wanted.
@@ -47,6 +47,8 @@ pub struct Watch {
     waiting_from: (Instant, u64),
     /// How many bytes beyond what is playing may be loaded.
     ahead: u64,
+    /// The name of a new bookmark being typed.
+    new_tag: Option<String>,
 }
 
 impl Watch {
@@ -104,6 +106,7 @@ impl Watch {
             loading: false,
             waiting_from: (Instant::now(), 0),
             ahead,
+            new_tag: None,
         }
     }
 
@@ -119,22 +122,24 @@ impl Watch {
     fn poll(&mut self) {
         match take(&mut self.opening) {
             Some(Ok(ready)) => {
-                let mut player = Player::with_info(&ready.source, Ok(ready.info));
+                let mut player = Player::with_info(&ready.source, Ok(ready.info), 0.0);
                 player.set_gain(self.volume);
                 self.relay = ready.relay;
                 // Reading the clip's details has already fetched a little.
                 let had = self.relay.as_ref().map_or(0, Relay::received);
                 self.waiting_from = (Instant::now(), had);
                 self.loading = self.relay.is_some();
-                // Shows the first picture and waits.
-                if self.loading || !self.wants_play {
-                    player.pause();
-                    player.seek(0.0);
+                // It shows the first picture and waits.
+                if self.wants_play && !self.loading {
+                    player.toggle();
                 }
                 self.player = Some(player);
             }
             Some(Err(e)) => self.error = Some(e),
             None => {}
+        }
+        if self.player.as_ref().is_some_and(Player::ended) && !self.loading {
+            self.wants_play = false;
         }
     }
 
@@ -251,6 +256,55 @@ pub fn tags_and_note(ui: &mut egui::Ui, tags: &[Tag], note: &str) {
     }
 }
 
+/// Bookmarks to put on or take off with one click or the number keys.
+fn tag_bar(app: &mut App, ui: &mut egui::Ui, watch: &mut Watch) {
+    let palette = vaultui::palette(app);
+    let mut chosen = None;
+    ui.horizontal_wrapped(|ui| {
+        chosen = vaultui::tag_pills(ui, &palette, &watch.entry.meta.tags);
+        let Some(name) = &mut watch.new_tag else {
+            if quiet_button(ui, Some(icon::ADD), "New").clicked() {
+                watch.new_tag = Some(String::new());
+            }
+            return;
+        };
+        let field = ui.add(
+            egui::TextEdit::singleline(name)
+                .hint_text(widgets::hint(ui, "New bookmark"))
+                .char_limit(30)
+                .desired_width(130.0),
+        );
+        if !field.lost_focus() {
+            return field.request_focus();
+        }
+        let name = name.trim().to_string();
+        if !name.is_empty() && !ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+            let known = palette.iter().find(|t| t.name.eq_ignore_ascii_case(&name));
+            chosen = Some(known.cloned().unwrap_or(Tag {
+                name,
+                color: media::COLORS[palette.len() % media::COLORS.len()],
+            }));
+        }
+        watch.new_tag = None;
+    });
+    if !ui.ctx().wants_keyboard_input() {
+        let typed = ui.input(|i| {
+            i.events.iter().find_map(|e| match e {
+                egui::Event::Text(t) => t.parse::<usize>().ok(),
+                _ => None,
+            })
+        });
+        if let Some(n) = typed.filter(|n| (1..=9).contains(n)) {
+            chosen = palette.get(n - 1).cloned().or(chosen);
+        }
+    }
+    if let Some(tag) = chosen {
+        media::toggle_tag(&mut watch.entry.meta.tags, &tag);
+        let (inside, meta) = (watch.entry.path.clone(), watch.entry.meta.clone());
+        app.vault.set_meta(&inside, meta);
+    }
+}
+
 /// A bar to click or drag along, with what is played filled in.
 fn seek_bar(ui: &mut egui::Ui, part: f32, loaded: Option<f32>, width: f32) -> Option<f32> {
     let p = pal_ui(ui);
@@ -322,7 +376,8 @@ pub fn sheet(app: &mut App, ui: &mut egui::Ui, ctx: &egui::Context) {
         });
     });
     // Leaves room for the controls and what is written about the clip.
-    let tallest = (ctx.screen_rect().height() - 340.0).clamp(180.0, 520.0);
+    let tallest = (ctx.screen_rect().height() - 376.0).clamp(180.0, 520.0);
+    let typing = watch.new_tag.is_some();
     let (mut toggle, mut new_volume) = (false, None);
     let wants_play = watch.wants_play;
     let loaded = watch
@@ -345,6 +400,9 @@ pub fn sheet(app: &mut App, ui: &mut egui::Ui, ctx: &egui::Context) {
                 }
             }
             let (space, back, forward) = ui.input(|i| {
+                if typing {
+                    return (false, false, false);
+                }
                 (
                     i.key_pressed(egui::Key::Space),
                     i.key_pressed(egui::Key::ArrowLeft),
@@ -423,7 +481,12 @@ pub fn sheet(app: &mut App, ui: &mut egui::Ui, ctx: &egui::Context) {
         )
     };
     small(ui, format!("{streamed}  \u{2022}  added by {}", e.owner));
-    tags_and_note(ui, &e.meta.tags, &e.meta.note);
+    if e.can_change {
+        tag_bar(app, ui, &mut watch);
+        tags_and_note(ui, &[], &e.meta.note);
+    } else {
+        tags_and_note(ui, &e.meta.tags, &e.meta.note);
+    }
     ui.horizontal_wrapped(|ui| {
         details = primary_button(ui, Some(icon::TAG), "Details").clicked();
         if quiet_button(ui, Some(icon::SAVE), "Download").clicked() {
@@ -441,7 +504,7 @@ pub fn sheet(app: &mut App, ui: &mut egui::Ui, ctx: &egui::Context) {
             after = Some(After::CopyFile);
         }
     });
-    if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+    if !typing && ui.input(|i| i.key_pressed(egui::Key::Escape)) {
         close = true;
     }
     let inside = e.path.clone();

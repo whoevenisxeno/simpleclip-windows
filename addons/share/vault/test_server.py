@@ -321,6 +321,27 @@ class VaultTest(unittest.TestCase):
         self.assertEqual(web(), {"password": False, "sessions": 0})
         self.assertEqual(self.call("nobody", "POST", "/v1/web/signout", {}, json_type)[0], 401)
 
+    def test_clips_are_tagged_on_the_web_page_with_the_key(self):
+        self.upload("ann", "shared", "ace.mp4")
+        self.call("ann", "POST", "/v1/meta", {"path": "shared/ace.mp4", "meta": {"note": "kept", "game": "Apex"}})
+        ann, bob, root = (self.sign_in(who).split(";")[0] for who in ("ann", "bob", "root"))
+        self.set_password("ann", "long enough")
+        weak = self.web("POST", "/v1/web/login", {"name": "ann", "password": "long enough"})[1]["Set-Cookie"].split(";")[0]
+
+        def tag(cookie, name, on=True, path="shared/ace.mp4", color=(1, 2, 3)):
+            status, _, data = self.web("POST", "/v1/web/tag", {"path": path, "tag": {"name": name, "color": color}, "on": on}, cookie)
+            return [t["name"] for t in json.loads(data)["tags"]] if status == 200 else status
+
+        self.assertEqual([tag(None, "Funny"), tag(weak, "Funny"), tag(bob, "Funny")], [401, 403, 403])
+        self.assertEqual([tag(ann, "Funny"), tag(root, "Clutch"), tag(ann, "Funny")], [["Funny"], ["Funny", "Clutch"], ["Clutch", "Funny"]])
+        self.assertEqual([tag(ann, "Clutch", False), tag(ann, "Never there", False)], [["Funny"]] * 2)
+        meta = self.call("ann", "GET", "/v1/list?path=shared")[1]["entries"][0]["meta"]
+        self.assertEqual((meta["note"], meta["game"], meta["tags"]), ("kept", "Apex", [{"name": "Funny", "color": [1, 2, 3]}]))
+        self.assertEqual([tag(ann, " "), tag(ann, "x", 1), tag(ann, "x", color=[1, 2]), tag(ann, "x", path="shared/no.mp4"), tag(ann, "x", path="../users.json")][:4], [400, 400, 400, 404])
+        for n in range(server.MAX_TAGS - 1):
+            tag(ann, f"t{n}")
+        self.assertEqual(tag(ann, "one too many"), 400)
+
     def test_only_an_admin_with_the_key_allows_other_files_on_the_web_page(self):
         self.config(web_page=True)
         self.set_password("root", "long enough")

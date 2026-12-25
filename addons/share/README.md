@@ -27,7 +27,7 @@ older versions have **Send...** in a clip's details.)
 ## Vault
 
 Paste your vault key once. It then works like your own clip library and a file
-manager: previews, search, grouping by game, date or bookmark, folders, drag
+manager: previews, search, folders, sorting, bookmarks, drag
 onto a folder, select several, grid or list. **Upload clips** shows your local
 clips to tick. Clips are **compressed before they upload** (switch it off or pick a
 quality in Setup), with the expected size and time shown first, then the speed

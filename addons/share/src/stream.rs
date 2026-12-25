@@ -260,7 +260,7 @@ impl Relay {
         std::thread::spawn(move || {
             while !inner.stopped() {
                 let Ok((socket, _)) = listener.accept() else {
-                    std::thread::sleep(Duration::from_millis(15));
+                    std::thread::sleep(Duration::from_millis(3));
                     continue;
                 };
                 if inner.active.fetch_add(1, Ordering::SeqCst) >= MAX_AT_ONCE {

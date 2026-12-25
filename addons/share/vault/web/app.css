@@ -105,6 +105,9 @@ fieldset>div{flex:1;min-width:0}
 .chip{height:30px;display:inline-flex;align-items:center;gap:7px;padding:0 12px;border-radius:99px;border:1px solid var(--line);background:var(--s1);white-space:nowrap;color:var(--tx2)}
 button.chip:hover{background:var(--s3);color:var(--tx)}
 .chip[aria-pressed=true],.chip[aria-pressed=true]:hover{background:#fff;color:#000;border-color:#fff;font-weight:600}
+.sort{display:flex;gap:8px;min-width:0}
+.flip .ic{transition:transform .2s}
+.flip[aria-pressed=true] .ic{transform:rotate(180deg)}
 .dot{width:8px;height:8px;border-radius:50%;flex:none}
 .group{margin-top:30px}
 .group>header{display:flex;align-items:baseline;gap:10px;margin-bottom:12px}
@@ -209,6 +212,8 @@ input[type=range]::-moz-range-thumb{width:12px;height:20px;border:0;border-radiu
 .about .note{white-space:pre-wrap;overflow-wrap:anywhere;color:var(--tx2);margin-top:4px}
 .about .chips{margin:0}
 .about .chip{color:var(--tx)}
+.about .chip[aria-pressed=true]{color:#000}
+.tagbar .field{height:30px;width:130px;border-radius:99px;padding:0 12px}
 
 #toast{position:fixed;left:50%;bottom:28px;transform:translate(-50%,12px);background:#000;border:1px solid var(--line2);border-radius:var(--r-card);padding:11px 18px;opacity:0;pointer-events:none;transition:opacity .12s,transform .12s;max-width:calc(100% - 32px);z-index:9}
 #toast.on{opacity:1;transform:translate(-50%,0)}
@@ -254,6 +259,7 @@ noscript{position:fixed;inset:0;display:grid;place-items:center}
   .about .chips{flex-wrap:wrap;margin:0;padding:0}
   .chip{height:40px;padding:0 14px}
   .about .chip{height:32px}
+  .about button.chip,.tagbar .field{height:40px}
   .btn{height:44px}.btn.sq{width:44px}
   .crumb a{padding:8px 0}
   .group{margin-top:24px}

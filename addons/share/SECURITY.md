@@ -174,8 +174,9 @@ Off unless the vault's owner turns it on (`web-page on`).
   per name. Someone guessing at your name can make you wait a few minutes to use
   your password. Your key still works meanwhile.
 - A sign-in can look and download. It can't upload, rename, move or delete, even
-  for an admin. Made with the key, it can also change that person's own password, end their
-  own sign-ins and, for an admin, allow other kinds of files.
+  for an admin. Made with the key, it can also tag the clips that person may
+  change, change their own password, end their own sign-ins and, for an admin,
+  allow other kinds of files.
 - A password is worth less than the key on purpose. A sign-in made with it can
   only watch, so whoever guesses it can't change it, lock you out, see your other
   sign-ins or change the vault. They can still watch everything you can,

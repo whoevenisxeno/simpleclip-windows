@@ -79,13 +79,6 @@ function when(ts) {
   return `${day} ${pad(d.getHours())}:${pad(d.getMinutes())}`;
 }
 
-function period(ts) {
-  if (ts >= midnight()) return "Today";
-  if (ts >= midnight(1)) return "Yesterday";
-  if (ts >= midnight(6)) return "This week";
-  return new Date(ts * 1000).toLocaleDateString("en-GB", { month: "long", year: "numeric" });
-}
-
 const amount = (n, one, many = `${one}s`) => `${n} ${n === 1 ? one : many}`;
 const total = (items) => items.reduce((sum, i) => sum + i.size, 0);
 const counted = (items) => `${amount(items.length, "clip")} \u2022 ${sizeText(total(items))}`;
@@ -124,7 +117,7 @@ const fileUrl = (path) => `/v1/file?path=${encodeURIComponent(path)}`;
 const viewUrl = (clip) => `${fileUrl(clip.path)}&view=1&v=${clip.sha}`;
 const thumbUrl = (clip) => `/v1/thumb?path=${encodeURIComponent(clip.path)}&v=${clip.sha}`;
 
-const vault = { info: null, clips: [], files: [], folders: [], raw: "", at: 0 };
+const vault = { info: null, key: false, clips: [], files: [], folders: [], raw: "", at: 0 };
 
 function read(place, e) {
   const path = `${place}/${e.path}`;
@@ -133,7 +126,7 @@ function read(place, e) {
   const game = meta.game || gameOf(stem);
   return {
     path, place, game, name: e.name, size: e.size, sha: e.sha, thumb: e.thumb, seconds: e.seconds,
-    folder: parentOf(path), owner: e.owner, ts: meta.taken || e.added, note: meta.note || "", tags: meta.tags || [],
+    folder: parentOf(path), owner: e.owner, ts: meta.taken || e.added, note: meta.note || "", tags: meta.tags || [], mine: e.can_change,
     title: ownName(stem) ? game : stem,
     picture: /\.(png|jpe?g)$/i.test(e.name),
   };
@@ -141,11 +134,12 @@ function read(place, e) {
 
 /** Returns true if anything changed since last time. */
 async function load() {
-  const info = await ask("/v1/info");
+  const [info, account] = await Promise.all([ask("/v1/info"), ask("/v1/web/account")]);
   const places = info.role === "viewer" ? ["shared"] : ["shared", "mine"];
   const lists = await Promise.all(places.map((p) => ask(`/v1/all?path=${p}`)));
   const raw = JSON.stringify([info, lists]);
   vault.at = Date.now();
+  vault.key = account.how === "key";
   if (raw === vault.raw) return false;
   Object.assign(vault, { info, raw, clips: [], files: [], folders: [] });
   places.forEach((place, n) => {
@@ -155,24 +149,26 @@ async function load() {
       else if (!kept) vault.folders.push(`${place}/${e.path}`);
     }
   });
-  const newest = (a, b) => b.ts - a.ts || a.path.localeCompare(b.path);
-  vault.clips.sort(newest);
-  vault.files.sort(newest);
+  const order = (a, b) => b.ts - a.ts || a.path.localeCompare(b.path);
+  vault.clips.sort(order);
+  vault.files.sort(order);
   return true;
 }
 
 // -- the page ------------------------------------------------------------
 
 const PLACES = { shared: "Shared", mine: "My folder", files: FILES, settings: "Settings" };
-const GROUPS = { date: "Date", game: "Game", folder: "Folder", person: "Person", bookmark: "Bookmark" };
-const NO_BOOKMARK = "No bookmark";
-const KEYS = {
-  date: (c) => [period(c.ts)],
-  game: (c) => [c.game],
-  person: (c) => [c.owner],
-  bookmark: (c) => (c.tags.length ? c.tags.map((t) => t.name) : [NO_BOOKMARK]),
+const words = (a, b) => a.localeCompare(b, undefined, { numeric: true, sensitivity: "base" });
+const newest = (a, b) => b.ts - a.ts;
+// Each way to sort, for clips and for folders. The arrow turns it round.
+const SORTS = {
+  date: ["Date", newest, newest],
+  name: ["Name", (a, b) => words(a.title, b.title), (a, b) => words(a.name, b.name)],
+  size: ["Size", (a, b) => b.size - a.size, (a, b) => b.size - a.size],
+  game: ["Game", (a, b) => words(a.game, b.game), (a, b) => words(a.name, b.name)],
+  person: ["Person", (a, b) => words(a.owner, b.owner), (a, b) => words(a.name, b.name)],
 };
-const view = { place: "shared", folder: "shared", group: memory.get("group", "date"), only: null, search: "", shown: [] };
+const view = { place: "shared", folder: "shared", sort: memory.get("sort", "date"), back: memory.get("back", "") === "1", only: null, search: "", shown: [] };
 
 const inside = (folder) => (item) => item.folder === folder || item.folder.startsWith(`${folder}/`);
 
@@ -221,11 +217,16 @@ function card(clip) {
     clip.tags.length > 0 && h("span", { class: "tags" }, clip.tags.map((t) => h("span", {}, dot(t), t.name))));
 }
 
-function folderCard(path) {
+/** A folder with what it holds. It is as new as its newest clip. */
+function folderOf(path) {
   const clips = vault.clips.filter(inside(path));
+  return { path, clips, name: path.split("/").pop(), ts: clips[0]?.ts || 0, size: total(clips) };
+}
+
+function folderCard({ path, clips, name }) {
   const front = thumb(clips.find((c) => c.thumb));
   front.classList.add("front");
-  return h("a", { class: "clip folder", href: link(path) }, stack("", front), h("b", {}, path.split("/").pop()),
+  return h("a", { class: "clip folder", href: link(path) }, stack("", front), h("b", {}, name),
     h("span", { class: "dim" }, clips.length ? counted(clips) : "Empty"));
 }
 
@@ -239,64 +240,46 @@ function empty(title, text, ...more) {
   return h("div", { class: "none" }, stack("", h("div", { class: "front" })), h("h2", {}, title), h("p", {}, text), more);
 }
 
-function grouped(clips) {
-  const groups = new Map();
-  for (const clip of clips) {
-    for (const key of KEYS[view.group](clip)) {
-      if (!groups.has(key)) groups.set(key, []);
-      groups.get(key).push(clip);
-    }
-  }
-  const rows = [...groups];
-  // Dates are in order already. The rest go by how much they hold.
-  if (view.group !== "date") {
-    rows.sort((a, b) => (a[0] === NO_BOOKMARK) - (b[0] === NO_BOOKMARK) || b[1].length - a[1].length || a[0].localeCompare(b[0]));
-  }
-  return rows;
-}
-
 /** The part below the search box, redrawn while typing. */
 function drawResults() {
   const box = $("#results");
   if (!box) return;
-  const words = view.search.toLowerCase().split(/\s+/).filter(Boolean);
+  const wanted = view.search.toLowerCase().split(/\s+/).filter(Boolean);
   const matches = (c) => {
     const text = [c.title, c.name, c.game, c.owner, c.note, c.folder, ...c.tags.map((t) => t.name)].join(" ").toLowerCase();
-    return words.every((w) => text.includes(w));
+    return wanted.every((w) => text.includes(w));
   };
   const all = vault.clips.filter(inside(view.folder));
-  const found = all.filter(matches);
-  const folders = view.group === "folder" && !words.length
-    ? vault.folders.filter((f) => parentOf(f) === view.folder).sort((a, b) => a.localeCompare(b, undefined, { numeric: true })) : [];
+  const uses = new Map();
+  for (const tag of all.flatMap((c) => c.tags)) uses.set(tag.name, { tag, n: (uses.get(tag.name)?.n || 0) + 1 });
+  if (!uses.has(view.only)) view.only = null;
+  // A search or a tag looks through the folders below as well.
+  const deep = wanted.length > 0 || view.only !== null;
+  const [, byClip, byFolder] = SORTS[view.sort];
+  const sorted = (items, by) => items.sort((a, b) => (by(a, b) || newest(a, b)) * (view.back ? -1 : 1));
+  const found = sorted(all.filter((c) => (deep ? !view.only || c.tags.some((t) => t.name === view.only) : c.folder === view.folder) && matches(c)), byClip);
+  const folders = deep ? [] : sorted(vault.folders.filter((f) => parentOf(f) === view.folder).map(folderOf), byFolder);
   const out = [];
   view.shown = found;
 
-  if (!all.length && !folders.length) {
-    out.push(empty("No clips here yet", view.place === "mine"
-      ? "Only you see this folder here. Send a clip to it from SimpleClip and it shows up."
-      : "Send a clip to the vault from SimpleClip and it shows up here."));
-  } else if (!found.length && words.length) {
+  if (uses.size) {
+    const chip = (label, value) => h("button", {
+      class: "chip", "aria-pressed": String(view.only === value), onclick: () => { view.only = value; drawResults(); },
+    }, label);
+    out.push(h("div", { class: "chips", role: "group", "aria-label": "Show one tag" }, chip("All", null),
+      [...uses.values()].sort((a, b) => b.n - a.n).map(({ tag, n }) => { const el = chip(`${tag.name} ${n}`, tag.name); el.prepend(dot(tag)); return el; })));
+  }
+  if (folders.length) out.push(section("Folders", amount(folders.length, "folder"), grid(folders.map(folderCard))));
+  if (found.length) out.push(section(deep ? "Found" : "Clips", counted(found), grid(found.map(card))));
+  else if (wanted.length) {
     out.push(empty("Nothing found", `No clip here matches "${view.search.trim()}".`, h("button", {
       class: "btn",
       onclick: () => { view.search = ""; $("#search").value = ""; $("#search").focus(); drawResults(); },
     }, "Clear search")));
-  } else if (view.group === "folder") {
-    if (folders.length) out.push(section("Folders", amount(folders.length, "folder"), grid(folders.map(folderCard))));
-    view.shown = words.length ? found : found.filter((c) => c.folder === view.folder);
-    if (view.shown.length) out.push(section(words.length ? "Found" : "Clips", counted(view.shown), grid(view.shown.map(card))));
-  } else {
-    let rows = grouped(found);
-    if (!rows.some(([name]) => name === view.only)) view.only = null;
-    if (view.group !== "date" && rows.length > 1) {
-      const chip = (label, value, n) => h("button", {
-        class: "chip", "aria-pressed": String(view.only === value), onclick: () => { view.only = value; drawResults(); },
-      }, `${label} ${n}`);
-      out.push(h("div", { class: "chips" }, chip("All", null, found.length), rows.map(([name, items]) => chip(name, name, items.length))));
-      if (view.only !== null) rows = rows.filter(([name]) => name === view.only);
-    }
-    // In the order on screen, so next and previous follow it.
-    view.shown = [...new Set(rows.flatMap(([, items]) => items))];
-    out.push(...rows.map(([name, items]) => section(name, counted(items), grid(items.map(card)))));
+  } else if (!folders.length) {
+    out.push(empty("No clips here yet", view.place === "mine"
+      ? "Only you see this folder here. Send a clip to it from SimpleClip and it shows up."
+      : "Send a clip to the vault from SimpleClip and it shows up here."));
   }
   box.replaceChildren(...out);
 }
@@ -318,25 +301,28 @@ function drawClips() {
   const crumb = parts.length > 1 && h("nav", { class: "crumb", "aria-label": "Folder" }, parts.slice(0, -1).flatMap((part, n) => [
     n > 0 && h("span", {}, "/"), h("a", { href: link(parts.slice(0, n + 1).join("/")) }, n ? part : PLACES[part]),
   ]));
-  const modes = Object.entries(GROUPS).filter(([key]) =>
-    (key !== "bookmark" || vault.clips.some((c) => c.tags.length)) && (key !== "person" || view.place === "shared"));
-  if (!modes.some(([key]) => key === view.group)) view.group = "date";
-  const seg = h("div", { class: "seg", role: "group", "aria-label": "Group by" }, modes.map(([key, label]) => h("button", {
-    "aria-pressed": String(view.group === key),
-    onclick: (e) => {
-      Object.assign(view, { group: key, only: null });
-      memory.set("group", key);
-      for (const b of seg.children) b.setAttribute("aria-pressed", String(b === e.currentTarget));
-      drawResults();
-    },
-  }, label)));
+  const modes = Object.keys(SORTS).filter((key) => key !== "person" || view.place === "shared");
+  if (!modes.includes(view.sort)) view.sort = "date";
+  const flip = h("button", { class: "btn sq flip", title: "Reverse the order", "aria-label": "Reverse the order", onclick: () => sortBy(view.sort, !view.back) }, icon("down"));
+  const seg = h("div", { class: "seg", role: "group", "aria-label": "Sort by" }, modes.map((key) => h("button", {
+    "data-sort": key, onclick: () => sortBy(key, view.sort === key && !view.back),
+  }, SORTS[key][0])));
+  const sortBy = (sort, back) => {
+    Object.assign(view, { sort, back });
+    memory.set("sort", sort);
+    memory.set("back", back ? "1" : "");
+    for (const b of seg.children) b.setAttribute("aria-pressed", String(b.dataset.sort === sort));
+    flip.setAttribute("aria-pressed", String(back));
+    if ($("#results")) drawResults();
+  };
+  sortBy(view.sort, view.back);
   const search = h("input", {
     class: "field", id: "search", type: "search", placeholder: "Search", "aria-label": "Search clips", value: view.search, autocomplete: "off",
     oninput: () => { view.search = search.value; drawResults(); },
   });
   $("#main").replaceChildren(
     heading(parts.length > 1 ? parts[parts.length - 1] : PLACES[view.place], counted(vault.clips.filter(inside(view.folder))), crumb),
-    h("div", { class: "tools" }, h("div", { class: "find" }, icon("search"), search), seg),
+    h("div", { class: "tools" }, h("div", { class: "find" }, icon("search"), search), h("div", { class: "sort" }, seg, flip)),
     h("div", { id: "results" }));
   drawResults();
 }
@@ -455,7 +441,7 @@ async function drawSettings() {
   const strong = account.how === "key";
   box.replaceChildren(...[
     !strong && section("Sign-in", "With your password", h("div", { class: "list" },
-      setting("Watching only", "Sign out and in again with your vault key to change the password, see your devices or change the vault."))),
+      setting("Watching only", "Sign out and in again with your vault key to change the password, see your devices, tag clips or change the vault."))),
     strong && section("Password", account.password ? "On" : "Not set", passwordForm(account)),
     strong && section("Signed in", amount(account.sessions.length, "device"), h("div", {}, deviceList(account.sessions))),
     section("Watching", "On this device", h("div", { class: "list" }, setting("When a clip ends", "Playing the next one leaves full screen.", ends))),
@@ -653,9 +639,80 @@ function stopVideo() {
   video.load();
 }
 
+// The colours SimpleClip offers for its own bookmarks.
+const COLORS = [[0xff, 0x45, 0x3a], [0xff, 0x9f, 0x0a], [0xff, 0xd6, 0x0a], [0x30, 0xd1, 0x58], [0x64, 0xd2, 0xff], [0x0a, 0x84, 0xff], [0xbf, 0x5a, 0xf2], [0xff, 0x37, 0x5f]];
+const FUNNY = { name: "Funny", color: COLORS[2] };
+
+/** Every tag in the vault, the most used first. */
+function allTags() {
+  const found = new Map();
+  for (const tag of vault.clips.flatMap((c) => c.tags)) {
+    const known = found.get(tag.name) || { tag, uses: 0 };
+    known.uses += 1;
+    found.set(tag.name, known);
+  }
+  if (!found.has(FUNNY.name)) found.set(FUNNY.name, { tag: FUNNY, uses: 0 });
+  return [...found.values()].sort((a, b) => b.uses - a.uses).map((k) => k.tag);
+}
+
+/** The tags under a clip: tap one to add it or take it off. */
+function tagBar(clip) {
+  if (!clip.mine || !vault.key) {
+    return clip.tags.length > 0 && h("div", { class: "chips" }, clip.tags.map((t) => h("span", { class: "chip" }, dot(t), t.name)));
+  }
+  // The order stays while a clip is open, so nothing moves under a finger.
+  const tags = allTags();
+  const bar = h("div", { class: "chips tagbar", role: "group", "aria-label": "Tags" });
+  let last = Promise.resolve();
+  const put = (tag) => {
+    const has = (t) => t.name === tag.name;
+    const on = !clip.tags.some(has);
+    clip.tags = on ? [...clip.tags, tag] : clip.tags.filter((t) => !has(t));
+    fill();
+    // One after the other, so the answers come in the order of the taps.
+    last = last.then(async () => {
+      try { await ask("/v1/web/tag", { path: clip.path, tag, on }); } catch (error) {
+        clip.tags = on ? clip.tags.filter((t) => !has(t)) : [...clip.tags, tag];
+        fill();
+        fail(error);
+      }
+      vault.raw = "";
+      if (vault.info) drawResults();
+    });
+  };
+  const add = () => {
+    const name = h("input", { class: "field", maxlength: 30, placeholder: "New tag", "aria-label": "New tag", autocomplete: "off", enterkeyhint: "done" });
+    const form = h("form", {
+      onsubmit: (e) => {
+        e.preventDefault();
+        const text = name.value.trim();
+        const known = tags.find((t) => t.name.toLowerCase() === text.toLowerCase());
+        const tag = known || { name: text, color: COLORS[tags.length % COLORS.length] };
+        if (text && !known) tags.push(tag);
+        if (text && !clip.tags.some((t) => t.name === tag.name)) put(tag); else fill();
+      },
+    }, name);
+    name.addEventListener("keydown", (e) => { if (e.key === "Escape") { e.preventDefault(); e.stopPropagation(); fill(); bar.lastChild.focus(); } });
+    name.addEventListener("blur", () => { if (!name.value.trim() && form.isConnected) fill(); });
+    bar.lastChild.replaceWith(form);
+    name.focus();
+  };
+  function fill() {
+    const at = [...bar.children].indexOf(document.activeElement);
+    bar.replaceChildren(...tags.map((tag, n) => h("button", {
+      class: "chip", "aria-pressed": String(clip.tags.some((t) => t.name === tag.name)), title: n < 9 && !touch && `Press ${n + 1}`, onclick: () => put(tag),
+    }, dot(tag), tag.name)), h("button", { class: "chip", onclick: add }, "+ New"));
+    if (at >= 0) bar.children[at]?.focus();
+  }
+  fill();
+  watch.tag = (n) => tags[n] && put(tags[n]);
+  return bar;
+}
+
 function openClip(clip) {
   stopVideo();
   watch.clip = clip;
+  watch.tag = null;
   const dialog = $("#watch");
   const list = view.shown.includes(clip) ? view.shown : vault.clips.filter(inside(clip.folder));
   const at = list.indexOf(clip);
@@ -682,10 +739,10 @@ function openClip(clip) {
     h("div", { class: "wbody" }, stack("stage land", front),
       h("div", { class: "about" },
         h("h1", { id: "watch-title" }, clip.title),
+        tagBar(clip),
         h("div", { class: "do" },
           h("a", { class: "btn pri", href: fileUrl(clip.path), download: clip.name }, icon("download"), "Download"),
           shared && h("button", { class: "btn", onclick: () => copyLink(clip) }, icon("link"), touch && navigator.share ? "Share link" : "Copy link")),
-        clip.tags.length > 0 && h("div", { class: "chips" }, clip.tags.map((t) => h("span", { class: "chip" }, dot(t), t.name))),
         clip.note && h("div", {}, h("span", { class: "lbl" }, "Note"), h("p", { class: "note" }, clip.note)),
         h("dl", {},
           row("Date", when(clip.ts)),
@@ -741,13 +798,14 @@ $("#watch").addEventListener("click", (e) => {
 }, true);
 $("#watch").addEventListener("cancel", (e) => { e.preventDefault(); closeClip(); });
 $("#watch").addEventListener("keydown", (e) => {
-  if (e.ctrlKey || e.metaKey || e.altKey) return;
+  if (e.ctrlKey || e.metaKey || e.altKey || e.target.matches(".tagbar input")) return;
   const { video } = watch;
   const key = e.key.toLowerCase();
   const range = e.target.matches("input[type=range]");
   const onVolume = e.target.matches(".vol");
   if (key === "n") watch.step(1);
   else if (key === "p") watch.step(-1);
+  else if (watch.tag && /^[1-9]$/.test(key)) watch.tag(key - 1);
   else if (!video) {
     if (key === "arrowright") watch.step(1);
     else if (key === "arrowleft") watch.step(-1);

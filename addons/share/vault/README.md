@@ -39,8 +39,9 @@ A member cannot delete or rename a folder that holds someone else's clips.
 The vault's own address can open a web page that looks like SimpleClip. People
 sign in with their vault key, or with a name and password you give them, and see
 what their key lets them see: Shared, their own
-folder and other files. They can search, group by date, game, folder, person or
-bookmark, watch, download and copy a link to a clip. It can't change clips or files.
+folder and other files. They can go through the folders, sort them, search, watch,
+download and copy a link to a clip. Signed in with the key they can also tag the
+clips they may change. Nothing else about clips or files can be changed there.
 
 The key outranks the password. Signed in with the key, **Settings** lets people
 set, change or remove their own password, see where they are signed in and sign

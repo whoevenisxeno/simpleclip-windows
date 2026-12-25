@@ -9,7 +9,8 @@ use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::time::{Duration, Instant};
 
-const AT_ONCE: usize = 4;
+/// As many as the vault connection keeps open.
+const AT_ONCE: usize = 6;
 const RETRY: Duration = Duration::from_secs(20);
 const KEEP: usize = 500;
 const WIDTH: usize = 480;

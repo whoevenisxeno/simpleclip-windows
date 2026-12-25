@@ -2,6 +2,14 @@
 
 Versions: a big update raises the first number, a minor update the middle one, and a bug fix the last one.
 
+## 8.10.0
+
+### Added
+- Your bookmarks are under the player in the clip editor: one click puts one on the clip you are watching or takes it off.
+
+### Fixed
+- Sound and picture stay together. The picture could fall behind on 1080p60 HEVC clips, so the sound finished first, because only one processor core was decoding. It now uses several. While a clip was loading, the player also counted the wait as sound already played, so the sound ran late and went on after the picture.
+
 ## 8.9.0
 
 ### Changed

@@ -1,6 +1,6 @@
 //! The Vault tab: SimpleClip's clip library, for clips on your server.
 
-use super::library::{self, Entry as Menu, Group, Item, Out, Setup, View};
+use super::library::{self, Entry as Menu, Item, Out, Setup, View};
 use super::modal::Dialog;
 use super::peek::{self, Block, Kind, Peek};
 use super::picker::Target;
@@ -159,8 +159,13 @@ pub struct VaultState {
     error: Option<String>,
     loaded: bool,
     listing: Option<Slot<Result<Listing, String>>>,
+    /// What the place not on screen held when last seen.
+    other_place: Option<Vec<Entry>>,
     joining: Option<Slot<Joined>>,
     change: Option<Slot<Result<(), String>>>,
+    /// Bookmarks to save after the change under way, by full path. One at a
+    /// time, or an older one could arrive last.
+    unsaved: HashMap<String, Meta>,
     waiting: VecDeque<Task>,
     active: Option<Transfer>,
     finished: usize,
@@ -407,8 +412,11 @@ impl VaultState {
     pub fn switch(&mut self, root: &'static str, ctx: &egui::Context) {
         if self.root != root {
             self.root = root;
-            self.tree.clear();
-            self.loaded = false;
+            // Shown at once when switching back, while the new list loads.
+            let left = self.loaded.then(|| std::mem::take(&mut self.tree));
+            let had = std::mem::replace(&mut self.other_place, left);
+            self.loaded = had.is_some();
+            self.tree = had.unwrap_or_default();
         }
         self.here.clear();
         self.files_here.clear();
@@ -507,6 +515,15 @@ impl VaultState {
             folder: self.full(parent_of(&entry.path)),
             entry,
         });
+    }
+
+    /// Shows a change to a clip at once and saves it when `poll` gets to it.
+    pub fn set_meta(&mut self, inside: &str, meta: Meta) {
+        let full = self.full(inside);
+        if let Some(e) = self.tree.iter_mut().find(|e| e.path == inside) {
+            e.meta = meta.clone();
+        }
+        self.unsaved.insert(full, meta);
     }
 
     /// Saves whatever was changed in the details panel.
@@ -1036,18 +1053,13 @@ impl App {
                     .filter_map(|id| self.vault.entry(id).filter(|e| e.can_change && !e.dir))
                     .map(|e| {
                         let mut meta = e.meta.clone();
-                        match meta.tags.iter().position(|t| t.name == tag.name) {
-                            Some(at) => {
-                                meta.tags.remove(at);
-                            }
-                            None => meta.tags.push(tag.clone()),
-                        }
-                        (self.vault.full(&e.path), meta)
+                        media::toggle_tag(&mut meta.tags, &tag);
+                        (e.path.clone(), meta)
                     })
                     .collect();
-                self.vault.act(ctx, move |c| {
-                    changes.iter().try_for_each(|(p, m)| c.set_meta(p, m))
-                });
+                for (inside, meta) in changes {
+                    self.vault.set_meta(&inside, meta);
+                }
             }
             Cmd::CopyMine => {
                 let paths: Vec<String> = ids
@@ -1081,7 +1093,7 @@ impl App {
         match self.vault.entry(id) {
             Some(e) if e.dir => {
                 self.vault.here = id.to_string();
-                self.vault.view.group = Group::Folder;
+                self.vault.view.only = None;
                 self.vault.view.search.clear();
                 self.vault.view.clear();
             }
@@ -1117,6 +1129,13 @@ pub fn poll(app: &mut App, ctx: &egui::Context) {
             Ok(l) if l.root == app.vault.root => {
                 app.vault.info = Some(l.info);
                 app.vault.tree = l.entries;
+                let quiet = app.vault.unsaved.is_empty() && app.vault.change.is_none();
+                if let Some(w) = app.watch.as_mut().filter(|_| quiet) {
+                    // What the vault says wins, so a change it refused is undone.
+                    if let Some(e) = app.vault.entry(&w.entry.path) {
+                        w.entry.meta = e.meta.clone();
+                    }
+                }
                 let place = place(app);
                 app.fresh.listed(&place, &app.vault.tree);
                 app.vault.loaded = true;
@@ -1135,6 +1154,12 @@ pub fn poll(app: &mut App, ctx: &egui::Context) {
         if let Err(e) = got {
             app.note(false, e);
         }
+    }
+    if app.vault.change.is_none() && !app.vault.unsaved.is_empty() {
+        let changes = std::mem::take(&mut app.vault.unsaved);
+        app.vault.act(ctx, move |c| {
+            changes.iter().try_for_each(|(p, m)| c.set_meta(p, m))
+        });
     }
     let finished = app
         .vault
@@ -1353,12 +1378,33 @@ pub fn items(app: &App) -> Vec<Item> {
         .iter()
         .filter(|e| is_clip(e))
         .map(|e| {
-            let taken = if e.meta.taken > 0 {
-                e.meta.taken
-            } else {
-                e.added
-            };
             let inside = format!("{}/", e.path);
+            let when = |e: &Entry| {
+                if e.meta.taken > 0 {
+                    e.meta.taken
+                } else {
+                    e.added
+                }
+            };
+            let held: Vec<&Entry> = if e.dir {
+                app.vault
+                    .tree
+                    .iter()
+                    .filter(|o| !o.dir && is_clip(o) && o.path.starts_with(&inside))
+                    .collect()
+            } else {
+                Vec::new()
+            };
+            // A folder is as new as its newest clip, and looks like it.
+            let taken = held.iter().map(|o| when(o)).max().unwrap_or(when(e));
+            let face = if e.dir {
+                held.iter()
+                    .copied()
+                    .filter(|o| o.thumb)
+                    .max_by_key(|o| when(o))
+            } else {
+                Some(e).filter(|e| e.thumb)
+            };
             let on_pc = !e.dir && app.local_copy(&e.sha, e.size).is_some();
             Item {
                 id: e.path.clone(),
@@ -1369,7 +1415,7 @@ pub fn items(app: &App) -> Vec<Item> {
                     e.meta.game.clone()
                 },
                 taken: media::from_unix(taken),
-                bytes: e.size,
+                bytes: e.size + held.iter().map(|o| o.size).sum::<u64>(),
                 folder: parent_of(&e.path).to_string(),
                 tags: e.meta.tags.clone(),
                 note: e.meta.note.clone(),
@@ -1384,10 +1430,10 @@ pub fn items(app: &App) -> Vec<Item> {
                 } else {
                     0
                 },
-                preview: if e.thumb {
+                preview: if let Some(face) = face {
                     Source::Vault {
-                        sha: e.sha.clone(),
-                        path: app.vault.full(&e.path),
+                        sha: face.sha.clone(),
+                        path: app.vault.full(&face.path),
                     }
                 } else if let Some(local) = app.local_copy(&e.sha, e.size).filter(|_| on_pc) {
                     Source::Local(local)
@@ -1506,41 +1552,32 @@ pub fn show(app: &mut App, ui: &mut egui::Ui, ctx: &egui::Context) {
         let mut upload = false;
         let mut refresh = false;
         let mut list = app.vault.view.list;
-        library::toolbar(
-            ui,
-            &mut app.vault.view,
-            &[
-                (Group::Folder, "Folders"),
-                (Group::Game, "Game"),
-                (Group::Date, "Date"),
-                (Group::Bookmark, "Bookmark"),
-            ],
-            |ui| {
-                if writer {
-                    upload = primary_button(ui, Some(icon::ADD), "Upload clips").clicked();
-                    if quiet_button(ui, Some(icon::FOLDER), "New folder").clicked() {
-                        command = Some(Cmd::NewFolder);
-                    }
+        let people = app.vault.root != "mine";
+        library::sort_bar(ui, &mut app.vault.view, people, |ui| {
+            if writer {
+                upload = primary_button(ui, Some(icon::ADD), "Upload clips").clicked();
+                if quiet_button(ui, Some(icon::FOLDER), "New folder").clicked() {
+                    command = Some(Cmd::NewFolder);
                 }
-                if widgets::icon_button(
-                    ui,
-                    if list { "\u{E80A}" } else { "\u{E8FD}" },
-                    if list { "Grid" } else { "List" },
-                    if list {
-                        "Show as a grid"
-                    } else {
-                        "Show as a list"
-                    },
-                    false,
-                )
-                .clicked()
-                {
-                    list = !list;
-                }
-                refresh =
-                    widgets::icon_button(ui, icon::REFRESH, "Refresh", "Refresh", false).clicked();
-            },
-        );
+            }
+            if widgets::icon_button(
+                ui,
+                if list { "\u{E80A}" } else { "\u{E8FD}" },
+                if list { "Grid" } else { "List" },
+                if list {
+                    "Show as a grid"
+                } else {
+                    "Show as a list"
+                },
+                false,
+            )
+            .clicked()
+            {
+                list = !list;
+            }
+            refresh =
+                widgets::icon_button(ui, icon::REFRESH, "Refresh", "Refresh", false).clicked();
+        });
         app.vault.view.list = list;
         if upload {
             let folder = app.vault.full(&app.vault.here);
@@ -1563,12 +1600,7 @@ pub fn show(app: &mut App, ui: &mut egui::Ui, ctx: &egui::Context) {
     }
     let list = items(app);
     let folders = app.vault.folders();
-    let mut tags = media::Library::load_cached(&mut app.local_tags).tags();
-    for t in app.vault.tags() {
-        if !tags.iter().any(|x| x.name == t.name) {
-            tags.push(t);
-        }
-    }
+    let tags = palette(app);
     let mine = app.vault.root == "mine";
     let make = |chosen: &[&Item]| menu(chosen, &folders, &tags, mine);
     let empty = if writer {
@@ -2763,6 +2795,42 @@ fn join_card(app: &mut App, ui: &mut egui::Ui) {
     });
 }
 
+/// Your bookmarks from Clips, then those already used in this vault.
+pub fn palette(app: &mut App) -> Vec<Tag> {
+    let mut out = media::Library::load_cached(&mut app.local_tags).tags();
+    let funny = Tag {
+        name: "Funny".into(),
+        color: media::COLORS[2],
+    };
+    for t in app.vault.tags().into_iter().chain([funny]) {
+        if !out.iter().any(|x| x.name.eq_ignore_ascii_case(&t.name)) {
+            out.push(t);
+        }
+    }
+    out
+}
+
+/// Every bookmark as a pill, lit when it is `on`. Returns the one clicked.
+pub fn tag_pills(ui: &mut egui::Ui, palette: &[Tag], on: &[Tag]) -> Option<Tag> {
+    let p = pal_ui(ui);
+    let mut clicked = None;
+    for tag in palette {
+        let lit = on.iter().any(|t| t.name == tag.name);
+        let color = egui::Color32::from_rgb(tag.color[0], tag.color[1], tag.color[2]);
+        let (fill, ink) = if lit {
+            (theme::mix(p.card, color, 0.45), p.text)
+        } else {
+            (p.card_hi, p.text_2)
+        };
+        let text = RichText::new(format!("\u{25CF} {}", tag.name)).color(ink);
+        let pill = egui::Button::new(text).fill(fill).rounding(14.0);
+        if ui.add(pill).clicked() {
+            clicked = Some(tag.clone());
+        }
+    }
+    clicked
+}
+
 /// The details panel, laid out like the one in Clips.
 pub fn details_sheet(app: &mut App, ui: &mut egui::Ui, ctx: &egui::Context) {
     let Some(mut d) = app.vault.details.take() else {
@@ -2770,12 +2838,7 @@ pub fn details_sheet(app: &mut App, ui: &mut egui::Ui, ctx: &egui::Context) {
     };
     let p = pal_ui(ui);
     let inside = d.entry.path.clone();
-    let mut palette = media::Library::load_cached(&mut app.local_tags).tags();
-    for t in app.vault.tags().into_iter().chain(d.tags.clone()) {
-        if !palette.iter().any(|x| x.name == t.name) {
-            palette.push(t);
-        }
-    }
+    let palette = palette(app);
     let list = items(app);
     let Some(item) = list.into_iter().find(|i| i.id == inside) else {
         return;
@@ -2864,35 +2927,8 @@ pub fn details_sheet(app: &mut App, ui: &mut egui::Ui, ctx: &egui::Context) {
                 );
                 small(ui, "Bookmarks");
                 ui.horizontal_wrapped(|ui| {
-                    if palette.is_empty() {
-                        small(ui, "Make bookmarks in Clips, and they show up here.");
-                    }
-                    for tag in &palette {
-                        let on = d.tags.iter().any(|t| t.name == tag.name);
-                        let color =
-                            egui::Color32::from_rgb(tag.color[0], tag.color[1], tag.color[2]);
-                        let fill = if on {
-                            theme::mix(p.card, color, 0.45)
-                        } else {
-                            p.card_hi
-                        };
-                        let pill = egui::Button::new(
-                            RichText::new(format!("\u{25CF} {}", tag.name)).color(if on {
-                                p.text
-                            } else {
-                                p.text_2
-                            }),
-                        )
-                        .fill(fill)
-                        .rounding(14.0);
-                        if ui.add(pill).clicked() {
-                            match d.tags.iter().position(|t| t.name == tag.name) {
-                                Some(at) => {
-                                    d.tags.remove(at);
-                                }
-                                None => d.tags.push(tag.clone()),
-                            }
-                        }
+                    if let Some(tag) = tag_pills(ui, &palette, &d.tags) {
+                        media::toggle_tag(&mut d.tags, &tag);
                     }
                 });
                 small(ui, "Folder");

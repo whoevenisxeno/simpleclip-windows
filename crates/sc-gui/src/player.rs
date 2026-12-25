@@ -10,7 +10,11 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 const MAX_WIDTH: u32 = 960;
-const AUDIO_LAG: f64 = 0.09;
+/// From handing a sample to Windows until it is heard: two 10 ms buffers of
+/// ours and about as much inside Windows.
+const AUDIO_LAG: f64 = 0.04;
+/// No sample asked for in this long means the sound device is gone.
+const DEVICE_GONE: Duration = Duration::from_millis(700);
 const PREVIEW_HEIGHT: f32 = 330.0;
 
 #[derive(Clone, Copy, Default, PartialEq)]
@@ -37,6 +41,23 @@ struct Track {
     ended: bool,
 }
 
+impl Track {
+    /// False while its next sample is still being loaded.
+    fn ready(&mut self) -> bool {
+        while !self.ended && self.i >= self.buf.len() {
+            match self.rx.try_recv() {
+                Ok(chunk) => {
+                    self.buf = chunk;
+                    self.i = 0;
+                }
+                Err(TryRecvError::Empty) => return false,
+                Err(TryRecvError::Disconnected) => self.ended = true,
+            }
+        }
+        true
+    }
+}
+
 /// The speed the preview's sound is playing at, shared with the audio thread.
 #[derive(Clone)]
 struct Speed(Arc<AtomicU64>);
@@ -53,6 +74,25 @@ impl Speed {
     }
 }
 
+/// What the player and the audio thread tell each other.
+#[derive(Clone, Default)]
+struct Link {
+    /// Set once there is a picture, so both start together.
+    go: Arc<AtomicBool>,
+    /// Samples of the file played. Silence while loading is not counted, or
+    /// the sound would stay behind the picture by that much.
+    played: Arc<AtomicU64>,
+    /// Samples the sound device asked for, silence included.
+    pulled: Arc<AtomicU64>,
+    done: Arc<AtomicBool>,
+}
+
+enum Next {
+    Frame([f32; 2]),
+    Loading,
+    End,
+}
+
 struct Mix {
     /// Silence, in samples, still to go in front of the sound.
     lead: usize,
@@ -67,18 +107,11 @@ struct Mix {
     ended: bool,
     /// Frames of silence added behind the end.
     padding: f64,
-    played: Arc<AtomicU64>,
-    done: Arc<AtomicBool>,
+    link: Link,
 }
 
 impl Mix {
-    fn new(
-        lead: usize,
-        tracks: Vec<Track>,
-        speed: Speed,
-        played: Arc<AtomicU64>,
-        done: Arc<AtomicBool>,
-    ) -> Self {
+    fn new(lead: usize, tracks: Vec<Track>, speed: Speed, link: Link) -> Self {
         Self {
             lead,
             tracks,
@@ -90,44 +123,31 @@ impl Mix {
             owed: 0.0,
             ended: false,
             padding: 0.0,
-            played,
-            done,
+            link,
         }
     }
 
-    /// The next sample of the file's sound, every track added together.
-    fn source(&mut self) -> Option<f32> {
+    /// The next left and right sample of the file, every track added together.
+    fn source(&mut self) -> Next {
         if self.lead > 0 {
-            self.lead -= 1;
-            return Some(0.0);
+            self.lead = self.lead.saturating_sub(2);
+            return Next::Frame([0.0; 2]);
         }
-        let mut sum = 0.0;
-        let mut alive = false;
-        for t in &mut self.tracks {
-            if t.ended {
-                continue;
-            }
-            if t.i >= t.buf.len() {
-                match t.rx.try_recv() {
-                    Ok(chunk) => {
-                        t.buf = chunk;
-                        t.i = 0;
-                    }
-                    Err(TryRecvError::Empty) => {
-                        alive = true;
-                        continue;
-                    }
-                    Err(TryRecvError::Disconnected) => {
-                        t.ended = true;
-                        continue;
-                    }
-                }
-            }
-            alive = true;
-            sum += t.buf.get(t.i).copied().unwrap_or(0.0);
-            t.i += 1;
+        // All of them or none, or the tracks would drift apart.
+        if !self.tracks.iter_mut().all(Track::ready) {
+            return Next::Loading;
         }
-        alive.then(|| sum.clamp(-1.0, 1.0))
+        if self.tracks.iter().all(|t| t.ended) {
+            return Next::End;
+        }
+        let mut sum = [0.0f32; 2];
+        for t in self.tracks.iter_mut().filter(|t| !t.ended) {
+            for (n, s) in sum.iter_mut().enumerate() {
+                *s += t.buf.get(t.i + n).copied().unwrap_or(0.0);
+            }
+            t.i += 2;
+        }
+        Next::Frame(sum.map(|s| s.clamp(-1.0, 1.0)))
     }
 
     /// Makes the next piece of output, keeping the pitch whatever the speed.
@@ -154,13 +174,22 @@ impl Mix {
                 return true;
             }
             let mut more = Vec::with_capacity(self.stretch.wanted() * 2);
-            while !self.ended && more.len() < self.stretch.wanted() * 2 {
-                match (self.source(), self.source()) {
-                    (Some(l), Some(r)) => more.extend([l, r]),
-                    _ => self.ended = true,
+            let mut loading = !self.link.go.load(Ordering::Relaxed);
+            while !loading && !self.ended && more.len() < self.stretch.wanted() * 2 {
+                match self.source() {
+                    Next::Frame(both) => more.extend(both),
+                    Next::Loading => loading = true,
+                    Next::End => self.ended = true,
                 }
             }
             self.stretch.push(&more);
+            if loading {
+                // A moment of silence that stands for nothing in the file.
+                self.out = vec![0.0; 64];
+                self.at = 0;
+                self.step = 0.0;
+                return true;
+            }
             if self.ended {
                 self.pad();
             }
@@ -182,7 +211,7 @@ impl Iterator for Mix {
     type Item = f32;
     fn next(&mut self) -> Option<f32> {
         if self.at >= self.out.len() && !self.refill() {
-            self.done.store(true, Ordering::Relaxed);
+            self.link.done.store(true, Ordering::Relaxed);
             return None;
         }
         let v = self.out[self.at];
@@ -190,7 +219,8 @@ impl Iterator for Mix {
         self.owed += self.step;
         let whole = self.owed.floor();
         self.owed -= whole;
-        self.played.fetch_add(whole as u64, Ordering::Relaxed);
+        self.link.played.fetch_add(whole as u64, Ordering::Relaxed);
+        self.link.pulled.fetch_add(1, Ordering::Relaxed);
         Some(v.clamp(-1.0, 1.0))
     }
 }
@@ -215,13 +245,13 @@ struct Run {
     video: Receiver<VideoFrame>,
     sink: Option<Sink>,
     speed: Speed,
-    played: Arc<AtomicU64>,
-    audio_done: Arc<AtomicBool>,
+    link: Link,
     from: f64,
-    began: Instant,
     shown: u32,
-    last_played: u64,
+    last_pulled: u64,
     last_change: Instant,
+    /// The sound device went away and the picture went on without it.
+    alone: bool,
 }
 
 impl Drop for Run {
@@ -255,11 +285,8 @@ pub struct Player {
 
 impl Player {
     pub fn open_paused(path: &Path, at: f64) -> Self {
-        let mut p = Self::open(path);
-        if p.info.is_ok() {
-            p.start_at(at, false);
-        }
-        p
+        let info = sc_ffmpeg::media_info(path).map_err(|e| e.to_string());
+        Self::with_info(path, info, at)
     }
 
     pub fn set_segments(&mut self, segments: Vec<(f64, f64, f64)>) {
@@ -315,8 +342,7 @@ impl Player {
         }
     }
 
-    pub fn open(path: &Path) -> Self {
-        let info = sc_ffmpeg::media_info(path).map_err(|e| e.to_string());
+    fn with_info(path: &Path, info: Result<MediaInfo, String>, at: f64) -> Self {
         let mut p = Self {
             path: path.to_path_buf(),
             info,
@@ -337,7 +363,7 @@ impl Player {
             shift_since: None,
         };
         if p.info.is_ok() {
-            p.start_at(0.0, true);
+            p.start_at(at, false);
         }
         p
     }
@@ -361,6 +387,11 @@ impl Player {
         self.playing
     }
 
+    /// Played to the end, so playing again starts over.
+    pub fn ended(&self) -> bool {
+        !self.playing && self.duration() > 0.0 && self.pos >= self.duration()
+    }
+
     pub fn seek(&mut self, secs: f64) {
         let play = self.playing;
         self.start_at(secs, play);
@@ -379,8 +410,7 @@ impl Player {
 
         let stop = Arc::new(AtomicBool::new(false));
         let video = sc_ffmpeg::spawn_video(&self.path, secs, MAX_WIDTH, stop.clone());
-        let played = Arc::new(AtomicU64::new(0));
-        let audio_done = Arc::new(AtomicBool::new(false));
+        let link = Link::default();
         let tracks = self.info.as_ref().map(|i| i.audio_streams).unwrap_or(0);
         let (audio_from, lead) = audio_plan(secs, self.audio_shift);
         let mut sink = None;
@@ -403,32 +433,25 @@ impl Player {
                             ended: false,
                         })
                         .collect();
-                    s.append(Mix::new(
-                        lead,
-                        tracks,
-                        speed.clone(),
-                        played.clone(),
-                        audio_done.clone(),
-                    ));
+                    s.append(Mix::new(lead, tracks, speed.clone(), link.clone()));
                     sink = Some(s);
                 }
             }
         }
         if sink.is_none() {
-            audio_done.store(true, Ordering::Relaxed);
+            link.done.store(true, Ordering::Relaxed);
         }
         self.run = Some(Run {
             stop,
             video,
             sink,
             speed,
-            played,
-            audio_done,
+            link,
             from: secs,
-            began: Instant::now(),
             shown: 0,
-            last_played: 0,
+            last_pulled: 0,
             last_change: Instant::now(),
+            alone: false,
         });
     }
 
@@ -440,8 +463,9 @@ impl Player {
     }
 
     fn resume(&mut self) {
-        if self.run.is_none() || self.failed.is_some() {
-            self.start_at(self.pos, true);
+        if self.run.is_none() || self.failed.is_some() || self.ended() {
+            let from = if self.ended() { 0.0 } else { self.pos };
+            self.start_at(from, true);
             return;
         }
         self.playing = true;
@@ -492,20 +516,25 @@ impl Player {
             return;
         };
 
-        if self.playing {
-            let played = run.played.load(Ordering::Relaxed);
-            if played != run.last_played {
-                run.last_played = played;
+        if self.playing && run.link.go.load(Ordering::Relaxed) {
+            let pulled = run.link.pulled.load(Ordering::Relaxed);
+            if pulled != run.last_pulled {
+                run.last_pulled = pulled;
                 run.last_change = now;
             }
-            let stalled = now.duration_since(run.last_change) > Duration::from_millis(700);
-            let audio_live = !run.audio_done.load(Ordering::Relaxed) && !stalled;
-            if audio_live && played > 0 {
-                let t = run.from + played as f64 / (2.0 * AUDIO_RATE as f64) - AUDIO_LAG;
-                self.pos = self.pos.max(t);
-            } else if audio_live && run.began.elapsed() < Duration::from_millis(1500) {
-            } else {
+            let gone = now.duration_since(run.last_change) > DEVICE_GONE;
+            if gone || run.link.done.load(Ordering::Relaxed) {
+                run.alone |= gone;
                 self.pos += dt * self.rate;
+            } else {
+                let played = run.link.played.load(Ordering::Relaxed);
+                let heard = run.from + played as f64 / (2.0 * AUDIO_RATE as f64) - AUDIO_LAG;
+                if run.alone {
+                    // The device is back, with the sound where it left off.
+                    self.start_at(self.pos, true);
+                    return ctx.request_repaint();
+                }
+                self.pos = self.pos.max(heard);
             }
         }
 
@@ -544,17 +573,22 @@ impl Player {
                 }
             }
         }
+        if (run.shown > 0 || closed || self.pending.is_some())
+            && !run.link.go.swap(true, Ordering::Relaxed)
+        {
+            run.last_change = now;
+        }
         if closed && self.pending.is_none() {
             if run.shown == 0 {
                 self.failed = Some("this clip could not be decoded".into());
                 self.pause();
-            } else if self.playing {
-                if looping {
-                    self.pos = self.pos.max(self.duration());
-                } else {
-                    self.pos = self.duration();
-                    self.pause();
-                }
+            } else if self.playing
+                && !looping
+                && (run.link.done.load(Ordering::Relaxed) || self.pos >= self.duration())
+            {
+                // The last picture stays until the sound is over too.
+                self.pos = self.duration();
+                self.pause();
             }
         }
         if self.playing || self.want_still {
@@ -681,25 +715,19 @@ mod tests {
     fn the_silence_in_front_counts_toward_the_playback_clock() {
         let (tx, rx) = crossbeam_channel::bounded::<Vec<f32>>(1);
         drop(tx);
-        let played = Arc::new(AtomicU64::new(0));
-        let done = Arc::new(AtomicBool::new(false));
+        let link = Link::default();
+        link.go.store(true, Ordering::Relaxed);
         let track = Track {
             rx,
             buf: Vec::new(),
             i: 0,
             ended: false,
         };
-        let mix = Mix::new(
-            6,
-            vec![track],
-            Speed::new(1.0),
-            played.clone(),
-            done.clone(),
-        );
+        let mix = Mix::new(6, vec![track], Speed::new(1.0), link.clone());
         let all: Vec<f32> = mix.collect();
         assert_eq!(all, vec![0.0; 6]);
-        assert_eq!(played.load(Ordering::Relaxed), 6);
-        assert!(done.load(Ordering::Relaxed));
+        assert_eq!(link.played.load(Ordering::Relaxed), 6);
+        assert!(link.done.load(Ordering::Relaxed));
     }
 
     #[test]
@@ -708,26 +736,71 @@ mod tests {
             let (tx, rx) = crossbeam_channel::bounded::<Vec<f32>>(1);
             tx.send(vec![0.25f32; AUDIO_RATE as usize * 2]).unwrap();
             drop(tx);
-            let played = Arc::new(AtomicU64::new(0));
+            let link = Link::default();
+            link.go.store(true, Ordering::Relaxed);
             let track = Track {
                 rx,
                 buf: Vec::new(),
                 i: 0,
                 ended: false,
             };
-            let mix = Mix::new(
-                0,
-                vec![track],
-                Speed::new(speed),
-                played.clone(),
-                Arc::new(AtomicBool::new(false)),
-            );
+            let mix = Mix::new(0, vec![track], Speed::new(speed), link.clone());
             let out = mix.count() as f64;
             let file = AUDIO_RATE as f64 * 2.0;
             assert!((out - file / speed).abs() < 64.0, "{speed}: {out}");
-            let clock = played.load(Ordering::Relaxed) as f64;
+            let clock = link.played.load(Ordering::Relaxed) as f64;
             assert!((clock - file).abs() < 128.0, "{speed}: {clock}");
         }
+    }
+
+    #[test]
+    fn waiting_for_sound_does_not_move_the_clock_or_split_the_tracks() {
+        let track = |rx| Track {
+            rx,
+            buf: Vec::new(),
+            i: 0,
+            ended: false,
+        };
+        let (game, a) = crossbeam_channel::unbounded::<Vec<f32>>();
+        let (voice, b) = crossbeam_channel::unbounded::<Vec<f32>>();
+        let link = Link::default();
+        let mut mix = Mix::new(0, vec![track(a), track(b)], Speed::new(1.0), link.clone());
+        let half = AUDIO_RATE as usize;
+        game.send(vec![0.25; half]).unwrap();
+        voice.send(vec![0.5; half]).unwrap();
+        assert!(
+            mix.by_ref().take(5_000).all(|v| v == 0.0),
+            "before the picture"
+        );
+        link.go.store(true, Ordering::Relaxed);
+        let heard = |v: Vec<f32>| v.into_iter().filter(|v| *v != 0.0).collect::<Vec<_>>();
+        let mut got = heard(mix.by_ref().take(half * 2).collect());
+        // One track has more to play and the other is late.
+        game.send(vec![0.25; half]).unwrap();
+        got.extend(heard(mix.by_ref().take(10_000).collect()));
+        voice.send(vec![0.5; half]).unwrap();
+        drop((game, voice));
+        got.extend(heard(mix.collect()));
+        assert!(got.iter().all(|v| (v - 0.75).abs() < 0.01), "apart");
+        assert!(got.len().abs_diff(half * 2) < 200, "{}", got.len());
+        let clock = link.played.load(Ordering::Relaxed) as usize;
+        assert!(clock.abs_diff(half * 2) < 200, "{clock}");
+    }
+
+    #[test]
+    fn it_ends_with_the_clip_and_plays_again_from_the_start() {
+        let Some(path) = clip("end", 2) else {
+            return;
+        };
+        let ctx = egui::Context::default();
+        let mut p = started(&path, Vec::new());
+        play_for(&mut p, &ctx, 1.5);
+        assert!(p.is_playing(), "stopped early at {}", p.position());
+        play_for(&mut p, &ctx, 1.5);
+        assert!(p.ended(), "{}", p.position());
+        p.toggle();
+        play_for(&mut p, &ctx, 0.5);
+        assert!(p.is_playing() && p.position() < 1.0, "{}", p.position());
     }
 
     #[test]
