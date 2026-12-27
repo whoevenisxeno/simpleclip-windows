@@ -38,7 +38,7 @@ if (-not (Test-Path $voice)) {
     Move-Item $part $voice
 }
 
-# Without its manifest SimpleClip lets go of the add-on, and starts it again when the manifest is back.
+# SimpleClip only starts an add-on that has a manifest, so the manifest goes back last.
 Remove-Item (Join-Path $to 'manifest.json') -ErrorAction SilentlyContinue
 Get-Process sc-transcribe -ErrorAction SilentlyContinue | Where-Object { $_.Path -eq $exe } | Stop-Process -Force
 for ($i = 0; ; $i++) {

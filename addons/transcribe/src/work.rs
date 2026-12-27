@@ -77,10 +77,30 @@ impl Library {
         Some(self.out.join(inside.with_file_name(name)))
     }
 
+    pub fn forget_deleted(&self) {
+        let mut files = Vec::new();
+        find(&self.out, 0, &["json"], &mut files);
+        for file in files {
+            let Some(clip) = read(&file).map(|t| PathBuf::from(t.clip)) else {
+                continue;
+            };
+            let reachable = std::iter::once(&self.main)
+                .chain(&self.extra)
+                .any(|d| clip.starts_with(d) && d.is_dir());
+            if reachable
+                && self.transcript_of(&clip).as_ref() == Some(&file)
+                && matches!(clip.try_exists(), Ok(false))
+                && std::fs::remove_file(&file).is_ok()
+            {
+                let _ = file.parent().map(std::fs::remove_dir);
+            }
+        }
+    }
+
     pub fn pending(&self, problems: &Problems) -> Vec<Job> {
         let mut clips = Vec::new();
         for dir in std::iter::once(&self.main).chain(&self.extra) {
-            find(dir, 0, &mut clips);
+            find(dir, 0, &["mp4", "mkv"], &mut clips);
         }
         clips.sort();
         clips.dedup();
@@ -102,18 +122,18 @@ impl Library {
     }
 }
 
-fn find(dir: &Path, depth: u8, out: &mut Vec<PathBuf>) {
+fn find(dir: &Path, depth: u8, kinds: &[&str], out: &mut Vec<PathBuf>) {
     let Ok(entries) = std::fs::read_dir(dir) else {
         return;
     };
     for path in entries.flatten().map(|e| e.path()) {
         if path.is_dir() {
             if depth < DEEPEST && path.file_name().is_some_and(|n| n != SKIP) {
-                find(&path, depth + 1, out);
+                find(&path, depth + 1, kinds, out);
             }
         } else if path
             .extension()
-            .is_some_and(|e| e.eq_ignore_ascii_case("mp4") || e.eq_ignore_ascii_case("mkv"))
+            .is_some_and(|e| kinds.iter().any(|k| e.eq_ignore_ascii_case(k)))
         {
             out.push(path);
         }
@@ -176,7 +196,7 @@ mod tests {
 
     fn done(job: &Job, lines: Vec<Line>) {
         let t = Transcript {
-            clip: "x".into(),
+            clip: job.clip.to_string_lossy().replace('\\', "/"),
             bytes: job.bytes,
             seconds: 1.0,
             model: MODEL.into(),
@@ -226,6 +246,33 @@ mod tests {
         assert!(library.pending(&problem(TRIES)).is_empty());
         put(clip.clone(), 12);
         assert_eq!(library.pending(&problem(TRIES)).len(), 1);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_transcript_goes_when_its_clip_does_but_not_when_the_folder_is_away() {
+        let (root, library) = library("deleted");
+        let a = put(root.join("clips/game/a.mp4"), 10);
+        put(root.join("clips/game/b.mp4"), 10);
+        put(root.join("clips/solo/c.mp4"), 10);
+        put(root.join("more/d.mp4"), 10);
+        for j in library.pending(&Problems::new()) {
+            done(&j, Vec::new());
+        }
+        let there = |p: &str| root.join("out").join(p).exists();
+        library.forget_deleted();
+        assert!(there("game/a.mp4.json") && there("solo/c.mp4.json") && there("more/d.mp4.json"));
+
+        std::fs::remove_file(a).unwrap();
+        std::fs::remove_dir_all(root.join("clips/solo")).unwrap();
+        std::fs::rename(root.join("more"), root.join("unplugged")).unwrap();
+        library.forget_deleted();
+        assert!(!there("game/a.mp4.json") && there("game/b.mp4.json"));
+        assert!(!there("solo") && there("more/d.mp4.json"));
+
+        std::fs::rename(root.join("clips"), root.join("gone")).unwrap();
+        library.forget_deleted();
+        assert!(there("game/b.mp4.json"));
         let _ = std::fs::remove_dir_all(&root);
     }
 

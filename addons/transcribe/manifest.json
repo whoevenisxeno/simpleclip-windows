@@ -1,8 +1,8 @@
 {
   "name": "transcribe",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "title": "Transcripts",
-  "about": "Writes down what is said in every clip, on this PC, while no game is open in front.",
+  "about": "Writes down what is said in your clips. Runs on this PC and pauses while you play.",
   "exe": "sc-transcribe.exe",
   "min_app": "7.7.0",
   "background": true,

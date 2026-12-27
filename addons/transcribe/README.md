@@ -2,11 +2,11 @@
 
 Writes down what is said in every clip, on your own PC. Nothing is sent anywhere.
 
-- New clips are picked up on their own. Older ones are done in the background, newest first.
-- It works on one clip at a time at the lowest priority, and stops while a game or anything full screen is in front. It carries on a minute after that.
-- The speech model is only in memory (about 1 GB) while there is work.
-- Clips longer than 10 minutes and the `ai-edited` folder are skipped.
-- **Copy transcript** on a clip copies its text.
+- It finds new clips by itself, and works through the older ones newest first.
+- It does one clip at a time at the lowest priority. It pauses while a game or anything full screen is in front, and carries on a minute later.
+- The speech model takes about 1 GB of memory, only while there are clips to do.
+- It skips clips longer than 10 minutes and the `ai-edited` folder.
+- The Copy transcript button on a clip copies its text.
 
 ## Where the text is
 
@@ -23,9 +23,9 @@ Writes down what is said in every clip, on your own PC. Nothing is sent anywhere
 }
 ```
 
-Times are seconds from the start of the clip. A clip without speech has no `lines`. When a clip's size no longer matches `bytes` it is done again. Clips that could not be read are listed in `problems.json` in the add-on's folder, and are tried three times.
+Times are seconds from the start of the clip. A clip without speech has no `lines`. When a clip's size no longer matches `bytes`, the add-on does it again. It tries a clip it can't read three times, and lists it in `problems.json` in its own folder.
 
-Transcripts stay when a clip or the add-on is removed.
+Deleting, renaming or moving a clip deletes its old transcript. If a whole library folder is missing, such as on an unplugged drive, its transcripts stay. Removing the add-on deletes them all.
 
 ## Install it from this folder
 
@@ -35,4 +35,4 @@ Set `FFMPEG_DIR` and `LIBCLANG_PATH` as for SimpleClip itself, then:
 powershell -NoProfile -ExecutionPolicy Bypass -File install-local.ps1 -Model <folder of sherpa-onnx-nemo-parakeet-tdt-0.6b-v3-int8>
 ```
 
-The model is linked or copied into the add-on's folder. It is not part of this repository.
+The script links or copies the model into the add-on's folder. This repository does not include it.

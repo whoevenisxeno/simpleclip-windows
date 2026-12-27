@@ -36,9 +36,12 @@ fn config() -> Config {
         .unwrap_or_default()
 }
 
+fn transcripts() -> Option<PathBuf> {
+    Some(sc_core::paths::dirs()?.data_local_dir().join("transcripts"))
+}
+
 fn library(config: &Config) -> Option<Library> {
-    let data = sc_core::paths::dirs()?.data_local_dir().to_path_buf();
-    Some(Library::new(config, data.join("transcripts")))
+    Some(Library::new(config, transcripts()?))
 }
 
 enum Outcome {
@@ -141,10 +144,13 @@ fn run(dir: PathBuf, parent: Option<u32>) {
         if front::game(extra) {
             busy = Instant::now();
             ears = None;
-            say("Waiting until you are done playing".into());
+            say("Paused while you play".into());
         }
         let jobs = match library(&config) {
-            Some(l) if busy.elapsed() >= CALM => l.pending(&problems),
+            Some(l) if busy.elapsed() >= CALM => {
+                l.forget_deleted();
+                l.pending(&problems)
+            }
             _ => {
                 std::thread::sleep(LOOK);
                 continue;
@@ -208,6 +214,7 @@ fn main() {
         .collect();
     let value = |flag: &str| args.windows(2).find(|w| w[0] == flag).map(|w| w[1].clone());
     if args.iter().any(|a| a == "--uninstall") {
+        let _ = transcripts().map(std::fs::remove_dir_all);
         return;
     }
     if value("--button").is_some() {

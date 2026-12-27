@@ -1,6 +1,6 @@
 use crate::place::{self, Front, Rect};
 use crate::{gamelist, games};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use windows::core::PWSTR;
 use windows::Win32::Foundation::{CloseHandle, HWND, RECT};
 use windows::Win32::Graphics::Gdi::{
@@ -62,6 +62,10 @@ unsafe fn fills_the_screen(window: HWND) -> bool {
     })
 }
 
+fn plays(exe: &Path, extra: &[String]) -> bool {
+    games::game_of(exe, false, extra).is_some() || gamelist::find(exe).is_some()
+}
+
 pub fn game(extra: &[String]) -> bool {
     unsafe {
         let window = GetForegroundWindow();
@@ -72,8 +76,30 @@ pub fn game(extra: &[String]) -> bool {
             SHQueryUserNotificationState().is_ok_and(|s| s == QUNS_RUNNING_D3D_FULL_SCREEN);
         exclusive
             || fills_the_screen(window)
-            || program(window).is_some_and(|exe| {
-                games::game_of(&exe, false, extra).is_some() || gamelist::find(&exe).is_some()
-            })
+            || program(window).is_some_and(|exe| plays(&exe, extra))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn games_in_a_window_count_and_everyday_programs_do_not() {
+        for exe in [
+            r"C:\Program Files\Epic Games\rocketleague\Binaries\Win64\RocketLeague.exe",
+            r"C:\Program Files (x86)\Steam\steamapps\common\REPO\REPO.exe",
+            r"C:\Users\me\AppData\Roaming\.minecraft\runtime\bin\javaw.exe",
+            r"C:\Users\me\AppData\Local\Roblox\Versions\v\RobloxPlayerBeta.exe",
+        ] {
+            assert!(plays(Path::new(exe), &[]), "{exe}");
+        }
+        for exe in [
+            r"C:\Program Files\Waterfox\waterfox.exe",
+            r"C:\Users\me\AppData\Local\Discord\app\Discord.exe",
+            r"C:\Program Files\Blender Foundation\Blender\blender.exe",
+        ] {
+            assert!(!plays(Path::new(exe), &[]), "{exe}");
+        }
     }
 }
