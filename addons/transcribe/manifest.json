@@ -1,0 +1,12 @@
+{
+  "name": "transcribe",
+  "version": "1.0.0",
+  "title": "Transcripts",
+  "about": "Writes down what is said in every clip, on this PC, while no game is open in front.",
+  "exe": "sc-transcribe.exe",
+  "min_app": "7.7.0",
+  "background": true,
+  "buttons": [
+    { "id": "copy", "label": "Copy transcript", "place": "clip", "icon": "text", "hint": "Copies what is said in this clip" }
+  ]
+}
