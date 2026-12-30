@@ -74,7 +74,6 @@ pub struct SettingsState {
     pub tab: Tab,
     pub query: String,
     pub dupes: Option<crate::dupes::Plan>,
-    #[cfg(windows)]
     pub addon: crate::addon::Shop,
 }
 
@@ -235,17 +234,13 @@ fn pane(app: &mut ScApp, ui: &mut Ui, tab: Tab) {
         Tab::SaveCard => notifications(app, ui),
         Tab::Look => appearance(app, ui),
         Tab::Addons => {
-            #[cfg(windows)]
             addons_section(app, ui);
-            #[cfg(not(windows))]
-            let _ = (app, ui);
         }
         Tab::System => {
             general(app, ui);
             advanced(app, ui);
             debugging(app, ui);
             reset_section(app, ui);
-            #[cfg(windows)]
             uninstall_section(app, ui);
         }
     }
@@ -407,7 +402,7 @@ fn choice(ui: &mut Ui, value: &mut u32, options: &[(u32, &str)], suffix: &str) {
 fn recording(app: &mut ScApp, ui: &mut Ui) {
     let p = pal_ui(ui);
     section(ui, Some("Recording"), |s| {
-        if cfg!(windows) && !app.devices.monitors.is_empty() {
+        if !app.devices.monitors.is_empty() {
             s.full("display monitor screen record preview", |ui| {
                 ui.label(RichText::new("Display").size(14.0).color(p.text));
                 ui.label(
@@ -418,7 +413,7 @@ fn recording(app: &mut ScApp, ui: &mut Ui) {
                 ui.add_space(10.0);
                 widgets::monitor_picker(ui, &mut app.devices, &mut app.cfg.capture.monitor_id);
             });
-        } else if cfg!(windows) {
+        } else {
             s.row("Display", Some("Which screen to record"), |ui| {
                 let current = app.cfg.capture.monitor_id.clone();
                 let label = app
@@ -494,31 +489,29 @@ fn recording(app: &mut ScApp, ui: &mut Ui) {
         s.row("Show mouse cursor", None, |ui| {
             widgets::toggle(ui, &mut app.cfg.capture.show_cursor);
         });
-        if cfg!(windows) {
-            s.row(
-                "Fullscreen game fallback",
-                Some("Records games that freeze the normal capture. Automatic keeps it off on NVIDIA, where it can hide the game's cursor"),
-                |ui| {
-                    widgets::segmented(
-                        ui,
-                        &mut app.cfg.capture.fullscreen_fallback,
-                        &[
-                            (FullscreenFallback::Auto, "Automatic"),
-                            (FullscreenFallback::On, "On"),
-                            (FullscreenFallback::Off, "Off"),
-                        ],
-                    );
-                },
-            );
-            s.row(
-                "Record only while a game is open",
-                Some("Rests on the desktop. Alt-tabbing out of a game keeps it going"),
-                |ui| {
-                    widgets::toggle(ui, &mut app.cfg.general.games_only);
-                },
-            );
-        }
-        if cfg!(windows) && app.cfg.general.games_only {
+        s.row(
+            "Fullscreen game fallback",
+            Some("Records games that freeze the normal capture. Automatic keeps it off on NVIDIA, where it can hide the game's cursor"),
+            |ui| {
+                widgets::segmented(
+                    ui,
+                    &mut app.cfg.capture.fullscreen_fallback,
+                    &[
+                        (FullscreenFallback::Auto, "Automatic"),
+                        (FullscreenFallback::On, "On"),
+                        (FullscreenFallback::Off, "Off"),
+                    ],
+                );
+            },
+        );
+        s.row(
+            "Record only while a game is open",
+            Some("Rests on the desktop. Alt-tabbing out of a game keeps it going"),
+            |ui| {
+                widgets::toggle(ui, &mut app.cfg.general.games_only);
+            },
+        );
+        if app.cfg.general.games_only {
             s.row(
                 "A game it misses?",
                 Some("Add its program, and it counts as a game from then on"),
@@ -562,10 +555,7 @@ fn audio(app: &mut ScApp, ui: &mut Ui) {
         s.row("System sound", Some("Game and app audio"), |ui| {
             widgets::toggle(ui, &mut app.cfg.audio.desktop_enabled);
         });
-        if cfg!(windows)
-            && app.cfg.audio.desktop_enabled
-            && app.devices.audio.iter().any(|d| d.is_monitor)
-        {
+        if app.cfg.audio.desktop_enabled && app.devices.audio.iter().any(|d| d.is_monitor) {
             s.row("Output device", None, |ui| {
                 device_combo(
                     ui,
@@ -593,7 +583,7 @@ fn audio(app: &mut ScApp, ui: &mut Ui) {
                 |ui| volume_slider(ui, &mut app.cfg.audio.mic_volume),
             );
         }
-        if cfg!(windows) && app.cfg.audio.mic_enabled {
+        if app.cfg.audio.mic_enabled {
             s.row("Input device", None, |ui| {
                 let mut id = app.cfg.audio.mic_device.clone().unwrap_or_default();
                 device_combo(ui, "mic", &mut id, &app.devices.audio, false);
@@ -624,7 +614,7 @@ fn audio(app: &mut ScApp, ui: &mut Ui) {
             );
         }
     });
-    if cfg!(windows) && app.cfg.audio.mic_enabled && widgets::search_query(ui.ctx()).is_empty() {
+    if app.cfg.audio.mic_enabled && widgets::search_query(ui.ctx()).is_empty() {
         let p = pal_ui(ui);
         ui.label(
             RichText::new("If the microphone records silence, allow desktop apps in Windows Settings \u{203A} Privacy \u{203A} Microphone.")
@@ -696,23 +686,21 @@ fn device_combo(
 
 fn quality(app: &mut ScApp, ui: &mut Ui) {
     section(ui, None, |s| {
-        if cfg!(windows) {
-            s.row(
-                "Video format",
-                Some(if app.cfg.encode.codec == Codec::Hevc {
-                    "About a third smaller. Some apps and browsers can\u{2019}t play it"
-                } else {
-                    "Plays everywhere"
-                }),
-                |ui| {
-                    widgets::segmented(
-                        ui,
-                        &mut app.cfg.encode.codec,
-                        &[(Codec::H264, "H.264"), (Codec::Hevc, "HEVC")],
-                    );
-                },
-            );
-        }
+        s.row(
+            "Video format",
+            Some(if app.cfg.encode.codec == Codec::Hevc {
+                "About a third smaller. Some apps and browsers can\u{2019}t play it"
+            } else {
+                "Plays everywhere"
+            }),
+            |ui| {
+                widgets::segmented(
+                    ui,
+                    &mut app.cfg.encode.codec,
+                    &[(Codec::H264, "H.264"), (Codec::Hevc, "HEVC")],
+                );
+            },
+        );
         s.row(
             "Video quality",
             Some(&quality_hint(app.cfg.encode.video_kbps())),
@@ -770,15 +758,13 @@ fn quality(app: &mut ScApp, ui: &mut Ui) {
                 );
             },
         );
-        if cfg!(windows) {
-            s.row(
-                "Record on the graphics card",
-                Some("Much lighter. Turn off only if clips come out wrong"),
-                |ui| {
-                    widgets::toggle(ui, &mut app.cfg.encode.gpu_convert);
-                },
-            );
-        }
+        s.row(
+            "Record on the graphics card",
+            Some("Much lighter. Turn off only if clips come out wrong"),
+            |ui| {
+                widgets::toggle(ui, &mut app.cfg.encode.gpu_convert);
+            },
+        );
     });
 }
 
@@ -802,9 +788,7 @@ fn saving(app: &mut ScApp, ui: &mut Ui) {
                 let _ = std::fs::create_dir_all(&dir);
                 crate::screens::gallery::open_path(&dir);
             }
-            if crate::dialogs::available()
-                && widgets::quiet_button(ui, None, "Choose\u{2026}").clicked()
-            {
+            if widgets::quiet_button(ui, None, "Choose\u{2026}").clicked() {
                 if let Some(d) = crate::dialogs::pick_folder(&dir) {
                     app.cfg.save.directory = Some(d);
                 }
@@ -827,9 +811,7 @@ fn saving(app: &mut ScApp, ui: &mut Ui) {
                 if set.is_some() && widgets::quiet_button(ui, None, "Reset").clicked() {
                     app.cfg.save.trim_directory = None;
                 }
-                if crate::dialogs::available()
-                    && widgets::quiet_button(ui, None, "Choose\u{2026}").clicked()
-                {
+                if widgets::quiet_button(ui, None, "Choose\u{2026}").clicked() {
                     let start = set.clone().unwrap_or_else(|| app.cfg.save.resolve_dir());
                     if let Some(d) = crate::dialogs::pick_folder(&start) {
                         app.cfg.save.trim_directory = Some(d);
@@ -851,9 +833,7 @@ fn saving(app: &mut ScApp, ui: &mut Ui) {
                 "Show clips from more folders in Clips. New clips still save to your clips folder",
             ),
             |ui| {
-                if crate::dialogs::available()
-                    && widgets::quiet_button(ui, Some(theme::icon::ADD), "Add folder\u{2026}")
-                        .clicked()
+                if widgets::quiet_button(ui, Some(theme::icon::ADD), "Add folder\u{2026}").clicked()
                 {
                     let start = app.cfg.save.resolve_dir();
                     if let Some(d) = crate::dialogs::pick_folder(&start) {
@@ -931,24 +911,19 @@ fn shortcuts(app: &mut ScApp, ui: &mut Ui) {
         s.row("Take screenshot", None, |ui| {
             widgets::hotkey_field(ui, &mut app.cfg.hotkeys.screenshot, "hk-shot");
         });
-        if cfg!(windows) {
-            s.row("Open SimpleClip", Some("Brings this window up"), |ui| {
-                if !app.cfg.hotkeys.open.is_empty()
-                    && widgets::quiet_button(ui, None, "Off").clicked()
-                {
-                    app.cfg.hotkeys.open.clear();
-                }
-                widgets::hotkey_field(ui, &mut app.cfg.hotkeys.open, "hk-open");
-            });
-        }
+        s.row("Open SimpleClip", Some("Brings this window up"), |ui| {
+            if !app.cfg.hotkeys.open.is_empty() && widgets::quiet_button(ui, None, "Off").clicked()
+            {
+                app.cfg.hotkeys.open.clear();
+            }
+            widgets::hotkey_field(ui, &mut app.cfg.hotkeys.open, "hk-open");
+        });
     });
-    if cfg!(windows) {
-        extra_shortcuts(
-            &mut app.cfg.hotkeys,
-            app.cfg.buffer.replay_duration_secs,
-            ui,
-        );
-    }
+    extra_shortcuts(
+        &mut app.cfg.hotkeys,
+        app.cfg.buffer.replay_duration_secs,
+        ui,
+    );
 }
 
 fn extra_shortcuts(h: &mut HotkeySettings, buffer_secs: u32, ui: &mut Ui) {
@@ -1042,7 +1017,6 @@ fn extra_shortcuts(h: &mut HotkeySettings, buffer_secs: u32, ui: &mut Ui) {
     }
 }
 
-#[cfg(windows)]
 fn addons_section(app: &mut ScApp, ui: &mut Ui) {
     use crate::addon::{Finished, EVENTS};
     let running = matches!(app.link, crate::daemon::Link::Connected(_));
@@ -1086,7 +1060,6 @@ fn addons_section(app: &mut ScApp, ui: &mut Ui) {
     }
 }
 
-#[cfg(windows)]
 fn list_line(shop: &crate::addon::Shop) -> String {
     match (shop.fetching(), shop.list()) {
         (true, _) => "Checking for add-ons\u{2026}".to_string(),
@@ -1097,7 +1070,6 @@ fn list_line(shop: &crate::addon::Shop) -> String {
     }
 }
 
-#[cfg(windows)]
 fn shop_view(
     cfg: &mut sc_core::config::Config,
     shop: &mut crate::addon::Shop,
@@ -1243,7 +1215,6 @@ fn shop_view(
     err
 }
 
-#[cfg(windows)]
 fn card_head(
     ui: &mut Ui,
     card: &crate::addon::Card,
@@ -1280,7 +1251,6 @@ fn card_head(
     }
 }
 
-#[cfg(windows)]
 fn addon_rows(
     s: &mut widgets::Section,
     m: &sc_core::store::Manifest,
@@ -1421,7 +1391,6 @@ fn addon_rows(
     changed
 }
 
-#[cfg(windows)]
 fn events_options(
     events: &mut EventsSettings,
     status: Option<&sc_core::addon::EventsStatus>,
@@ -1493,7 +1462,6 @@ fn events_options(
     });
 }
 
-#[cfg(windows)]
 fn events_dialog(ui: &mut Ui) -> Option<bool> {
     let p = pal_ui(ui);
     let mut answer = None;
@@ -1556,22 +1524,20 @@ fn general(app: &mut ScApp, ui: &mut Ui) {
                 widgets::toggle(ui, &mut app.cfg.general.share_prompt);
             },
         );
-        if cfg!(windows) {
-            s.row(
-                "Discord status",
-                Some("Shows only the game you’re playing, and for how long"),
-                |ui| {
-                    widgets::toggle(ui, &mut app.cfg.general.discord_presence);
-                },
-            );
-            s.row(
-                "Open at login",
-                Some("Runs quietly in the background so the buffer is always ready"),
-                |ui| {
-                    widgets::toggle(ui, &mut app.cfg.general.autostart);
-                },
-            );
-        }
+        s.row(
+            "Discord status",
+            Some("Shows only the game you’re playing, and for how long"),
+            |ui| {
+                widgets::toggle(ui, &mut app.cfg.general.discord_presence);
+            },
+        );
+        s.row(
+            "Open at login",
+            Some("Runs quietly in the background so the buffer is always ready"),
+            |ui| {
+                widgets::toggle(ui, &mut app.cfg.general.autostart);
+            },
+        );
     });
 }
 
@@ -1644,25 +1610,20 @@ fn notifications(app: &mut ScApp, ui: &mut Ui) {
                 .map(|n| n.to_string_lossy().to_string())
                 .unwrap_or_else(|| "Built in, or a WAV file of your own".to_string());
             s.row("Sound", Some(&name), |ui| {
-                #[cfg(windows)]
+                if app.cfg.general.save_sound_file.is_some()
+                    && widgets::quiet_button(ui, None, "Use built-in").clicked()
                 {
-                    if app.cfg.general.save_sound_file.is_some()
-                        && widgets::quiet_button(ui, None, "Use built-in").clicked()
+                    app.cfg.general.save_sound_file = None;
+                }
+                if widgets::quiet_button(ui, None, "Choose file\u{2026}").clicked() {
+                    if let Some(f) = rfd::FileDialog::new()
+                        .set_title("Choose a sound for saved clips")
+                        .add_filter("WAV audio", &["wav"])
+                        .pick_file()
                     {
-                        app.cfg.general.save_sound_file = None;
-                    }
-                    if widgets::quiet_button(ui, None, "Choose file\u{2026}").clicked() {
-                        if let Some(f) = rfd::FileDialog::new()
-                            .set_title("Choose a sound for saved clips")
-                            .add_filter("WAV audio", &["wav"])
-                            .pick_file()
-                        {
-                            app.cfg.general.save_sound_file = Some(f);
-                        }
+                        app.cfg.general.save_sound_file = Some(f);
                     }
                 }
-                #[cfg(not(windows))]
-                let _ = ui;
             });
             if app.cfg.general.save_sound_file.is_none() {
                 s.row(
@@ -1732,32 +1693,29 @@ fn advanced(app: &mut ScApp, ui: &mut Ui) {
                 );
             },
         );
-        #[cfg(windows)]
-        {
-            s.row(
-                "Check for updates",
-                Some("Looks on GitHub every 6 minutes for a newer version"),
-                |ui| {
-                    widgets::toggle(ui, &mut app.cfg.general.update_check);
-                },
-            );
-            s.row(
-                "Sound when an update is found",
-                Some("A short chime, different from the clip saved sound"),
-                |ui| {
-                    widgets::toggle(ui, &mut app.cfg.general.update_sound);
-                    if widgets::quiet_button(ui, None, "Preview").clicked() {
-                        crate::sound::play_update();
-                    }
-                },
-            );
-            let status = app.updater.status_text();
-            s.row("Version", Some(&status), |ui| {
-                if widgets::quiet_button(ui, None, "Check now").clicked() {
-                    app.updater.check_now(ui.ctx());
+        s.row(
+            "Check for updates",
+            Some("Looks on GitHub every 6 minutes for a newer version"),
+            |ui| {
+                widgets::toggle(ui, &mut app.cfg.general.update_check);
+            },
+        );
+        s.row(
+            "Sound when an update is found",
+            Some("A short chime, different from the clip saved sound"),
+            |ui| {
+                widgets::toggle(ui, &mut app.cfg.general.update_sound);
+                if widgets::quiet_button(ui, None, "Preview").clicked() {
+                    crate::sound::play_update();
                 }
-            });
-        }
+            },
+        );
+        let status = app.updater.status_text();
+        s.row("Version", Some(&status), |ui| {
+            if widgets::quiet_button(ui, None, "Check now").clicked() {
+                app.updater.check_now(ui.ctx());
+            }
+        });
     });
 }
 
@@ -1802,7 +1760,6 @@ fn debugging(app: &mut ScApp, ui: &mut Ui) {
     });
 }
 
-#[cfg(windows)]
 fn uninstall_section(app: &mut ScApp, ui: &mut Ui) {
     let p = pal_ui(ui);
     let exe = crate::update::Updater::uninstall_exe()

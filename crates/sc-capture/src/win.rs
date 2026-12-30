@@ -1,7 +1,7 @@
 use crate::gpu::{self, Scaler};
 use crate::{Error, Options, Result};
 use sc_core::audio::{AudioBuffer, AudioDevice, AudioRole};
-use sc_core::capture::{FramePool, MonitorInfo, PixelFormat, VideoFrame};
+use sc_core::capture::{FramePool, MonitorInfo, VideoFrame};
 use sc_core::time::Timestamp;
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -261,7 +261,6 @@ impl CaptureHandle {
             width,
             height,
             stride,
-            format: PixelFormat::Bgra8,
             timestamp: Timestamp::from_nanos(0),
             data: data.get(..(stride * height) as usize)?.to_vec().into(),
         })
@@ -546,7 +545,6 @@ fn pace_memory(
                 width,
                 height,
                 stride: s.stride,
-                format: PixelFormat::Bgra8,
                 timestamp: Timestamp::from_nanos(epoch.elapsed().as_nanos() as i64),
                 data: pool.copy_of(data),
             }

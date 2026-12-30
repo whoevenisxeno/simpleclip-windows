@@ -30,15 +30,7 @@ fn queue() -> &'static crossbeam_channel::Sender<(PathBuf, egui::Context)> {
 }
 
 fn read(path: &Path) -> Option<f64> {
-    #[cfg(windows)]
-    {
-        sc_ffmpeg::source_facts(path).ok().map(|s| s.secs)
-    }
-    #[cfg(not(windows))]
-    {
-        let _ = path;
-        None
-    }
+    sc_ffmpeg::source_facts(path).ok().map(|s| s.secs)
 }
 
 pub fn label(secs: f64) -> String {

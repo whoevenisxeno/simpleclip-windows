@@ -2,7 +2,6 @@ use crate::state::Daemon;
 use anyhow::Result;
 use interprocess::local_socket::traits::ListenerExt;
 use interprocess::local_socket::{prelude::*, GenericNamespaced, ListenerOptions, Stream};
-use sc_core::capture::CaptureState;
 use sc_core::ipc::{self, Envelope, Request, Response, IPC_VERSION};
 use std::io::BufReader;
 
@@ -72,32 +71,21 @@ fn dispatch(req: Request, daemon: &Daemon) -> Response {
             },
             Err(message) => Response::Error { message },
         },
-        Request::Record => {
-            daemon.set_recording(true);
-            daemon.set_state(CaptureState::Active);
-            Response::Ok
-        }
-        Request::Stop => {
-            daemon.set_recording(false);
-            daemon.set_state(CaptureState::Stopped);
-            Response::Ok
-        }
+        Request::Record | Request::Stop => Response::Error {
+            message: "SimpleClip records all the time. Use save to keep the last moments, \
+                      or pause and resume"
+                .into(),
+        },
         Request::Popup { title, line } => {
-            #[cfg(windows)]
-            {
-                crate::popup::configure(&daemon.config.read().unwrap().general);
-                crate::popup::show(crate::popup::Popup::simple(
-                    crate::popup::Kind::Info,
-                    &title,
-                    &line,
-                ));
-            }
-            #[cfg(not(windows))]
-            let _ = (title, line);
+            crate::popup::configure(&daemon.config.read().unwrap().general);
+            crate::popup::show(crate::popup::Popup::simple(
+                crate::popup::Kind::Info,
+                &title,
+                &line,
+            ));
             Response::Ok
         }
         Request::TestNotification => {
-            #[cfg(windows)]
             crate::notify::test(&daemon.config.read().unwrap());
             Response::Ok
         }
@@ -170,42 +158,25 @@ fn dispatch(req: Request, daemon: &Daemon) -> Response {
             daemon.set_paused(false);
             Response::Ok
         }
-        #[cfg(windows)]
         Request::ListMonitors => match sc_capture::list_monitors() {
             Ok(monitors) => Response::Monitors { monitors },
             Err(e) => Response::Error {
                 message: e.to_string(),
             },
         },
-        #[cfg(windows)]
         Request::ListAudioDevices => match sc_capture::list_audio_devices() {
             Ok(devices) => Response::AudioDevices { devices },
             Err(e) => Response::Error {
                 message: e.to_string(),
             },
         },
-        #[cfg(not(windows))]
-        Request::ListMonitors => Response::Monitors {
-            monitors: Vec::new(),
-        },
-        #[cfg(not(windows))]
-        Request::ListAudioDevices => Response::AudioDevices {
-            devices: Vec::new(),
-        },
     }
 }
 
-#[cfg(any(target_os = "linux", windows))]
 fn media_duration(path: &std::path::Path) -> Result<f64, String> {
     sc_ffmpeg::probe_duration(path).map_err(|e| e.to_string())
 }
 
-#[cfg(not(any(target_os = "linux", windows)))]
-fn media_duration(_: &std::path::Path) -> Result<f64, String> {
-    Err("not supported on this platform".into())
-}
-
-#[cfg(any(target_os = "linux", windows))]
 fn trim(
     path: &std::path::Path,
     start: f64,
@@ -241,7 +212,6 @@ fn trim(
     Ok((out, secs))
 }
 
-#[cfg(any(target_os = "linux", windows))]
 fn preview_dir() -> Result<std::path::PathBuf, String> {
     let dir = std::env::temp_dir().join("SimpleClip-previews");
     std::fs::create_dir_all(&dir).map_err(|e| format!("can't create preview folder: {e}"))?;
@@ -262,18 +232,6 @@ fn preview_dir() -> Result<std::path::PathBuf, String> {
     Ok(dir)
 }
 
-#[cfg(not(any(target_os = "linux", windows)))]
-fn trim(
-    _: &std::path::Path,
-    _: f64,
-    _: f64,
-    _: sc_core::ipc::TrimDest,
-    _: Option<std::path::PathBuf>,
-) -> Result<(std::path::PathBuf, f64), String> {
-    Err("not supported on this platform".into())
-}
-
-#[cfg(any(target_os = "linux", windows))]
 fn compress(
     path: &std::path::Path,
     opts: &sc_core::compress::CompressOptions,
@@ -294,12 +252,4 @@ fn compress(
     sc_ffmpeg::compress(path, &out, opts).map_err(|e| e.to_string())?;
     let secs = media_duration(&out).unwrap_or(0.0);
     Ok((out, secs))
-}
-
-#[cfg(not(any(target_os = "linux", windows)))]
-fn compress(
-    _: &std::path::Path,
-    _: &sc_core::compress::CompressOptions,
-) -> Result<(std::path::PathBuf, f64), String> {
-    Err("not supported on this platform".into())
 }

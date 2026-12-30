@@ -1,4 +1,4 @@
-#![cfg_attr(windows, windows_subsystem = "windows")]
+#![windows_subsystem = "windows"]
 
 use ab_glyph::{point, Font, FontVec, PxScale, ScaleFont};
 use sc_core::edit::{Overlay, Plan};

@@ -1,40 +1,30 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
-#[cfg(windows)]
 mod addon;
 mod app;
 mod config_io;
 mod daemon;
 mod dialogs;
 mod dupes;
-#[cfg(windows)]
 mod hostapi;
 mod lengths;
 mod library;
-#[cfg(windows)]
-#[cfg(windows)]
 mod page;
-#[cfg(windows)]
 mod place;
-#[cfg(windows)]
 mod player;
 mod presets;
-#[cfg(windows)]
 mod report;
 mod screens;
 mod screenshot;
-#[cfg(windows)]
 mod sound;
 mod star;
 mod stats;
-#[cfg(windows)]
 mod taskbar;
 #[cfg(test)]
 mod testkit;
 mod theme;
 mod themes;
 mod thumbs;
-#[cfg(windows)]
 mod update;
 mod widgets;
 
@@ -60,7 +50,6 @@ pub fn window_icon(colors: logo::Colors) -> egui::IconData {
     }
 }
 
-#[cfg(windows)]
 fn claim_single_instance() -> (bool, Option<std::fs::File>) {
     use std::os::windows::fs::OpenOptionsExt;
     let Some(dirs) = sc_core::paths::dirs() else {
@@ -82,7 +71,6 @@ fn claim_single_instance() -> (bool, Option<std::fs::File>) {
 }
 
 fn main() -> eframe::Result<()> {
-    #[cfg(windows)]
     let _instance = if std::env::var_os("SC_GUI_SHOTS").is_some() {
         None
     } else {

@@ -1,17 +1,12 @@
-#![cfg(any(target_os = "linux", windows))]
-
 mod audio_encoder;
 pub mod caption;
 mod compress;
 mod convert;
 mod edit;
 mod encoder;
-#[cfg(target_os = "linux")]
-mod hw;
 mod input;
 mod mux;
 mod player;
-mod recorder;
 #[cfg(any(test, feature = "sample"))]
 pub mod sample;
 mod stretch;
@@ -33,7 +28,6 @@ pub use mux::Mp4Muxer;
 pub use player::{
     first_pts, media_info, spawn_audio, spawn_video, MediaInfo, VideoFrame, AUDIO_RATE,
 };
-pub use recorder::Recorder;
 pub use stretch::Stretcher;
 pub use thumb::{frame_at, thumbnail};
 pub use trim::{probe_duration, trim_copy, with_sound_of};
@@ -66,48 +60,26 @@ pub fn init() -> Result<()> {
     ff::init().map_err(|e| Error::Ffmpeg(e.to_string()))
 }
 
-pub(crate) const H264_CANDIDATES: &[(EncoderKind, &str)] = &[
-    #[cfg(windows)]
+const H264_ORDER: &[(EncoderKind, &str)] = &[
     (EncoderKind::Nvenc, "h264_nvenc"),
-    #[cfg(windows)]
     (EncoderKind::Amf, "h264_amf"),
-    #[cfg(windows)]
     (EncoderKind::Qsv, "h264_qsv"),
-    #[cfg(target_os = "linux")]
-    (EncoderKind::Nvenc, "h264_nvenc"),
-    #[cfg(target_os = "linux")]
-    (EncoderKind::Vaapi, "h264_vaapi"),
-    #[cfg(target_os = "linux")]
-    (EncoderKind::Qsv, "h264_qsv"),
-    #[cfg(target_os = "linux")]
-    (EncoderKind::Amf, "h264_amf"),
-    #[cfg(windows)]
     (EncoderKind::Software, "libx264"),
-    #[cfg(windows)]
     (EncoderKind::Software, "h264_mf"),
 ];
 
-#[cfg(target_os = "linux")]
-pub(crate) const ENCODE_ORDER: &[(EncoderKind, &str)] = &[(EncoderKind::Vaapi, "h264_vaapi")];
-#[cfg(windows)]
-pub(crate) const ENCODE_ORDER: &[(EncoderKind, &str)] = H264_CANDIDATES;
-
 /// H.265. Hardware only: encoding it on the processor would cost far more than
 /// it saves.
-#[cfg(windows)]
 const HEVC_ORDER: &[(EncoderKind, &str)] = &[
     (EncoderKind::Nvenc, "hevc_nvenc"),
     (EncoderKind::Amf, "hevc_amf"),
     (EncoderKind::Qsv, "hevc_qsv"),
 ];
-#[cfg(not(windows))]
-const HEVC_ORDER: &[(EncoderKind, &str)] = &[];
 
 pub(crate) fn encode_order(codec: Codec) -> &'static [(EncoderKind, &'static str)] {
     match codec {
-        Codec::H264 => ENCODE_ORDER,
+        Codec::H264 => H264_ORDER,
         Codec::Hevc => HEVC_ORDER,
-        Codec::Av1 => &[],
     }
 }
 
@@ -115,13 +87,5 @@ pub(crate) fn codec_name(codec: Codec) -> &'static str {
     match codec {
         Codec::H264 => "h264",
         Codec::Hevc => "hevc",
-        Codec::Av1 => "av1",
     }
-}
-
-pub fn detect_h264_encoder() -> Option<(EncoderKind, &'static str)> {
-    H264_CANDIDATES
-        .iter()
-        .find(|(_, name)| ff::encoder::find_by_name(name).is_some())
-        .map(|(kind, name)| (*kind, *name))
 }

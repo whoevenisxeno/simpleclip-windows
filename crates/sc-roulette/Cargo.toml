@@ -12,5 +12,4 @@ path = "src/main.rs"
 
 [dependencies]
 sc-core.workspace = true
-serde.workspace = true
 serde_json.workspace = true

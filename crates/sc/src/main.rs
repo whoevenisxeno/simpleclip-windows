@@ -18,8 +18,6 @@ enum Command {
         last: Option<u32>,
     },
     Screenshot,
-    Record,
-    Stop,
     Status {
         #[arg(long)]
         json: bool,
@@ -62,8 +60,6 @@ fn main() -> Result<()> {
     let (req, json) = match cli.command {
         Command::Save { last } => (Request::Save { last_secs: last }, false),
         Command::Screenshot => (Request::Screenshot, false),
-        Command::Record => (Request::Record, false),
-        Command::Stop => (Request::Stop, false),
         Command::Status { json } => (Request::Status, json),
         Command::Pause => (Request::Pause, false),
         Command::Resume => (Request::Resume, false),
@@ -150,7 +146,6 @@ fn print_status(s: &sc_core::ipc::StatusReport) {
     if s.waiting {
         println!("waiting:   for a game");
     }
-    println!("recording: {}", s.recording);
     println!(
         "buffer:    {}s ({:.0}% full)",
         s.buffer_secs,
@@ -164,6 +159,5 @@ fn print_status(s: &sc_core::ipc::StatusReport) {
         Some(e) => println!("encoder:   {:?}", e),
         None => println!("encoder:   none"),
     }
-    println!("drift:     {:.1} ms", s.drift_ms);
     println!("daemon:    v{}", s.daemon_version);
 }

@@ -188,7 +188,6 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    #[cfg(windows)]
     #[test]
     fn a_clip_held_open_gets_a_copy_beside_it() {
         use std::os::windows::fs::OpenOptionsExt;

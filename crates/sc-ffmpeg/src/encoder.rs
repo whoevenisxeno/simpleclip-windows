@@ -1,5 +1,3 @@
-#[cfg(target_os = "linux")]
-use crate::hw;
 use crate::{Error, Result};
 use ffmpeg_next::ffi;
 use sc_core::encode::{Codec, EncodedPacket, EncoderKind, Wanted};
@@ -10,7 +8,6 @@ use std::ptr;
 const TIMEBASE_HZ: i64 = 1_000_000;
 
 /// `AVD3D11VADeviceContext`, which the bindings leave out.
-#[cfg(windows)]
 #[repr(C)]
 struct D3d11Device {
     device: *mut std::ffi::c_void,
@@ -25,7 +22,6 @@ struct D3d11Device {
 }
 
 /// `AVD3D11VAFramesContext`.
-#[cfg(windows)]
 #[repr(C)]
 struct D3d11Frames {
     texture: *mut std::ffi::c_void,
@@ -34,7 +30,6 @@ struct D3d11Frames {
     texture_infos: *mut std::ffi::c_void,
 }
 
-#[cfg(windows)]
 const D3D11_BIND_RENDER_TARGET: u32 = 0x20;
 
 pub struct Encoder {
@@ -91,7 +86,7 @@ impl Encoder {
             };
             for &bgra in modes {
                 let mut enc = Self::closed(kind, name, want, bgra);
-                match unsafe { enc.try_open(want) } {
+                match unsafe { enc.open(want) } {
                     Ok(()) => {
                         tracing::info!(encoder = name, bgra, "video encoder opened");
                         return Ok(enc);
@@ -128,7 +123,6 @@ impl Encoder {
     ///
     /// # Safety
     /// `device` must be a live `ID3D11Device` pointer.
-    #[cfg(windows)]
     pub unsafe fn on_gpu(device: *mut std::ffi::c_void, want: Wanted) -> Result<Self> {
         crate::init()?;
         let mut last_err = Error::NoEncoder {
@@ -157,7 +151,6 @@ impl Encoder {
         Err(last_err)
     }
 
-    #[cfg(windows)]
     unsafe fn open_on(&mut self, device: *mut std::ffi::c_void, want: Wanted) -> Result<()> {
         let fail = |ctx: &'static str, code: i32| Error::Av { code, ctx };
         self.device = ffi::av_hwdevice_ctx_alloc(ffi::AVHWDeviceType::AV_HWDEVICE_TYPE_D3D11VA);
@@ -192,7 +185,6 @@ impl Encoder {
 
     /// Takes a texture from the encoder's own pool, lets `draw` fill it (the
     /// `ID3D11Texture2D` and the slice in it) and encodes it.
-    #[cfg(windows)]
     pub fn push_texture(
         &mut self,
         pts_nanos: i64,
@@ -246,25 +238,12 @@ impl Encoder {
         self.kind
     }
 
-    pub fn name(&self) -> &'static str {
-        self.name
-    }
-
     pub fn takes_bgra(&self) -> bool {
         self.bgra
     }
 }
 
 impl Encoder {
-    unsafe fn try_open(&mut self, want: Wanted) -> Result<()> {
-        #[cfg(target_os = "linux")]
-        if self.kind == EncoderKind::Vaapi {
-            self.device = hw::create_vaapi_device()?;
-            self.frames = hw::create_hw_frames_ctx(self.device, self.width, self.height)?;
-        }
-        self.open(want)
-    }
-
     unsafe fn open(&mut self, want: Wanted) -> Result<()> {
         let (fps, bitrate, gop) = (
             want.fps as i32,
@@ -295,10 +274,8 @@ impl Encoder {
             bgra_format(self.kind)
         } else if self.frames.is_null() {
             ffi::AVPixelFormat::AV_PIX_FMT_NV12
-        } else if cfg!(windows) {
-            ffi::AVPixelFormat::AV_PIX_FMT_D3D11
         } else {
-            ffi::AVPixelFormat::AV_PIX_FMT_VAAPI
+            ffi::AVPixelFormat::AV_PIX_FMT_D3D11
         };
         if want.codec == Codec::Hevc {
             // The tag players outside ffmpeg expect in an MP4.
@@ -311,15 +288,12 @@ impl Encoder {
             c.hw_frames_ctx = ffi::av_buffer_ref(self.frames);
         }
         c.flags |= ffi::AV_CODEC_FLAG_GLOBAL_HEADER as i32;
-        #[cfg(windows)]
-        {
-            c.rc_max_rate = bitrate * 1000;
-            c.rc_buffer_size = (bitrate * 1000) as i32;
-            c.colorspace = ffi::AVColorSpace::AVCOL_SPC_BT709;
-            c.color_primaries = ffi::AVColorPrimaries::AVCOL_PRI_BT709;
-            c.color_trc = ffi::AVColorTransferCharacteristic::AVCOL_TRC_BT709;
-            c.color_range = ffi::AVColorRange::AVCOL_RANGE_MPEG;
-        }
+        c.rc_max_rate = bitrate * 1000;
+        c.rc_buffer_size = (bitrate * 1000) as i32;
+        c.colorspace = ffi::AVColorSpace::AVCOL_SPC_BT709;
+        c.color_primaries = ffi::AVColorPrimaries::AVCOL_PRI_BT709;
+        c.color_trc = ffi::AVColorTransferCharacteristic::AVCOL_TRC_BT709;
+        c.color_range = ffi::AVColorRange::AVCOL_RANGE_MPEG;
         let mut opts = ptr::null_mut();
         for (k, v) in encoder_options(self.kind, self.name) {
             let (k, v) = (CString::new(*k).unwrap(), CString::new(*v).unwrap());
@@ -338,11 +312,10 @@ impl Encoder {
 }
 
 fn bgra_capable(kind: EncoderKind) -> bool {
-    cfg!(windows)
-        && matches!(
-            kind,
-            EncoderKind::Amf | EncoderKind::Nvenc | EncoderKind::Qsv
-        )
+    matches!(
+        kind,
+        EncoderKind::Amf | EncoderKind::Nvenc | EncoderKind::Qsv
+    )
 }
 
 fn bgra_format(kind: EncoderKind) -> ffi::AVPixelFormat {
@@ -372,7 +345,6 @@ fn encoder_options(kind: EncoderKind, name: &str) -> &'static [(&'static str, &'
             &[("preset", "veryfast"), ("tune", "zerolatency")]
         }
         EncoderKind::Software => &[],
-        EncoderKind::Vaapi => &[],
     }
 }
 
@@ -436,13 +408,44 @@ impl Encoder {
         if nv12.len() < w * h + w * h / 2 {
             return Err(Error::Ffmpeg("short NV12 frame".into()));
         }
-        let sw = ffi::av_frame_alloc();
-        let hw = ffi::av_frame_alloc();
-        let r = self.fill_send(sw, hw, nv12, pts);
-        let (mut sw, mut hw) = (sw, hw);
-        ffi::av_frame_free(&mut sw);
-        ffi::av_frame_free(&mut hw);
-        r
+        let mut frame = ffi::av_frame_alloc();
+        (*frame).format = ffi::AVPixelFormat::AV_PIX_FMT_NV12 as i32;
+        (*frame).width = self.width;
+        (*frame).height = self.height;
+        if ffi::av_frame_get_buffer(frame, 0) < 0 {
+            ffi::av_frame_free(&mut frame);
+            return Err(Error::Av {
+                code: -1,
+                ctx: "av_frame_get_buffer",
+            });
+        }
+        copy_plane(
+            (*frame).data[0],
+            (*frame).linesize[0] as usize,
+            &nv12[..w * h],
+            w,
+            h,
+        );
+        copy_plane(
+            (*frame).data[1],
+            (*frame).linesize[1] as usize,
+            &nv12[w * h..],
+            w,
+            h / 2,
+        );
+        if self.key_due(pts) {
+            (*frame).pict_type = ffi::AVPictureType::AV_PICTURE_TYPE_I;
+        }
+        (*frame).pts = pts;
+        let rc = ffi::avcodec_send_frame(self.ctx, frame);
+        ffi::av_frame_free(&mut frame);
+        if rc < 0 {
+            return Err(Error::Av {
+                code: rc,
+                ctx: "avcodec_send_frame",
+            });
+        }
+        self.drain()
     }
 
     pub fn flush(&mut self) -> Result<Vec<EncodedPacket>> {
@@ -453,85 +456,13 @@ impl Encoder {
     }
 }
 
-impl Encoder {
-    unsafe fn fill_send(
-        &mut self,
-        sw: *mut ffi::AVFrame,
-        hw: *mut ffi::AVFrame,
-        nv12: &[u8],
-        pts: i64,
-    ) -> Result<Vec<EncodedPacket>> {
-        (*sw).format = ffi::AVPixelFormat::AV_PIX_FMT_NV12 as i32;
-        (*sw).width = self.width;
-        (*sw).height = self.height;
-        if ffi::av_frame_get_buffer(sw, 0) < 0 {
-            return Err(Error::Av {
-                code: -1,
-                ctx: "av_frame_get_buffer",
-            });
-        }
-        let (w, h) = (self.width as usize, self.height as usize);
-        copy_plane(
-            (*sw).data[0],
-            (*sw).linesize[0] as usize,
-            &nv12[..w * h],
-            w,
-            h,
-        );
-        copy_plane(
-            (*sw).data[1],
-            (*sw).linesize[1] as usize,
-            &nv12[w * h..],
-            w,
-            h / 2,
-        );
-        if self.frames.is_null() {
-            if self.key_due(pts) {
-                (*sw).pict_type = ffi::AVPictureType::AV_PICTURE_TYPE_I;
-            }
-            (*sw).pts = pts;
-            let rc = ffi::avcodec_send_frame(self.ctx, sw);
-            if rc < 0 {
-                return Err(Error::Av {
-                    code: rc,
-                    ctx: "avcodec_send_frame",
-                });
-            }
-            return self.drain();
-        }
-        if ffi::av_hwframe_get_buffer(self.frames, hw, 0) < 0 {
-            return Err(Error::Av {
-                code: -1,
-                ctx: "av_hwframe_get_buffer",
-            });
-        }
-        if ffi::av_hwframe_transfer_data(hw, sw, 0) < 0 {
-            return Err(Error::Av {
-                code: -1,
-                ctx: "av_hwframe_transfer_data",
-            });
-        }
-        (*hw).pts = pts;
-        let rc = ffi::avcodec_send_frame(self.ctx, hw);
-        if rc < 0 {
-            return Err(Error::Av {
-                code: rc,
-                ctx: "avcodec_send_frame",
-            });
-        }
-        self.drain()
-    }
-}
-
 /// The time between keyframes, a little under so jitter never skips one.
 fn key_every_us(gop_frames: u32, fps: u32) -> i64 {
     let fps = i64::from(fps.max(1));
     i64::from(gop_frames.max(1)) * TIMEBASE_HZ / fps - TIMEBASE_HZ / (2 * fps)
 }
 
-#[cfg(windows)]
 /// `IUnknown::AddRef` on a COM object.
-#[cfg(windows)]
 unsafe fn add_ref(object: *mut std::ffi::c_void) {
     type AddRef = unsafe extern "system" fn(*mut std::ffi::c_void) -> u32;
     let table = *(object as *const *const AddRef);

@@ -3,13 +3,6 @@ use crate::{Error, Result};
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "kebab-case")]
-pub enum Container {
-    Mp4,
-    Mkv,
-}
-
 /// The built-in sounds for a saved clip.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
@@ -126,7 +119,6 @@ pub struct SaveSettings {
     pub library_folders: Vec<PathBuf>,
     pub filename_template: String,
     pub folder_policy: FolderPolicy,
-    pub container: Container,
     pub warn_at_gb: u32,
 }
 
@@ -252,7 +244,6 @@ pub struct GeneralSettings {
     pub share_prompt: bool,
     pub discord_presence: bool,
     pub notify: bool,
-    pub post_save_hook: Option<PathBuf>,
     /// Record only while a game is open.
     pub games_only: bool,
     /// Programs to treat as games too, by file name, such as `mygame.exe`.
@@ -353,7 +344,7 @@ impl Default for AudioSettings {
             desktop_enabled: true,
             desktop_device: String::new(),
             mic_device: None,
-            mic_enabled: cfg!(windows),
+            mic_enabled: true,
             tracks: AudioTracks::Mixed,
             desktop_volume: 100,
             mic_volume: 100,
@@ -402,7 +393,6 @@ impl Default for SaveSettings {
             library_folders: Vec::new(),
             filename_template: "sc-{app}-{date}".to_string(),
             folder_policy: FolderPolicy::PerDay,
-            container: Container::Mp4,
             warn_at_gb: 50,
         }
     }
@@ -410,20 +400,11 @@ impl Default for SaveSettings {
 
 impl Default for HotkeySettings {
     fn default() -> Self {
-        if cfg!(windows) {
-            Self {
-                save: "ALT+F10".to_string(),
-                screenshot: "ALT+F9".to_string(),
-                open: "ALT+F8".to_string(),
-                extra: Vec::new(),
-            }
-        } else {
-            Self {
-                save: "SUPER+F10".to_string(),
-                screenshot: "SUPER+F9".to_string(),
-                open: "SUPER+F8".to_string(),
-                extra: Vec::new(),
-            }
+        Self {
+            save: "ALT+F10".to_string(),
+            screenshot: "ALT+F9".to_string(),
+            open: "ALT+F8".to_string(),
+            extra: Vec::new(),
         }
     }
 }
@@ -433,10 +414,8 @@ impl SaveSettings {
         if let Some(dir) = &self.directory {
             return dir.clone();
         }
-        let videos = crate::paths::videos();
-        match videos {
-            Some(v) if cfg!(windows) => v.join("SimpleClip"),
-            Some(v) => v,
+        match crate::paths::videos() {
+            Some(v) => v.join("SimpleClip"),
             None => PathBuf::from("."),
         }
     }
@@ -462,7 +441,6 @@ impl Default for GeneralSettings {
             share_prompt: true,
             discord_presence: true,
             notify: true,
-            post_save_hook: None,
             games_only: false,
             extra_games: Vec::new(),
             autostart: true,
@@ -640,6 +618,26 @@ mod tests {
             1,
             "no part files left"
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn settings_that_no_longer_exist_do_not_cost_the_others() {
+        let dir = std::env::temp_dir().join(format!("sc-config-old-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("config.toml");
+        std::fs::write(
+            &path,
+            "[encode]\ncodec = \"av1\"\nbitrate-kbps = 9000\n[save]\ncontainer = \"mp4\"\n\
+             warn-at-gb = 7\n[general]\npost-save-hook = \"x\"\nautostart = false\n",
+        )
+        .unwrap();
+        let cfg = Config::load(&path).unwrap();
+        assert_eq!(cfg.encode.codec, Codec::H264);
+        assert_eq!((cfg.encode.bitrate_kbps, cfg.save.warn_at_gb), (9000, 7));
+        assert!(!cfg.general.autostart);
+        cfg.save(&path).unwrap();
+        assert_eq!(Config::load(&path).unwrap(), cfg);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

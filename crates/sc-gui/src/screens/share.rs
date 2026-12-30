@@ -11,10 +11,7 @@ use std::time::Duration;
 
 type Job = Receiver<Result<PathBuf, String>>;
 
-#[cfg(windows)]
 type Facts = Option<sc_ffmpeg::Source>;
-#[cfg(not(windows))]
-type Facts = Option<()>;
 
 enum Stage {
     Ask { choosing_size: bool },
@@ -44,15 +41,7 @@ pub struct ShareState {
 }
 
 fn read_facts(path: &std::path::Path) -> Facts {
-    #[cfg(windows)]
-    {
-        sc_ffmpeg::source_facts(path).ok()
-    }
-    #[cfg(not(windows))]
-    {
-        let _ = path;
-        None
-    }
+    sc_ffmpeg::source_facts(path).ok()
 }
 
 impl ShareState {
@@ -163,40 +152,32 @@ struct Preview {
 }
 
 fn preview(facts: &Facts, opts: &CompressOptions) -> Option<Preview> {
-    #[cfg(windows)]
-    {
-        let src = facts.as_ref()?;
-        if src.bytes <= opts.target_bytes() && !opts.changes_picture_or_sound() {
-            return Some(Preview {
-                text: format!(
-                    "This clip is {}, already under {} MB.",
-                    gallery::size_label(src.bytes),
-                    opts.target_mb
-                ),
-                fits_already: true,
-            });
-        }
-        let plan = sc_ffmpeg::plan_compress(src, opts);
-        let sound = if !src.has_audio {
-            ""
-        } else if opts.mute {
-            ", no sound"
-        } else {
-            ", with sound"
-        };
-        Some(Preview {
+    let src = facts.as_ref()?;
+    if src.bytes <= opts.target_bytes() && !opts.changes_picture_or_sound() {
+        return Some(Preview {
             text: format!(
-                "Will be saved at {} \u{d7} {}, {} fps{}, up to {} MB.",
-                plan.width, plan.height, plan.fps, sound, opts.target_mb
+                "This clip is {}, already under {} MB.",
+                gallery::size_label(src.bytes),
+                opts.target_mb
             ),
-            fits_already: false,
-        })
+            fits_already: true,
+        });
     }
-    #[cfg(not(windows))]
-    {
-        let _ = (facts, opts);
-        None
-    }
+    let plan = sc_ffmpeg::plan_compress(src, opts);
+    let sound = if !src.has_audio {
+        ""
+    } else if opts.mute {
+        ", no sound"
+    } else {
+        ", with sound"
+    };
+    Some(Preview {
+        text: format!(
+            "Will be saved at {} \u{d7} {}, {} fps{}, up to {} MB.",
+            plan.width, plan.height, plan.fps, sound, opts.target_mb
+        ),
+        fits_already: false,
+    })
 }
 
 fn option_row(ui: &mut Ui, label: &str, add: impl FnOnce(&mut Ui)) {
@@ -802,7 +783,6 @@ mod tests {
         assert!(act.retry);
     }
 
-    #[cfg(windows)]
     #[test]
     fn the_preview_says_what_will_happen() {
         let facts: Facts = Some(sc_ffmpeg::Source {
@@ -839,7 +819,6 @@ mod tests {
         assert!(preview(&None, &capped).is_none());
     }
 
-    #[cfg(windows)]
     #[test]
     fn a_clip_that_already_fits_disables_the_compress_button() {
         let mut h = Harness::new();

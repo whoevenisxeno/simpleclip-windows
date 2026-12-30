@@ -34,31 +34,19 @@ pub fn write() -> Result<PathBuf, String> {
 
 /// Shows the report in a folder window with the file picked, ready to drag.
 pub fn reveal(path: &Path) {
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        let _ = std::process::Command::new("explorer")
-            .arg(format!("/select,{}", path.display()))
-            .creation_flags(0x0800_0000)
-            .spawn();
-    }
-    #[cfg(not(windows))]
-    if let Some(dir) = path.parent() {
-        let _ = std::process::Command::new("xdg-open").arg(dir).spawn();
-    }
+    use std::os::windows::process::CommandExt;
+    let _ = std::process::Command::new("explorer")
+        .arg(format!("/select,{}", path.display()))
+        .creation_flags(0x0800_0000)
+        .spawn();
 }
 
 pub fn open_folder(dir: &Path) {
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        let _ = std::process::Command::new("explorer")
-            .arg(dir)
-            .creation_flags(0x0800_0000)
-            .spawn();
-    }
-    #[cfg(not(windows))]
-    let _ = std::process::Command::new("xdg-open").arg(dir).spawn();
+    use std::os::windows::process::CommandExt;
+    let _ = std::process::Command::new("explorer")
+        .arg(dir)
+        .creation_flags(0x0800_0000)
+        .spawn();
 }
 
 /// Words that identify the person and so are left out of the report.

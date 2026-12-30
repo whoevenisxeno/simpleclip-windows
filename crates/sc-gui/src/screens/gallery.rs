@@ -483,44 +483,25 @@ pub fn play(app: &mut ScApp, path: &Path) {
 }
 
 pub fn open_path(path: &Path) {
-    #[cfg(target_os = "linux")]
-    let _ = std::process::Command::new("xdg-open").arg(path).spawn();
-    #[cfg(target_os = "windows")]
     let _ = std::process::Command::new("explorer").arg(path).spawn();
 }
 
 pub fn copy_file(path: &Path) -> Result<(), String> {
-    #[cfg(windows)]
-    {
-        let name = path.to_string_lossy().to_string();
-        let _clip = clipboard_win::Clipboard::new_attempts(10)
-            .map_err(|_| "the clipboard is busy, try again".to_string())?;
-        clipboard_win::raw::set_file_list_with(&[name], clipboard_win::options::DoClear)
-            .map_err(|e| format!("couldn’t copy the file: {e}"))
-    }
-    #[cfg(not(windows))]
-    {
-        let _ = path;
-        Err("copying files is only available on Windows".to_string())
-    }
+    let name = path.to_string_lossy().to_string();
+    let _clip = clipboard_win::Clipboard::new_attempts(10)
+        .map_err(|_| "the clipboard is busy, try again".to_string())?;
+    clipboard_win::raw::set_file_list_with(&[name], clipboard_win::options::DoClear)
+        .map_err(|e| format!("couldn’t copy the file: {e}"))
 }
 
 pub fn reveal(path: &Path) {
-    #[cfg(target_os = "windows")]
-    {
-        use std::os::windows::process::CommandExt;
-        let _ = std::process::Command::new("explorer")
-            .raw_arg(format!("/select,\"{}\"", path.display()))
-            .spawn();
-    }
-    #[cfg(not(target_os = "windows"))]
-    if let Some(parent) = path.parent() {
-        open_path(parent);
-    }
+    use std::os::windows::process::CommandExt;
+    let _ = std::process::Command::new("explorer")
+        .raw_arg(format!("/select,\"{}\"", path.display()))
+        .spawn();
 }
 
 pub fn delete(path: &Path) -> bool {
-    #[cfg(windows)]
     if trash::delete(path).is_ok() {
         return true;
     }
@@ -776,7 +757,6 @@ pub fn view(app: &mut ScApp, ui: &mut Ui) {
         return;
     }
     toolbar(app, ui, &dir, &in_kind);
-    #[cfg(windows)]
     picked_bar(app, ui);
     ui.add_space(8.0);
 
@@ -1256,44 +1236,37 @@ fn clip_menu(app: &mut ScApp, ui: &mut Ui, clip: &Clip) {
 
 /// What installed add-ons can do with a clip. Nothing is added without one.
 fn addon_items(app: &mut ScApp, ui: &mut Ui, clip: &Clip) {
-    #[cfg(windows)]
-    {
-        let buttons = app.settings.addon.buttons_at("clip");
-        if buttons.is_empty() {
-            return;
-        }
-        ui.separator();
-        for h in buttons {
-            let several = h.button.multi
-                && app.gallery.picked.len() > 1
-                && app.gallery.picked.contains(&clip.path);
-            let label = if several {
-                format!("{}  ({} clips)", h.button.label, app.gallery.picked.len())
+    let buttons = app.settings.addon.buttons_at("clip");
+    if buttons.is_empty() {
+        return;
+    }
+    ui.separator();
+    for h in buttons {
+        let several = h.button.multi
+            && app.gallery.picked.len() > 1
+            && app.gallery.picked.contains(&clip.path);
+        let label = if several {
+            format!("{}  ({} clips)", h.button.label, app.gallery.picked.len())
+        } else {
+            h.button.label.clone()
+        };
+        if widgets::menu_item(ui, &label) {
+            if h.button.multi && h.button.ask.is_empty() {
+                send(app, &h, &clip.path, ui.ctx());
             } else {
-                h.button.label.clone()
-            };
-            if widgets::menu_item(ui, &label) {
-                if h.button.multi && h.button.ask.is_empty() {
-                    send(app, &h, &clip.path, ui.ctx());
-                } else {
-                    sheet::start_addon(app, &h, Some(clip.path.clone()), ui.ctx());
-                }
-                ui.close_menu();
+                sheet::start_addon(app, &h, Some(clip.path.clone()), ui.ctx());
             }
+            ui.close_menu();
         }
     }
-    #[cfg(not(windows))]
-    let _ = (app, ui, clip);
 }
 
-#[cfg(windows)]
 fn sender(app: &ScApp) -> Option<crate::addon::Home> {
     app.settings.addon.for_selection()
 }
 
 /// Presses a clip button on the selection if the clip is in it, else on the
 /// clip alone.
-#[cfg(windows)]
 fn send(app: &mut ScApp, h: &crate::addon::Home, clip: &Path, ctx: &egui::Context) {
     let picked = if app.gallery.picked.contains(clip) {
         std::mem::take(&mut app.gallery.picked)
@@ -1307,7 +1280,6 @@ fn send(app: &mut ScApp, h: &crate::addon::Home, clip: &Path, ctx: &egui::Contex
 }
 
 /// The bar over the library while clips are picked.
-#[cfg(windows)]
 fn picked_bar(app: &mut ScApp, ui: &mut Ui) {
     let Some(h) = sender(app) else {
         app.gallery.picked.clear();
@@ -1604,7 +1576,6 @@ mod tests {
 
     use super::*;
 
-    #[cfg(windows)]
     #[test]
     #[ignore = "uses the real clipboard"]
     fn copied_file_lands_on_the_clipboard() {

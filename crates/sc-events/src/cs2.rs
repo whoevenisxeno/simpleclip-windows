@@ -196,7 +196,6 @@ pub fn cfg_dirs(libraries: &[PathBuf]) -> Vec<PathBuf> {
         .collect()
 }
 
-#[cfg(windows)]
 pub fn steam_root() -> Option<PathBuf> {
     use winreg::enums::HKEY_CURRENT_USER;
     use winreg::RegKey;
@@ -205,11 +204,6 @@ pub fn steam_root() -> Option<PathBuf> {
         .ok()?;
     let path: String = key.get_value("SteamPath").ok()?;
     Some(PathBuf::from(path.replace('/', "\\")))
-}
-
-#[cfg(not(windows))]
-pub fn steam_root() -> Option<PathBuf> {
-    None
 }
 
 pub fn locate() -> Vec<PathBuf> {

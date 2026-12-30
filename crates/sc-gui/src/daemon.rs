@@ -31,13 +31,10 @@ pub fn spawn_daemon() -> bool {
         })
         .filter(|p| p.exists());
     let mut cmd = std::process::Command::new(sibling.unwrap_or_else(|| "scd".into()));
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        const DETACHED_PROCESS: u32 = 0x0000_0008;
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        cmd.creation_flags(DETACHED_PROCESS | CREATE_NO_WINDOW);
-    }
+    use std::os::windows::process::CommandExt;
+    const DETACHED_PROCESS: u32 = 0x0000_0008;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    cmd.creation_flags(DETACHED_PROCESS | CREATE_NO_WINDOW);
     cmd.spawn().is_ok()
 }
 

@@ -820,7 +820,6 @@ pub fn hotkey_field(ui: &mut Ui, value: &mut String, id: &str) -> bool {
             ui.data_mut(|d| d.insert_temp(rec_id, false));
         }
         ui.label(RichText::new("Press the new shortcut…").color(p.orange));
-        #[cfg(windows)]
         if ui.ctx().input(|i| i.focused) {
             let armed_id = rec_id.with("armed");
             let armed = ui.data(|d| d.get_temp::<bool>(armed_id)).unwrap_or(false);
@@ -835,34 +834,6 @@ pub fn hotkey_field(ui: &mut Ui, value: &mut String, id: &str) -> bool {
                 }
             }
         }
-        #[cfg(not(windows))]
-        for ev in ui.input(|i| i.events.clone()) {
-            let egui::Event::Key {
-                key,
-                pressed: true,
-                modifiers,
-                ..
-            } = ev
-            else {
-                continue;
-            };
-            if key != egui::Key::Escape {
-                let mut parts = Vec::new();
-                if modifiers.ctrl {
-                    parts.push("CTRL".to_string());
-                }
-                if modifiers.alt {
-                    parts.push("ALT".to_string());
-                }
-                if modifiers.shift {
-                    parts.push("SHIFT".to_string());
-                }
-                parts.push(key.name().to_ascii_uppercase());
-                *value = parts.join("+");
-                changed = true;
-            }
-            ui.data_mut(|d| d.insert_temp(rec_id, false));
-        }
         ui.ctx().request_repaint();
     } else {
         if quiet_button(ui, None, "Change").clicked() {
@@ -876,7 +847,6 @@ pub fn hotkey_field(ui: &mut Ui, value: &mut String, id: &str) -> bool {
     changed
 }
 
-#[cfg(windows)]
 mod keypoll {
     use windows::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState;
 

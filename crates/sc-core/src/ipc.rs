@@ -22,6 +22,7 @@ pub enum Request {
         last_secs: Option<u32>,
     },
     Screenshot,
+    /// Did nothing. Kept so that asking for it gets a clear answer.
     Record,
     Stop,
     Pause,
@@ -83,6 +84,7 @@ pub enum TrimDest {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct StatusReport {
     pub state: CaptureState,
+    /// Always false, and `drift_ms` always 0. Older clients need both to be there.
     pub recording: bool,
     pub buffer_secs: u32,
     pub buffer_fill: f32,

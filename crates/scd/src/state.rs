@@ -6,41 +6,27 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 
-#[cfg(any(target_os = "linux", windows))]
-type PipelineSlot = Option<crate::pipeline::Pipeline>;
-#[cfg(not(any(target_os = "linux", windows)))]
-type PipelineSlot = Option<()>;
-
 #[derive(Clone)]
 pub struct Daemon {
     pub config: Arc<RwLock<Config>>,
-    status: Arc<Mutex<Status>>,
-    pipeline: Arc<Mutex<PipelineSlot>>,
+    state: Arc<Mutex<CaptureState>>,
+    pipeline: Arc<Mutex<Option<crate::pipeline::Pipeline>>>,
     waiting: Arc<AtomicBool>,
-}
-
-struct Status {
-    state: CaptureState,
-    recording: bool,
 }
 
 impl Daemon {
     pub fn new(config: Config) -> Self {
         // Resting from the start, until a game is seen.
-        let waiting = Arc::new(AtomicBool::new(cfg!(windows) && config.general.games_only));
+        let waiting = Arc::new(AtomicBool::new(config.general.games_only));
         Self {
             waiting,
             config: Arc::new(RwLock::new(config)),
-            status: Arc::new(Mutex::new(Status {
-                state: CaptureState::Stopped,
-                recording: false,
-            })),
+            state: Arc::new(Mutex::new(CaptureState::Stopped)),
             pipeline: Arc::new(Mutex::new(None)),
         }
     }
 
     pub fn set_config(&self, config: Config) {
-        #[cfg(windows)]
         crate::popup::configure(&config.general);
         *self.config.write().unwrap() = config;
     }
@@ -53,9 +39,7 @@ impl Daemon {
                 || old.buffer != new.buffer
                 || old.encode != new.encode
         };
-        #[cfg(windows)]
         crate::win::set_autostart(new.general.autostart);
-        #[cfg(any(target_os = "linux", windows))]
         if let Some(p) = self.pipeline.lock().unwrap().as_ref() {
             p.set_volumes(new.audio.desktop_volume, new.audio.mic_volume);
             p.set_sync_offset_ms(new.audio.sync_offset_ms);
@@ -74,27 +58,19 @@ impl Daemon {
 
 impl Daemon {
     pub fn start_capture(&self) -> bool {
-        #[cfg(any(target_os = "linux", windows))]
-        {
-            let cfg = self.config.read().unwrap().clone();
-            match crate::pipeline::Pipeline::start(&cfg) {
-                Ok(p) => {
-                    p.set_idle(self.waiting());
-                    *self.pipeline.lock().unwrap() = Some(p);
-                    self.set_state(CaptureState::Active);
-                    tracing::info!("capture pipeline started");
-                    true
-                }
-                Err(e) => {
-                    tracing::error!(error = format!("{e:#}"), "capture failed to start");
-                    false
-                }
+        let cfg = self.config.read().unwrap().clone();
+        match crate::pipeline::Pipeline::start(&cfg) {
+            Ok(p) => {
+                p.set_idle(self.waiting());
+                *self.pipeline.lock().unwrap() = Some(p);
+                self.set_state(CaptureState::Active);
+                tracing::info!("capture pipeline started");
+                true
             }
-        }
-        #[cfg(not(any(target_os = "linux", windows)))]
-        {
-            tracing::warn!("capture backend not implemented on this platform yet");
-            false
+            Err(e) => {
+                tracing::error!(error = format!("{e:#}"), "capture failed to start");
+                false
+            }
         }
     }
 
@@ -104,109 +80,76 @@ impl Daemon {
     }
 
     pub fn save_clip(&self, last_secs: Option<u32>) -> Result<(PathBuf, f64), String> {
-        #[cfg(any(target_os = "linux", windows))]
-        {
-            if self.capture_state() == CaptureState::Paused {
-                return Err("buffering is paused".into());
-            }
-            let guard = self.pipeline.lock().unwrap();
-            let p = guard.as_ref().ok_or("capture is not running")?;
-            let cfg = self.config.read().unwrap();
-            let secs = last_secs.unwrap_or(cfg.buffer.replay_duration_secs);
-            let app = crate::naming::foreground_app();
-            let path = crate::naming::clip_path(&cfg, app.as_deref());
-            let started = std::time::Instant::now();
-            let ended = std::time::SystemTime::now();
-            let dur = p.save(secs, &path).map_err(|e| {
-                if self.waiting() {
-                    "nothing is recorded yet: SimpleClip is waiting for a game".to_string()
-                } else {
-                    format!("{e:#}")
-                }
-            })?;
-            note_save(&path, ended, dur);
-            #[cfg(windows)]
-            crate::notify::clip_saved(
-                &crate::notify::SavedClip {
-                    path: &path,
-                    secs: dur,
-                    app: app.as_deref(),
-                    encoder: p.encoder,
-                    width: p.width,
-                    height: p.height,
-                    fps: cfg.capture.target_fps,
-                    took: started.elapsed(),
-                },
-                &cfg,
-            );
-            #[cfg(not(windows))]
-            {
-                let _ = started;
-                crate::notify::clip_saved(&path, dur, &cfg);
-            }
-            Ok((path, dur))
+        if self.capture_state() == CaptureState::Paused {
+            return Err("buffering is paused".into());
         }
-        #[cfg(not(any(target_os = "linux", windows)))]
-        {
-            let _ = last_secs;
-            Err("capture backend not implemented on this platform yet".into())
-        }
+        let guard = self.pipeline.lock().unwrap();
+        let p = guard.as_ref().ok_or("capture is not running")?;
+        let cfg = self.config.read().unwrap();
+        let secs = last_secs.unwrap_or(cfg.buffer.replay_duration_secs);
+        let app = crate::naming::foreground_app();
+        let path = crate::naming::clip_path(&cfg, app.as_deref());
+        let started = std::time::Instant::now();
+        let ended = std::time::SystemTime::now();
+        let dur = p.save(secs, &path).map_err(|e| {
+            if self.waiting() {
+                "nothing is recorded yet: SimpleClip is waiting for a game".to_string()
+            } else {
+                format!("{e:#}")
+            }
+        })?;
+        note_save(&path, ended, dur);
+        crate::notify::clip_saved(
+            &crate::notify::SavedClip {
+                path: &path,
+                secs: dur,
+                app: app.as_deref(),
+                encoder: p.encoder,
+                width: p.width,
+                height: p.height,
+                fps: cfg.capture.target_fps,
+                took: started.elapsed(),
+            },
+            &cfg,
+        );
+        Ok((path, dur))
     }
 
     pub fn screenshot(&self) -> Result<PathBuf, String> {
-        #[cfg(windows)]
-        {
-            let guard = self.pipeline.lock().unwrap();
-            let p = guard.as_ref().ok_or("capture is not running")?;
-            let cfg = self.config.read().unwrap();
-            let app = crate::naming::foreground_app();
-            let path = crate::naming::screenshot_path(&cfg, app.as_deref());
-            p.screenshot(&path).map_err(|e| format!("{e:#}"))?;
-            crate::notify::screenshot_saved(&path, p.width, p.height, &cfg);
-            Ok(path)
-        }
-        #[cfg(not(windows))]
-        Err("screenshots aren't supported on this platform yet".into())
+        let guard = self.pipeline.lock().unwrap();
+        let p = guard.as_ref().ok_or("capture is not running")?;
+        let cfg = self.config.read().unwrap();
+        let app = crate::naming::foreground_app();
+        let path = crate::naming::screenshot_path(&cfg, app.as_deref());
+        p.screenshot(&path).map_err(|e| format!("{e:#}"))?;
+        crate::notify::screenshot_saved(&path, p.width, p.height, &cfg);
+        Ok(path)
     }
 
     pub fn grab_region(&self, region: [f32; 4]) -> Result<(u32, u32, Vec<u8>, Vec<u8>), String> {
-        #[cfg(windows)]
-        {
-            let guard = self.pipeline.lock().unwrap();
-            let p = guard.as_ref().ok_or("capture is not running")?;
-            p.grab(region).map_err(|e| format!("{e:#}"))
-        }
-        #[cfg(not(windows))]
-        {
-            let _ = region;
-            Err("grabbing the screen isn't supported on this platform yet".into())
-        }
+        let guard = self.pipeline.lock().unwrap();
+        let p = guard.as_ref().ok_or("capture is not running")?;
+        p.grab(region).map_err(|e| format!("{e:#}"))
     }
 
     pub fn set_paused(&self, paused: bool) {
-        #[cfg(any(target_os = "linux", windows))]
-        {
-            let applied = match self.pipeline.lock().unwrap().as_ref() {
-                Some(p) => {
-                    p.set_paused(paused);
-                    true
-                }
-                None => false,
-            };
-            if applied {
-                self.set_state(if paused {
-                    CaptureState::Paused
-                } else {
-                    CaptureState::Active
-                });
-                #[cfg(windows)]
-                if paused {
-                    crate::notify::buffering_paused(&self.config.read().unwrap());
-                }
+        let applied = match self.pipeline.lock().unwrap().as_ref() {
+            Some(p) => {
+                p.set_paused(paused);
+                true
+            }
+            None => false,
+        };
+        if applied {
+            self.set_state(if paused {
+                CaptureState::Paused
+            } else {
+                CaptureState::Active
+            });
+            if paused {
+                crate::notify::buffering_paused(&self.config.read().unwrap());
             }
         }
-        #[cfg(not(any(target_os = "linux", windows)))]
-        let _ = paused;
     }
 
     pub fn waiting(&self) -> bool {
@@ -222,25 +165,23 @@ impl Daemon {
             None if waiting => tracing::info!("no game is open; resting"),
             None => tracing::info!("recording all the time again"),
         }
-        #[cfg(any(target_os = "linux", windows))]
         if let Some(p) = self.pipeline.lock().unwrap().as_ref() {
             p.set_idle(waiting);
         }
     }
 
     pub fn capture_state(&self) -> CaptureState {
-        self.status.lock().unwrap().state
+        *self.state.lock().unwrap()
     }
 }
 
 impl Daemon {
     pub fn status_report(&self) -> StatusReport {
-        let status = self.status.lock().unwrap();
         let cfg = self.config.read().unwrap();
         let (fill, encoder, monitor) = self.capture_info();
         StatusReport {
-            state: status.state,
-            recording: status.recording,
+            state: self.capture_state(),
+            recording: false,
             buffer_secs: cfg.buffer.replay_duration_secs,
             buffer_fill: fill,
             monitor,
@@ -258,7 +199,6 @@ impl Daemon {
         Option<EncoderKind>,
         Option<sc_core::capture::MonitorInfo>,
     ) {
-        #[cfg(any(target_os = "linux", windows))]
         if let Some(p) = self.pipeline.lock().unwrap().as_ref() {
             let mon = sc_core::capture::MonitorInfo {
                 id: "captured".into(),
@@ -276,15 +216,10 @@ impl Daemon {
     }
 
     pub fn set_state(&self, state: CaptureState) {
-        self.status.lock().unwrap().state = state;
-    }
-
-    pub fn set_recording(&self, recording: bool) {
-        self.status.lock().unwrap().recording = recording;
+        *self.state.lock().unwrap() = state;
     }
 }
 
-#[cfg(any(target_os = "linux", windows))]
 fn note_save(path: &std::path::Path, ended: std::time::SystemTime, secs: f64) {
     let Some(root) = sc_core::store::root() else {
         return;

@@ -21,18 +21,4 @@ pub enum Error {
 
     #[error("serialization error: {0}")]
     Serde(#[from] serde_json::Error),
-
-    #[error("no capture backend available for this platform/session")]
-    NoCaptureBackend,
-
-    #[error(
-        "no hardware encoder available; enable the `software-encode` feature to use CPU encode"
-    )]
-    NoEncoder,
-
-    #[error("capture is not running")]
-    NotCapturing,
-
-    #[error("{0}")]
-    Other(String),
 }

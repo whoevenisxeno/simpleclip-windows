@@ -455,11 +455,8 @@ pub fn needs_update(have: &Manifest, entry: &Entry) -> bool {
 pub fn sha256_of(path: &Path) -> Option<String> {
     let mut cmd = std::process::Command::new("certutil");
     cmd.arg("-hashfile").arg(path).arg("SHA256");
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        cmd.creation_flags(0x0800_0000);
-    }
+    use std::os::windows::process::CommandExt;
+    cmd.creation_flags(0x0800_0000);
     let out = cmd.output().ok()?;
     if !out.status.success() {
         return None;
@@ -499,11 +496,8 @@ pub fn unpack(zip: &Path, stage: &Path, entry: &Entry) -> Result<Manifest, Strin
     std::fs::create_dir_all(stage).map_err(|e| format!("couldn't prepare the add-on: {e}"))?;
     let mut cmd = std::process::Command::new("tar");
     cmd.arg("-xf").arg(zip).arg("-C").arg(stage);
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        cmd.creation_flags(0x0800_0000);
-    }
+    use std::os::windows::process::CommandExt;
+    cmd.creation_flags(0x0800_0000);
     let ok = cmd.status().map(|s| s.success()).unwrap_or(false);
     let m = ok.then(|| read_manifest(stage)).flatten();
     match m {

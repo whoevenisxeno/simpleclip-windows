@@ -50,7 +50,6 @@ fn online(app: &mut ScApp, ui: &mut Ui, s: &StatusReport) {
     specs(app, ui, s);
     ui.add_space(22.0);
     recent(app, ui);
-    #[cfg(windows)]
     addon_buttons(app, ui);
     let used = ui.cursor().top() - top;
     ui.add_space(fold_gap(ui.clip_rect().height(), used));
@@ -591,7 +590,6 @@ fn specs(app: &ScApp, ui: &mut Ui, s: &StatusReport) {
             "Amf" => "AMD AMF".to_string(),
             "Nvenc" => "NVIDIA NVENC".to_string(),
             "Qsv" => "Intel QuickSync".to_string(),
-            "Vaapi" => "VA-API".to_string(),
             other => other.to_string(),
         })
         .unwrap_or_else(|| "\u{2013}".into());
@@ -605,10 +603,7 @@ fn specs(app: &ScApp, ui: &mut Ui, s: &StatusReport) {
             )
         })
         .unwrap_or_else(|| "\u{2013}".into());
-    let audio = match (
-        app.cfg.audio.desktop_enabled,
-        cfg!(windows) && app.cfg.audio.mic_enabled,
-    ) {
+    let audio = match (app.cfg.audio.desktop_enabled, app.cfg.audio.mic_enabled) {
         (true, true) => "System and mic",
         (true, false) => "System sound",
         (false, true) => "Microphone",
@@ -739,7 +734,6 @@ fn send(app: &mut ScApp, req: Request) {
     }
 }
 
-#[cfg(windows)]
 pub fn addon_replies(app: &mut ScApp) {
     use crate::addon::Reply;
     app.settings.addon.refresh();

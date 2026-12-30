@@ -42,7 +42,6 @@ impl Bgra2Nv12 {
                 ctx: "sws_getContext(bgra->nv12)",
             });
         }
-        #[cfg(windows)]
         unsafe {
             let coeffs = ffi::sws_getCoefficients(1);
             ffi::sws_setColorspaceDetails(sws, coeffs, 1, coeffs, 0, 0, 1 << 16, 1 << 16);

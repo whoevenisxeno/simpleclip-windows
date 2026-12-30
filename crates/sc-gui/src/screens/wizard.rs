@@ -201,7 +201,7 @@ fn recording(app: &mut ScApp, ui: &mut Ui) {
         "Sensible defaults are already chosen.",
     );
     widgets::section(ui, None, |s| {
-        if cfg!(windows) && app.devices.monitors.len() > 1 {
+        if app.devices.monitors.len() > 1 {
             s.full("", |ui| {
                 let p = pal_ui(ui);
                 ui.label(RichText::new("Which screen?").size(14.0).color(p.text));
@@ -279,15 +279,13 @@ fn ready(app: &mut ScApp, ui: &mut Ui) {
                 widgets::keycaps(ui, &app.cfg.hotkeys.save);
             });
         });
-        if cfg!(windows) {
-            s.row(
-                "Open at login",
-                Some("Keeps the buffer ready after a restart"),
-                |ui| {
-                    widgets::toggle(ui, &mut app.cfg.general.autostart);
-                },
-            );
-        }
+        s.row(
+            "Open at login",
+            Some("Keeps the buffer ready after a restart"),
+            |ui| {
+                widgets::toggle(ui, &mut app.cfg.general.autostart);
+            },
+        );
     });
     ui.add_space(8.0);
     ui.label(

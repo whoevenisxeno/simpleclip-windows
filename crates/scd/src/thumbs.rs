@@ -56,7 +56,6 @@ fn write_png(out: &Path, w: u32, h: u32, rgb: &[u8]) -> Result<(), String> {
     }
 }
 
-#[cfg(any(target_os = "linux", windows))]
 pub fn cached_thumbnail(path: &Path, width: u32) -> Result<PathBuf, String> {
     let width = width.clamp(64, 1280);
     let out = cache_dir().join(cache_name(path, width, None));
@@ -68,7 +67,6 @@ pub fn cached_thumbnail(path: &Path, width: u32) -> Result<PathBuf, String> {
     Ok(out)
 }
 
-#[cfg(any(target_os = "linux", windows))]
 pub fn cached_frame(path: &Path, secs: f64, width: u32) -> Result<PathBuf, String> {
     let width = width.clamp(64, 1920);
     let tenths = (secs.max(0.0) * 10.0).round() as i64;
@@ -80,16 +78,6 @@ pub fn cached_frame(path: &Path, secs: f64, width: u32) -> Result<PathBuf, Strin
         sc_ffmpeg::frame_at(path, tenths as f64 / 10.0, width).map_err(|e| e.to_string())?;
     write_png(&out, w, h, &rgb)?;
     Ok(out)
-}
-
-#[cfg(not(any(target_os = "linux", windows)))]
-pub fn cached_thumbnail(_: &Path, _: u32) -> Result<PathBuf, String> {
-    Err("not supported on this platform".into())
-}
-
-#[cfg(not(any(target_os = "linux", windows)))]
-pub fn cached_frame(_: &Path, _: f64, _: u32) -> Result<PathBuf, String> {
-    Err("not supported on this platform".into())
 }
 
 pub fn prune() {

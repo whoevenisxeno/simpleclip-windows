@@ -1,5 +1,4 @@
 use crate::time::Timestamp;
-use crate::Result;
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -14,20 +13,6 @@ pub struct MonitorInfo {
     pub x: i32,
     #[serde(default)]
     pub y: i32,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-pub enum PixelFormat {
-    Bgra8,
-    Rgba8,
-    Nv12,
-}
-
-#[derive(Debug, Clone)]
-pub struct CaptureConfig {
-    pub monitor_id: String,
-    pub show_cursor: bool,
-    pub target_fps: u32,
 }
 
 pub struct FrameBuf {
@@ -83,7 +68,6 @@ pub struct VideoFrame {
     pub width: u32,
     pub height: u32,
     pub stride: u32,
-    pub format: PixelFormat,
     pub timestamp: Timestamp,
     pub data: FrameBuf,
 }
@@ -93,23 +77,7 @@ pub struct VideoFrame {
 pub enum CaptureState {
     Active,
     Paused,
-    NeedsConsent,
     Stopped,
-}
-
-pub trait CaptureBackend: Send {
-    fn name(&self) -> &'static str;
-    fn enumerate_monitors(&self) -> Result<Vec<MonitorInfo>>;
-    fn start(
-        &mut self,
-        config: CaptureConfig,
-        sink: crossbeam_channel::Sender<VideoFrame>,
-    ) -> Result<Box<dyn CaptureSession>>;
-}
-
-pub trait CaptureSession: Send {
-    fn state(&self) -> CaptureState;
-    fn stop(self: Box<Self>);
 }
 
 #[cfg(test)]

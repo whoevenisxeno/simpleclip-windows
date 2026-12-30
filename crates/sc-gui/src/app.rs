@@ -62,11 +62,9 @@ pub struct ScApp {
     icon_stale: bool,
     pub presets: Vec<crate::presets::Preset>,
     pub share: Option<crate::screens::share::ShareState>,
-    #[cfg(windows)]
     pub updater: crate::update::Updater,
     shot: Option<Shot>,
     tags_read: Option<Instant>,
-    #[cfg(windows)]
     pages: crate::page::Pages,
     asks_read: Option<Instant>,
     /// Where to return to when an add-on's page is done.
@@ -114,7 +112,6 @@ impl Devices {
         if !positions_known {
             return;
         }
-        #[cfg(windows)]
         for m in &self.monitors {
             let Some(img) =
                 crate::screenshot::capture_region(m.x, m.y, m.width as i32, m.height as i32, 480)
@@ -133,8 +130,6 @@ impl Devices {
                 }
             }
         }
-        #[cfg(not(windows))]
-        let _ = ctx;
     }
 
     pub fn preview(&self, id: &str) -> Option<&egui::TextureHandle> {
@@ -200,7 +195,6 @@ impl ScApp {
         );
         let applied_look = (cfg.general.theme.clone(), cfg.general.accent.clone());
         let mut updated_from = None;
-        #[cfg(windows)]
         if shot.is_none() {
             std::thread::spawn(crate::update::clean_old_downloads);
         }
@@ -242,16 +236,13 @@ impl ScApp {
             icon_stale: true,
             presets: crate::presets::load(),
             share: None,
-            #[cfg(windows)]
             updater: Default::default(),
             shot,
             tags_read: None,
-            #[cfg(windows)]
             pages: Default::default(),
             asks_read: None,
             back_to: None,
         };
-        #[cfg(windows)]
         if app.shot.is_some() {
             app.settings.addon.demo(true);
         }
@@ -347,7 +338,6 @@ impl eframe::App for ScApp {
             ctx.send_viewport_cmd(egui::ViewportCommand::Icon(Some(std::sync::Arc::new(
                 crate::window_icon(colors),
             ))));
-            #[cfg(windows)]
             crate::taskbar::set_icon(colors);
         }
         while let Ok(link) = self.link_rx.try_recv() {
@@ -365,7 +355,6 @@ impl eframe::App for ScApp {
             self.fitted = fit_screen(ctx);
         }
 
-        #[cfg(windows)]
         self.addon_pages_tick(ctx);
 
         if self.screen == Screen::Wizard {
@@ -385,7 +374,6 @@ impl eframe::App for ScApp {
             egui::CentralPanel::default()
                 .frame(egui::Frame::none().fill(p.bg))
                 .show(ctx, |ui| {
-                    #[cfg(windows)]
                     if let Screen::Addon(id) = self.screen.clone() {
                         self.addon_page(ui, &id);
                         return;
@@ -429,7 +417,6 @@ impl eframe::App for ScApp {
                         });
                 });
         }
-        #[cfg(windows)]
         self.updater.show(
             ctx,
             self.cfg.general.update_check && self.shot.is_none(),
@@ -440,13 +427,9 @@ impl eframe::App for ScApp {
         }
         screens::sheet::show(self, ctx);
         // A button pressed on any screen gets its answer.
-        #[cfg(windows)]
         screens::dashboard::addon_replies(self);
         screens::share::show(self, ctx);
-        #[cfg(windows)]
         let update_open = self.updater.open;
-        #[cfg(not(windows))]
-        let update_open = false;
         let star_busy = self.screen == Screen::Wizard || update_open;
         if self.shot.is_none() || self.star.is_showing() {
             crate::star::show(self, ctx, star_busy);
@@ -465,7 +448,6 @@ impl eframe::App for ScApp {
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
-        #[cfg(windows)]
         self.pages.close();
         let _ = self.library.save();
         self.flush_config();
@@ -503,12 +485,9 @@ impl ScApp {
             if widgets::nav_item(ui, glyph, label, selected, badge.as_deref()).clicked() {
                 self.goto(screen);
             }
-            #[cfg(windows)]
             if after_clips {
                 self.addon_nav(ui);
             }
-            #[cfg(not(windows))]
-            let _ = after_clips;
         }
 
         const FOOT: f32 = 116.0;
@@ -548,7 +527,6 @@ impl ScApp {
 
     /// Add-ons with a page of their own go right under Clips. With none
     /// installed, nothing is drawn here.
-    #[cfg(windows)]
     fn addon_nav(&mut self, ui: &mut egui::Ui) {
         if self.shot.is_none() {
             self.settings.addon.refresh();
@@ -565,7 +543,6 @@ impl ScApp {
         }
     }
 
-    #[cfg(windows)]
     fn addon_context(&mut self, ctx: &egui::Context) -> crate::addon::Context {
         let p = theme::pal(ctx);
         let hex = |c: Color32| format!("#{:02x}{:02x}{:02x}", c.r(), c.g(), c.b());
@@ -585,7 +562,6 @@ impl ScApp {
 
     /// Whether something of ours has to be drawn over the page. The page is a
     /// window of its own and would cover it.
-    #[cfg(windows)]
     fn covers_page(&self) -> bool {
         self.sheet.open.is_some()
             || self.sheet.renaming.is_some()
@@ -597,7 +573,6 @@ impl ScApp {
             || self.star.is_showing()
     }
 
-    #[cfg(windows)]
     fn addon_page(&mut self, ui: &mut egui::Ui, id: &str) {
         let Some(home) = self
             .settings
@@ -647,7 +622,6 @@ impl ScApp {
 
     /// Keeps add-on pages in step with the rest of the app and does what
     /// add-ons asked for.
-    #[cfg(windows)]
     fn addon_pages_tick(&mut self, ctx: &egui::Context) {
         if self.shot.is_some() {
             return;
@@ -733,7 +707,6 @@ impl ScApp {
 
     /// A note and bookmarks for a clip an add-on brought in. What you have
     /// already written on a clip is never replaced.
-    #[cfg(windows)]
     fn annotate(
         &mut self,
         path: &std::path::Path,
@@ -773,7 +746,6 @@ impl ScApp {
                     Active if s.waiting => (p.orange, "Waiting for a game"),
                     Active => (p.red, "Recording"),
                     Paused => (p.orange, "Paused"),
-                    NeedsConsent => (p.orange, "Needs permission"),
                     Stopped => (p.text_3, "Stopped"),
                 };
                 let fill = s.buffer_fill.clamp(0.0, 1.0);
@@ -920,7 +892,6 @@ struct Shot {
 const TAGS_EVERY: Duration = Duration::from_secs(2);
 const ASKS_EVERY: Duration = Duration::from_millis(700);
 
-#[cfg(windows)]
 fn is_picture(path: &std::path::Path) -> bool {
     path.extension().and_then(|e| e.to_str()).is_some_and(|e| {
         ["png", "jpg", "jpeg"]
@@ -1113,7 +1084,6 @@ impl ScApp {
             };
             self.saved_cfg = self.cfg.clone();
             self.settings = Default::default();
-            #[cfg(windows)]
             self.settings.addon.demo(name != "settings-addon");
             {
                 use screens::settings::Tab;
@@ -1144,10 +1114,7 @@ impl ScApp {
                     "settings-addon-on" => self.settings.tab = Tab::Addons,
                     "settings-addon" => {
                         self.settings.tab = Tab::Addons;
-                        #[cfg(windows)]
-                        {
-                            self.settings.addon.asking = true;
-                        }
+                        self.settings.addon.asking = true;
                     }
                     "settings-search" => self.settings.query = "sound".into(),
                     _ => {}
@@ -1206,7 +1173,6 @@ impl ScApp {
                         .all_paths()
                         .into_iter()
                         .find(|p| !self.library.is_trimmed(p));
-                    #[cfg(windows)]
                     if let (Some(p), "details-ask") = (&first, name) {
                         if let Some(h) = self.settings.addon.buttons_at("clip").into_iter().next() {
                             self.sheet.ask = Some(screens::sheet::AskDialog::new(
@@ -1226,15 +1192,12 @@ impl ScApp {
                 }
                 "star" => self.star.force(),
                 "update-download" => {
-                    #[cfg(windows)]
                     self.updater.demo_download("4.9.0");
                 }
                 "update-forced" => {
-                    #[cfg(windows)]
                     self.updater.demo_download("9.0.0");
                 }
                 "update" => {
-                    #[cfg(windows)]
                     self.updater.demo();
                 }
                 "newfolder" => {

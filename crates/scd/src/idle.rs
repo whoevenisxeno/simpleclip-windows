@@ -29,7 +29,6 @@ impl Watch {
     }
 }
 
-#[cfg(windows)]
 pub fn spawn(daemon: crate::state::Daemon) {
     let watch = std::thread::Builder::new()
         .name("sc-idle".into())
@@ -39,7 +38,6 @@ pub fn spawn(daemon: crate::state::Daemon) {
     }
 }
 
-#[cfg(windows)]
 fn run(daemon: crate::state::Daemon) {
     let mut watch = Watch::default();
     loop {

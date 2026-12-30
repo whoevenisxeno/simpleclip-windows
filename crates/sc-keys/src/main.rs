@@ -1,9 +1,7 @@
-#![cfg_attr(windows, windows_subsystem = "windows")]
+#![windows_subsystem = "windows"]
 
 mod parent;
-#[cfg(windows)]
 mod watch;
-#[cfg(windows)]
 mod win;
 
 use sc_core::store;
@@ -87,26 +85,16 @@ fn main() {
     tracing::info!("sc-keys stopping");
 }
 
-#[cfg(windows)]
 fn run(dir: &Path, parent: Option<u32>) {
     win::run(dir, parent);
 }
 
-#[cfg(not(windows))]
-fn run(dir: &Path, _parent: Option<u32>) {
-    let _ = store::write_status(dir, "Off");
-}
-
-#[cfg(windows)]
 fn attach_console() {
     use windows::Win32::System::Console::{AttachConsole, ATTACH_PARENT_PROCESS};
     unsafe {
         let _ = AttachConsole(ATTACH_PARENT_PROCESS);
     }
 }
-
-#[cfg(not(windows))]
-fn attach_console() {}
 
 fn init_logging(dir: &Path) -> Option<tracing_appender::non_blocking::WorkerGuard> {
     let logs = dir.parent()?.parent()?.join("logs");

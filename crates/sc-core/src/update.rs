@@ -63,11 +63,8 @@ pub fn curl(args: &[&str]) -> Result<Vec<u8>, String> {
     let mut cmd = Command::new("curl.exe");
     cmd.args(["-fsSL", "--max-time", "30", "-H", "User-Agent: SimpleClip"])
         .args(args);
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        cmd.creation_flags(0x0800_0000);
-    }
+    use std::os::windows::process::CommandExt;
+    cmd.creation_flags(0x0800_0000);
     let out = cmd
         .output()
         .map_err(|e| format!("couldn't run curl: {e}"))?;

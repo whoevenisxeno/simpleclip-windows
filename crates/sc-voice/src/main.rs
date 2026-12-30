@@ -1,12 +1,8 @@
-#![cfg_attr(windows, windows_subsystem = "windows")]
+#![windows_subsystem = "windows"]
 
 mod hear;
 mod ipc;
 mod parent;
-#[cfg(windows)]
-mod sapi;
-#[cfg(not(windows))]
-#[path = "nosapi.rs"]
 mod sapi;
 
 use hear::{Cooldown, Ear, Heard, Last, Phrase, Settings, Strictness, COOLDOWN};
@@ -77,16 +73,12 @@ fn main() {
     tracing::info!("sc-voice stopping");
 }
 
-#[cfg(windows)]
 fn attach_console() {
     use windows::Win32::System::Console::{AttachConsole, ATTACH_PARENT_PROCESS};
     unsafe {
         let _ = AttachConsole(ATTACH_PARENT_PROCESS);
     }
 }
-
-#[cfg(not(windows))]
-fn attach_console() {}
 
 fn init_logging(dir: &Path) -> Option<tracing_appender::non_blocking::WorkerGuard> {
     let logs = dir.parent()?.parent()?.join("logs");
@@ -221,7 +213,6 @@ fn listen(file: Option<&Path>, wanted: &AtomicBool, phrase: &Shared, tx: &mpsc::
 }
 
 fn beep() {
-    #[cfg(windows)]
     std::thread::spawn(|| unsafe {
         use windows::Win32::System::Diagnostics::Debug::Beep;
         let _ = Beep(1320, 70);

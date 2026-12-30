@@ -1,4 +1,3 @@
-#[cfg(windows)]
 pub fn running(prefix: &str) -> bool {
     use windows::Win32::Foundation::CloseHandle;
     use windows::Win32::System::Diagnostics::ToolHelp::{
@@ -35,11 +34,6 @@ pub fn running(prefix: &str) -> bool {
         let _ = CloseHandle(snapshot);
         found
     }
-}
-
-#[cfg(not(windows))]
-pub fn running(_prefix: &str) -> bool {
-    false
 }
 
 #[cfg(all(test, windows))]

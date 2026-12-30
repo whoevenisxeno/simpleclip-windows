@@ -82,7 +82,7 @@ enum AudioMode {
 
 impl AudioMode {
     fn from_config(cfg: &Config) -> Self {
-        let mic = cfg!(windows) && cfg.audio.mic_enabled;
+        let mic = cfg.audio.mic_enabled;
         match (cfg.audio.desktop_enabled, mic) {
             (true, true) if cfg.audio.tracks == AudioTracks::Separate => Self::Separate,
             (true, true) => Self::Mixed,
@@ -175,7 +175,7 @@ impl Pipeline {
         let (vtx, vrx) = crossbeam_channel::bounded(4);
         let (atx, arx) = crossbeam_channel::unbounded();
         let mode = AudioMode::from_config(cfg);
-        let want_audio = cfg.audio.desktop_enabled || (cfg!(windows) && cfg.audio.mic_enabled);
+        let want_audio = cfg.audio.desktop_enabled || cfg.audio.mic_enabled;
         let audio_tx = want_audio.then_some(atx);
         let opts = sc_capture::Options {
             monitor_id: cfg.capture.monitor_id.clone(),
@@ -188,13 +188,10 @@ impl Pipeline {
             fps: cfg.capture.target_fps,
             desktop_audio: cfg.audio.desktop_enabled,
             audio_device: cfg.audio.desktop_device.clone(),
-            mic_enabled: cfg!(windows) && cfg.audio.mic_enabled,
+            mic_enabled: cfg.audio.mic_enabled,
             mic_device: cfg.audio.mic_device.clone().unwrap_or_default(),
         };
-        #[cfg(windows)]
         let mut cap = sc_capture::start_idle(audio_tx, &opts).context("starting capture")?;
-        #[cfg(not(windows))]
-        let cap = sc_capture::start(vtx.clone(), audio_tx, &opts).context("starting capture")?;
         let (src_w, src_h) = (cap.width, cap.height);
         let (width, height) = output_size(src_w, src_h, cfg.encode.max_height);
         let scaling = (width, height) != (src_w, src_h);
@@ -221,7 +218,6 @@ impl Pipeline {
         };
 
         // Best case: frames never leave the graphics card.
-        #[cfg(windows)]
         let on_card = cap
             .d3d_device()
             .filter(|_| cfg.encode.gpu_convert)
@@ -233,8 +229,6 @@ impl Pipeline {
                         .map(|e| (e, codec))
                 })
             });
-        #[cfg(not(windows))]
-        let on_card: Option<(Encoder, Codec)> = None;
         let card = on_card.is_some();
 
         let (venc, codec) = match on_card {
@@ -270,7 +264,6 @@ impl Pipeline {
         let mut threads = Vec::new();
         let mut venc = Some(venc);
 
-        #[cfg(windows)]
         if card {
             let mut venc = venc.take().context("video encoder")?;
             let mut keep = Keeper::new(video_ring.clone());
@@ -288,7 +281,6 @@ impl Pipeline {
         }
 
         if let Some(mut venc) = venc {
-            #[cfg(windows)]
             cap.feed_memory(vtx).context("starting frames")?;
             let mut conv = if gpu_convert {
                 None
@@ -365,7 +357,7 @@ impl Pipeline {
             card,
             codec = ?codec,
             audio_tracks = audio_tracks.len(),
-            mic = cfg!(windows) && cfg.audio.mic_enabled,
+            mic = cfg.audio.mic_enabled,
             "capture pipeline running"
         );
         Ok(Self {
@@ -620,7 +612,6 @@ impl Pipeline {
         change(&self.gate);
     }
 
-    #[cfg(windows)]
     pub fn grab(&self, region: [f32; 4]) -> Result<(u32, u32, Vec<u8>, Vec<u8>)> {
         let frame = self
             ._capture

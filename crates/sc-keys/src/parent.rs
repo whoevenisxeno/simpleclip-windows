@@ -1,4 +1,3 @@
-#[cfg(windows)]
 pub fn alive(pid: u32) -> bool {
     use windows::Win32::Foundation::{CloseHandle, WAIT_TIMEOUT};
     use windows::Win32::System::Threading::{
@@ -12,11 +11,6 @@ pub fn alive(pid: u32) -> bool {
         let _ = CloseHandle(handle);
         running
     }
-}
-
-#[cfg(not(windows))]
-pub fn alive(_pid: u32) -> bool {
-    true
 }
 
 #[cfg(all(test, windows))]

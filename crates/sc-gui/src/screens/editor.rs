@@ -208,8 +208,7 @@ impl EditorState {
             ..Default::default()
         };
         let mut player = Player::open_paused(path, 0.0);
-        let (info, _) = (sc_ffmpeg::media_info(path), ());
-        match info {
+        match sc_ffmpeg::media_info(path) {
             Ok(i) if i.duration > 0.0 => {
                 self.duration = i.duration;
                 self.has_audio = i.audio_streams > 0;

@@ -12,8 +12,6 @@ thiserror.workspace = true
 tracing.workspace = true
 crossbeam-channel.workspace = true
 ab_glyph = "0.2"
-
-[target.'cfg(any(target_os = "linux", windows))'.dependencies]
 ffmpeg-next.workspace = true
 
 [features]

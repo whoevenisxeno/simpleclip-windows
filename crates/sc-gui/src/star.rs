@@ -41,16 +41,11 @@ fn now_secs() -> u64 {
 }
 
 pub fn open_url(url: &str) {
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        let _ = std::process::Command::new("rundll32")
-            .args(["url.dll,FileProtocolHandler", url])
-            .creation_flags(0x0800_0000)
-            .spawn();
-    }
-    #[cfg(not(windows))]
-    let _ = std::process::Command::new("xdg-open").arg(url).spawn();
+    use std::os::windows::process::CommandExt;
+    let _ = std::process::Command::new("rundll32")
+        .args(["url.dll,FileProtocolHandler", url])
+        .creation_flags(0x0800_0000)
+        .spawn();
 }
 
 pub fn show(app: &mut ScApp, ctx: &egui::Context, busy: bool) {

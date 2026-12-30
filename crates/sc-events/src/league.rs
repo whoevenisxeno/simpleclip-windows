@@ -109,11 +109,8 @@ impl Tracker {
 fn get(path: &str) -> Option<String> {
     let mut cmd = Command::new("curl.exe");
     cmd.args(["-sk", "--max-time", "2", &format!("{BASE}/{path}")]);
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        cmd.creation_flags(0x0800_0000);
-    }
+    use std::os::windows::process::CommandExt;
+    cmd.creation_flags(0x0800_0000);
     let out = cmd.output().ok()?;
     out.status
         .success()

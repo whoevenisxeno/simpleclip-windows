@@ -1,11 +1,10 @@
-#![cfg_attr(windows, windows_subsystem = "windows")]
+#![windows_subsystem = "windows"]
 
 mod cs2;
 mod dota;
 mod engine;
 mod ipc;
 mod league;
-#[cfg(windows)]
 mod ocr;
 mod parent;
 mod proc;
@@ -170,7 +169,6 @@ fn spawn_league(tx: mpsc::Sender<Event>, shared: Arc<Shared>) {
     });
 }
 
-#[cfg(windows)]
 fn spawn_r6(tx: mpsc::Sender<Event>, shared: Arc<Shared>) {
     std::thread::spawn(move || {
         let reader = ocr::Reader::new();
@@ -231,9 +229,6 @@ fn spawn_r6(tx: mpsc::Sender<Event>, shared: Arc<Shared>) {
         }
     });
 }
-
-#[cfg(not(windows))]
-fn spawn_r6(_tx: mpsc::Sender<Event>, _shared: Arc<Shared>) {}
 
 fn run(options: Options) {
     let Some(dir) = options.dir.clone().or_else(addon::events_dir) else {

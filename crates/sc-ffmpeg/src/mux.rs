@@ -1,4 +1,4 @@
-use crate::encoder::{CodecParams, Encoder};
+use crate::encoder::CodecParams;
 use crate::{Error, Result};
 use ffmpeg_next::ffi;
 use sc_core::encode::EncodedPacket;
@@ -19,10 +19,6 @@ pub struct Mp4Muxer {
 }
 
 impl Mp4Muxer {
-    pub fn new(path: &std::path::Path, enc: &Encoder) -> Result<Self> {
-        Self::from_params(path, &enc.codec_params()?)
-    }
-
     pub fn from_params(path: &std::path::Path, video: &CodecParams) -> Result<Self> {
         Self::open_all(path, video, &[])
     }
