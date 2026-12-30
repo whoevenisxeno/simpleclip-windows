@@ -115,6 +115,8 @@ pub struct App {
     pub again: reconnect::Reconnect,
     came_from_clips: bool,
     pub notes: Vec<(bool, String)>,
+    /// Damaged files found at the start, shown until dismissed.
+    pub lost: Vec<String>,
     pub vault: vaultui::VaultState,
     /// Which things in the vault you have seen.
     pub fresh: fresh::Fresh,
@@ -140,9 +142,9 @@ impl App {
         theme::install_fonts(ctx);
         let theme = look::app_choice();
         look::apply(ctx, &theme);
-        let settings = data::load();
-        let keys = match &shots {
-            Some(_) => wire::generate_keys(),
+        let (settings, settings_lost) = data::load_or_reset()?;
+        let (keys, identity_lost) = match &shots {
+            Some(_) => (wire::generate_keys(), None),
             None => data::identity()?,
         };
         let waker = ctx.clone();
@@ -189,6 +191,7 @@ impl App {
             again: Default::default(),
             came_from_clips: false,
             notes: Vec::new(),
+            lost: settings_lost.into_iter().chain(identity_lost).collect(),
             vault: Default::default(),
             fresh: fresh::Fresh::load(),
             help: Default::default(),
@@ -654,11 +657,29 @@ impl App {
             });
     }
 
+    /// What could not be read at the start, before anything else is asked.
+    fn lost_files(&mut self, ui: &mut egui::Ui) {
+        widgets::page_title(ui, "Something was damaged", None);
+        for text in &self.lost {
+            widgets::warning(ui, pal_ui(ui).orange, text);
+            ui.add_space(8.0);
+        }
+        if widgets::primary_button(ui, None, "Continue").clicked() {
+            self.lost.clear();
+        }
+    }
+
     fn screen(&mut self, ctx: &egui::Context) {
         let p = pal(ctx);
         let page = egui::Frame::none()
             .fill(p.bg)
             .inner_margin(egui::Margin::symmetric(28.0, 18.0));
+        if !self.lost.is_empty() {
+            egui::CentralPanel::default()
+                .frame(page)
+                .show(ctx, |ui| self.lost_files(ui));
+            return;
+        }
         if self.settings.terms < data::TERMS {
             egui::CentralPanel::default()
                 .frame(page)

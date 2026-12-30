@@ -73,11 +73,12 @@ fn watch(parent: isize) {
         }
         // A normal close finishes well within this.
         std::thread::sleep(Duration::from_secs(6));
-        if let Some(port) = data::load().mapped_port {
+        if let Some(port) = data::load().ok().and_then(|s| s.mapped_port) {
             if net::close_router(port).is_ok() {
-                let mut settings = data::load();
-                settings.mapped_port = None;
-                let _ = data::save(&settings);
+                if let Ok(mut settings) = data::load() {
+                    settings.mapped_port = None;
+                    let _ = data::save(&settings);
+                }
             }
         }
         std::process::exit(0);
