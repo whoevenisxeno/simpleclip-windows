@@ -8,3 +8,4 @@
 /dist
 !assets/*.png
 !assets/discord/*.png
+!addons/share/vault/web/*.png
