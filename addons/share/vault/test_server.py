@@ -6,6 +6,7 @@ import hashlib
 import http.client
 import io
 import json
+import os
 import socket
 import time
 import tempfile
@@ -552,8 +553,12 @@ class VaultTest(unittest.TestCase):
         self.assertEqual(self.call("bob", "PUT", url, bytes(20))[0], 404)
         self.assertEqual(self.call("ann", "PUT", f"/v1/upload/{upload_id}?offset=18", bytes(5))[0], 413)
         self.assertEqual(self.call("ann", "PUT", f"/v1/upload/{upload_id}?offset=5", bytes(5))[0], 200)
-        # Nothing may be written over what has already arrived.
-        for offset, length in ((5, 5), (3, 3), (9, 4), (0, 20)):
+        # Nothing may be written over what has already arrived. The very same
+        # piece again means its answer got lost, so that is a success.
+        self.assertEqual(self.call("ann", "PUT", f"/v1/upload/{upload_id}?offset=5", b"other")[0], 200)
+        self.assertEqual(self.vault.uploads[upload_id]["part"].read_bytes(), bytes(10))
+        self.assertEqual(self.vault.uploads[upload_id]["done"], 5)
+        for offset, length in ((5, 4), (3, 3), (9, 4), (0, 20)):
             got = self.call("ann", "PUT", f"/v1/upload/{upload_id}?offset={offset}", bytes(length))
             self.assertEqual(got[0], 409, (offset, length))
         self.assertEqual(self.call("ann", "POST", f"/v1/upload/{upload_id}/finish", {})[0], 409)
@@ -587,6 +592,44 @@ class VaultTest(unittest.TestCase):
         status, saved = self.call("ann", "POST", f"/v1/upload/{got['id']}/finish", {})
         self.assertEqual(status, 200, saved)
         self.assertEqual(self.names("ann", "shared"), ["p.mp4"])
+
+    def cut_off_piece(self):
+        """An upload whose only piece stopped half way, with the line still open."""
+        body = {"folder": "shared", "name": "p.mp4", "size": len(CLIP),
+                "sha256": hashlib.sha256(CLIP).hexdigest()}
+        upload_id = self.call("ann", "POST", "/v1/upload", body)[1]["id"]
+        line = socket.create_connection(self.http.server_address, timeout=5)
+        self.addCleanup(line.close)
+        self.line = line
+        line.sendall(f"PUT /v1/upload/{upload_id}?offset=0 HTTP/1.1\r\nHost: v\r\n"
+                     f"Authorization: Bearer {self.keys['ann']}\r\n"
+                     f"Content-Length: {len(CLIP)}\r\n\r\n".encode() + CLIP[:1000])
+        for _ in range(100):
+            if self.vault.uploads[upload_id]["busy"]:
+                return upload_id
+            time.sleep(0.02)
+        self.fail("the piece never began")
+
+    def test_a_piece_sent_again_after_the_line_went_dead_takes_over(self):
+        upload_id = self.cut_off_piece()
+        if os.name == "nt":
+            # Windows does not wake a reader whose socket is shut down here.
+            hang_up, server.hang_up = server.hang_up, lambda _: self.line.close()
+            self.addCleanup(setattr, server, "hang_up", hang_up)
+        began = time.monotonic()
+        self.assertEqual(self.call("ann", "PUT", f"/v1/upload/{upload_id}?offset=0", CLIP)[0], 200)
+        self.assertLess(time.monotonic() - began, 5)
+        self.assertEqual(self.call("ann", "POST", f"/v1/upload/{upload_id}/finish", {})[0], 200)
+        self.assertEqual(self.call("ann", "GET", "/v1/file?path=shared/p.mp4")[1], CLIP)
+
+    def test_a_piece_whose_first_try_hangs_on_is_told_apart_from_a_wrong_one(self):
+        upload_id = self.cut_off_piece()
+        hang_up, server.hang_up = server.hang_up, lambda _: None
+        self.addCleanup(setattr, server, "hang_up", hang_up)
+        wait, server.PIECE_HANDOVER = server.PIECE_HANDOVER, 0.1
+        self.addCleanup(setattr, server, "PIECE_HANDOVER", wait)
+        self.assertEqual(self.call("ann", "PUT", f"/v1/upload/{upload_id}?offset=0", CLIP),
+                         (409, {"error": server.STILL_ARRIVING}))
 
     def test_members_sharing_now_are_listed_to_the_others_only_for_a_while(self):
         code = "SC1-" + "A" * 60

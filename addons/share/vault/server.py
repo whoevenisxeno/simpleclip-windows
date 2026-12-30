@@ -12,6 +12,7 @@ either on a home network you trust or behind something that adds HTTPS
 
 import argparse
 import base64
+import contextlib
 import getpass
 import gzip
 import hashlib
@@ -23,6 +24,7 @@ import re
 import secrets
 import shutil
 import signal
+import socket
 import sqlite3
 import struct
 import subprocess
@@ -50,6 +52,10 @@ NONCE = re.compile(r"^[0-9a-f]{16,64}$")
 # Pieces of one upload that may arrive at the same time.
 PIECES_AT_ONCE = 4
 MAX_PIECES = 100_000
+# How long a repeated piece waits for its first try to let go. The app looks for
+# this message, so it knows to try again.
+PIECE_HANDOVER = 10
+STILL_ARRIVING = "that piece is still arriving"
 # How long a member counts as sharing after last saying so.
 SHARING_SECONDS = 90
 HOST = re.compile(r"^[A-Za-z0-9.-]{1,253}(:[0-9]{1,5})?$")
@@ -229,6 +235,12 @@ def browser_name(agent):
     return f"{browser} on {system}" if system else browser
 
 
+def hang_up(connection):
+    """Wakes whoever is still reading from it."""
+    with contextlib.suppress(OSError, AttributeError):
+        connection.shutdown(socket.SHUT_RDWR)
+
+
 def token_hash(token):
     return hashlib.sha256(token.encode()).hexdigest()
 
@@ -400,6 +412,9 @@ class Vault:
         self.lock = threading.RLock()
         self.db = upgrade_data(self.root)
         self.uploads = {}
+        # Space held by copies still being made: who for, and how much.
+        self.copies = {}
+        self.chunk_ended = threading.Condition(self.lock)
         # Who is sharing right now, and their invite code. Memory only: it is
         # never written to disk or the log.
         self.sharing = {}
@@ -1107,7 +1122,7 @@ class Vault:
             part.touch(mode=0o600)
             self.uploads[upload_id] = {
                 "user": user["name"], "folder": folder, "name": name, "size": size,
-                "sha256": sha256, "part": part, "done": 0, "taken": {}, "busy": 0, "finishing": False,
+                "sha256": sha256, "part": part, "done": 0, "taken": {}, "live": {}, "busy": 0, "finishing": False,
                 "touched": time.time(),
                 "meta": clean_meta(meta),
             }
@@ -1124,31 +1139,46 @@ class Vault:
         if upload:
             upload["part"].unlink(missing_ok=True)
 
-    def claim_chunk(self, user, upload_id, offset, length):
+    def claim_chunk(self, user, upload_id, offset, length, connection=None):
         """Reserves a piece of an upload. Pieces may come in any order and a few
         at a time, but never over one another, so when their sizes add up to
-        the whole, the whole has arrived."""
+        the whole, the whole has arrived. None means this very piece is already
+        here, and its sender missed the answer."""
         with self.lock:
             self.require_write(user)
-            upload = self.upload_of(user, upload_id)
-            if length <= 0 or length > MAX_CHUNK or offset + length > upload["size"]:
-                raise Fail(413, "bad chunk size")
-            taken = upload["taken"]
+            give_up = time.monotonic() + PIECE_HANDOVER
+            while True:
+                upload = self.upload_of(user, upload_id)
+                if length <= 0 or length > MAX_CHUNK or offset + length > upload["size"]:
+                    raise Fail(413, "bad chunk size")
+                taken = upload["taken"]
+                if taken.get(offset) != length:
+                    break
+                if offset not in upload["live"]:
+                    return None
+                # The same piece again: its sender lost the first connection, which
+                # this end may not notice for a minute. End that one and take over.
+                hang_up(upload["live"][offset])
+                if not self.chunk_ended.wait(give_up - time.monotonic()):
+                    raise Fail(409, STILL_ARRIVING)
             if (upload["finishing"] or upload["busy"] >= PIECES_AT_ONCE or len(taken) >= MAX_PIECES
                     or any(offset < at + n and at < offset + length for at, n in taken.items())):
                 raise Fail(409, "wrong place in the upload")
             taken[offset] = length
+            upload["live"][offset] = connection
             upload["busy"] += 1
             return upload
 
     def end_chunk(self, upload, offset, arrived):
         with self.lock:
             upload["busy"] -= 1
+            del upload["live"][offset]
             if arrived:
                 upload["done"] += upload["taken"][offset]
                 upload["touched"] = time.time()
             else:
                 del upload["taken"][offset]
+            self.chunk_ended.notify_all()
 
     def finish_upload(self, user, upload_id):
         with self.lock:
@@ -1318,6 +1348,14 @@ class Handler(BaseHTTPRequestHandler):
         if not raw.isdigit():
             raise Fail(400, "bad length")
         return int(raw)
+
+    def skip_body(self, length):
+        while length:
+            got = len(self.rfile.read(min(length, BLOCK)))
+            if not got:
+                raise ConnectionError("upload cut off")
+            length -= got
+        self.consumed = True
 
     def json_body(self):
         length = self.length()
@@ -1631,7 +1669,18 @@ class Handler(BaseHTTPRequestHandler):
             if not offset.isdigit():
                 raise Fail(400, "bad offset")
             length = self.length()
-            upload = vault.claim_chunk(user, upload_id, int(offset), length)
+            try:
+                upload = vault.claim_chunk(user, upload_id, int(offset), length, self.connection)
+            except Fail as fail:
+                # Read to the end, or the sender sees a broken connection
+                # instead of the answer.
+                if fail.status == 409:
+                    self.skip_body(length)
+                raise
+            if upload is None:
+                self.skip_body(length)
+                self.reply(200, {})
+                return
             arrived = False
             try:
                 with open(upload["part"], "r+b") as handle:
