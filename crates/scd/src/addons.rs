@@ -15,6 +15,7 @@ const COOL_OFF: Duration = Duration::from_secs(60);
 const FIRST_CHECK: Duration = Duration::from_secs(60);
 const CHECK_UPDATES: Duration = Duration::from_secs(30 * 60);
 const MAX_TRIES: u32 = 5;
+const TRY_AGAIN: Duration = Duration::from_secs(30 * 60);
 const EVENTS: &str = "events";
 
 #[derive(Debug, PartialEq, Eq)]
@@ -69,20 +70,32 @@ pub fn staged(root: &Path) -> Vec<(String, String)> {
     out
 }
 
+/// How an update that would not go in has fared so far.
+#[derive(Clone, Default)]
+pub struct Tries {
+    version: String,
+    failed: u32,
+    rest_until: Option<Instant>,
+}
+
 pub fn apply_staged(
     ids: &[(String, String)],
-    tries: &mut HashMap<String, (String, u32)>,
+    tries: &mut HashMap<String, Tries>,
+    now: Instant,
     mut stop: impl FnMut(&str),
     mut apply: impl FnMut(&str) -> Result<bool, String>,
 ) -> Vec<String> {
     tries.retain(|id, _| ids.iter().any(|(i, _)| i == id));
     let mut held = Vec::new();
     for (id, version) in ids {
-        let t = tries.entry(id.clone()).or_insert((version.clone(), 0));
-        if &t.0 != version {
-            *t = (version.clone(), 0);
+        let t = tries.entry(id.clone()).or_default();
+        if &t.version != version {
+            *t = Tries {
+                version: version.clone(),
+                ..Default::default()
+            };
         }
-        if t.1 >= MAX_TRIES {
+        if t.rest_until.is_some_and(|until| now < until) {
             continue;
         }
         stop(id);
@@ -92,9 +105,10 @@ pub fn apply_staged(
                 tracing::info!(id = %id, version = %version, "add-on updated");
             }
             Err(e) => {
-                t.1 += 1;
-                if t.1 >= MAX_TRIES {
-                    tracing::warn!(id = %id, error = %e, "giving up on an add-on update");
+                t.failed += 1;
+                if t.failed >= MAX_TRIES {
+                    tracing::warn!(id = %id, error = %e, "add-on update failed, trying again later");
+                    t.rest_until = Some(now + TRY_AGAIN);
                 } else {
                     tracing::warn!(id = %id, error = %e, "add-on update failed, retrying");
                     held.push(id.clone());
@@ -191,7 +205,7 @@ fn guard(lock: &Mutex<()>) -> Option<MutexGuard<'_, ()>> {
 #[derive(Default)]
 struct Supervisor {
     procs: HashMap<String, Proc>,
-    tries: HashMap<String, (String, u32)>,
+    tries: HashMap<String, Tries>,
 }
 
 impl Supervisor {
@@ -203,6 +217,7 @@ impl Supervisor {
             held = apply_staged(
                 &ids,
                 &mut self.tries,
+                Instant::now(),
                 |id| {
                     if let Some(p) = procs.get_mut(id) {
                         p.stop(id);
@@ -276,6 +291,10 @@ pub fn spawn(daemon: Daemon) {
     std::thread::Builder::new()
         .name("sc-addons".into())
         .spawn(move || {
+            // They are told which pipe to use when they start.
+            while !crate::server::listening() {
+                std::thread::sleep(Duration::from_millis(50));
+            }
             let mut supervisor = Supervisor::default();
             loop {
                 let config = tick_daemon.config.read().unwrap().clone();
@@ -417,17 +436,19 @@ mod tests {
     }
 
     #[test]
-    fn a_staged_update_stops_the_add_on_first_and_gives_up_after_a_few_failures() {
+    fn a_staged_update_stops_the_add_on_first_and_rests_after_a_few_failures() {
+        let start = Instant::now();
         let log = RefCell::new(Vec::new());
         let mut tries = HashMap::new();
         let ids = vec![
             ("bad".to_string(), "2.0.0".to_string()),
             ("good".to_string(), "1.1.0".to_string()),
         ];
-        let run = |tries: &mut HashMap<String, (String, u32)>, ids: &[(String, String)]| {
+        let run_at = |now, tries: &mut HashMap<String, Tries>, ids: &[(String, String)]| {
             apply_staged(
                 ids,
                 tries,
+                now,
                 |id| log.borrow_mut().push(format!("stop {id}")),
                 |id| {
                     log.borrow_mut().push(format!("apply {id}"));
@@ -439,6 +460,7 @@ mod tests {
                 },
             )
         };
+        let run = |tries: &mut _, ids: &[_]| run_at(start, tries, ids);
         assert_eq!(run(&mut tries, &ids), vec!["bad"]);
         assert_eq!(
             *log.borrow(),
@@ -452,6 +474,12 @@ mod tests {
         log.borrow_mut().clear();
         assert!(run(&mut tries, only_bad).is_empty());
         assert!(log.borrow().is_empty());
+        let later = start + TRY_AGAIN;
+        assert!(run_at(later, &mut tries, only_bad).is_empty());
+        assert_eq!(*log.borrow(), vec!["stop bad", "apply bad"]);
+        assert!(run_at(later, &mut tries, only_bad).is_empty());
+        assert_eq!(log.borrow().len(), 2, "one try, then another rest");
+        log.borrow_mut().clear();
         let newer = vec![("bad".to_string(), "2.0.1".to_string())];
         assert_eq!(run(&mut tries, &newer), vec!["bad"]);
         assert_eq!(*log.borrow(), vec!["stop bad", "apply bad"]);
@@ -481,6 +509,7 @@ mod tests {
         let held = apply_staged(
             &ids,
             &mut HashMap::new(),
+            Instant::now(),
             |_| *stopped.borrow_mut() = true,
             |id| {
                 assert!(*stopped.borrow());
