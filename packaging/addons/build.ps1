@@ -1,6 +1,6 @@
 [CmdletBinding()]
 param(
-    [string[]]$Crates = @('sc-events', 'sc-voice', 'sc-roulette'),
+    [string[]]$Crates = @('sc-events', 'sc-voice', 'sc-roulette', 'sc-meme', 'sc-keys'),
     [string]$Out,
     [switch]$NoBuild
 )
@@ -28,7 +28,7 @@ if (-not $found) { throw 'No add-on crates to package.' }
 
 if (-not $NoBuild) {
     Step "Building $($found -join ', ')"
-    $cargoArgs = @('build', '--release')
+    $cargoArgs = @('build', '--release', '--locked')
     foreach ($crate in $found) { $cargoArgs += @('-p', $crate) }
     Push-Location $root
     try {
@@ -38,7 +38,7 @@ if (-not $NoBuild) {
     finally { Pop-Location }
 }
 
-$target = if ($env:CARGO_TARGET_DIR) { $env:CARGO_TARGET_DIR } else { Join-Path $root 'target' }
+$target = if ($env:CARGO_TARGET_DIR) { [IO.Path]::Combine($root, $env:CARGO_TARGET_DIR) } else { Join-Path $root 'target' }
 $release = Join-Path $target 'release'
 $packages = Join-Path $Out 'packages'
 $staging = Join-Path $Out 'staging'

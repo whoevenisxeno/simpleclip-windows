@@ -80,32 +80,35 @@ Step "Using FFmpeg at $FfmpegDir"
 Step 'Building release binaries'
 Push-Location $root
 try {
-    & cargo build --release --workspace
+    & cargo build --release --locked --workspace
     if ($LASTEXITCODE -ne 0) { throw "cargo build failed ($LASTEXITCODE)" }
 }
 finally { Pop-Location }
 
+$target = if ($env:CARGO_TARGET_DIR) { [IO.Path]::Combine($root, $env:CARGO_TARGET_DIR) } else { Join-Path $root 'target' }
 $version = (Select-String -Path "$root\Cargo.toml" -Pattern '^version = "(.+)"').Matches[0].Groups[1].Value
 $stage = Join-Path $root "dist\SimpleClip"
 Step "Staging $stage"
 Remove-Item $stage -Recurse -Force -ErrorAction SilentlyContinue
 New-Item -ItemType Directory -Force $stage | Out-Null
 foreach ($exe in 'scd.exe', 'sc.exe', 'sc-gui.exe') {
-    Copy-Item "$root\target\release\$exe" $stage
+    Copy-Item "$target\release\$exe" $stage
 }
 foreach ($lib in 'avcodec', 'avformat', 'avutil', 'swresample', 'swscale') {
     Copy-Item "$FfmpegDir\bin\$lib-*.dll" $stage
 }
 Copy-Item "$root\LICENSE" $stage
 Copy-Item "$PSScriptRoot\install.ps1", "$PSScriptRoot\uninstall.ps1" $stage
-if ($Variant -eq 'gpl') {
-    Set-Content (Join-Path $stage 'FFMPEG-LICENSE.txt') `
-        "The bundled FFmpeg DLLs are a GPL build (BtbN/FFmpeg-Builds, includes libx264). See https://ffmpeg.org/legal.html."
+# The build's own licence says which kind it is, whatever -Variant was.
+$licence = if (Test-Path "$FfmpegDir\LICENSE.txt") { [IO.File]::ReadAllText("$FfmpegDir\LICENSE.txt") } else { '' }
+$isGpl = if ($licence) { $licence -match '^\s*GNU GENERAL PUBLIC' } else { $Variant -eq 'gpl' }
+$notice = if ($isGpl) {
+    'The bundled FFmpeg DLLs are a GPL build (BtbN/FFmpeg-Builds, includes libx264). See https://ffmpeg.org/legal.html.'
 }
 else {
-    Set-Content (Join-Path $stage 'FFMPEG-LICENSE.txt') `
-        "The bundled FFmpeg DLLs are an LGPL build (BtbN/FFmpeg-Builds). See https://ffmpeg.org/legal.html."
+    'The bundled FFmpeg DLLs are an LGPL build (BtbN/FFmpeg-Builds). See https://ffmpeg.org/legal.html.'
 }
+[IO.File]::WriteAllText((Join-Path $stage 'FFMPEG-LICENSE.txt'), "$notice`r`n`r`n$licence")
 
 if (-not $NoZip) {
     $zipPath = Join-Path $root "dist\SimpleClip-$version-win64.zip"
@@ -121,7 +124,7 @@ Step "Wrote $appZip"
 $eventsStage = Join-Path $root "dist\events"
 Remove-Item $eventsStage -Recurse -Force -ErrorAction SilentlyContinue
 New-Item -ItemType Directory -Force $eventsStage | Out-Null
-Copy-Item "$root\target\release\sc-events.exe" $eventsStage
+Copy-Item "$target\release\sc-events.exe" $eventsStage
 $eventsVersion = (Select-String -Path "$root\crates\sc-events\Cargo.toml" -Pattern '^version = "(.+)"').Matches[0].Groups[1].Value
 $eventsManifest = ([regex]'"version"\s*:\s*"[^"]*"').Replace([IO.File]::ReadAllText("$root\crates\sc-events\manifest.json"), "`"version`": `"$eventsVersion`"", 1)
 [IO.File]::WriteAllText((Join-Path $eventsStage 'manifest.json'), $eventsManifest, (New-Object Text.UTF8Encoding($false)))
