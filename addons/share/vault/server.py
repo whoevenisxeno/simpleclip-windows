@@ -630,7 +630,8 @@ class Vault:
         return self.db.execute(sql, args).fetchone()[0]
 
     def pending(self, owner=None):
-        return sum(u["size"] for u in self.uploads.values() if owner is None or u["user"] == owner)
+        held = [(u["user"], u["size"]) for u in self.uploads.values()] + list(self.copies.values())
+        return sum(size for user, size in held if owner is None or user == owner)
 
     def other_files_setting(self):
         """The vault-wide choice, read fresh so changing it needs no restart."""
@@ -810,23 +811,39 @@ class Vault:
             return name
 
     def copy(self, user, virtual, folder):
+        ticket = secrets.token_hex(16)
+        part = self.uploads_dir / f"copy-{ticket}.part"
         with self.lock:
             self.require_write(user)
             real, size, sha = self.file_for_download(user, virtual)
-            dest_key, dest = self.resolve(user, folder)
-            if not dest.is_dir():
+            if not self.resolve(user, folder)[1].is_dir():
                 raise Fail(404, "no such folder")
             self.check_space(user, size)
-            name = self.free_name(dest, real.name)
             key, _ = self.resolve(user, virtual, allow_top=False)
             meta = self.db.execute("SELECT meta FROM items WHERE path = ?", (key,)).fetchone()[0]
-            shutil.copyfile(real, dest / name)
-            self.db.execute(
-                "INSERT OR REPLACE INTO items (path, is_dir, owner, size, sha256, added, meta) "
-                "VALUES (?, 0, ?, ?, ?, ?, ?)",
-                (f"{dest_key}/{name}", user["name"], size, sha, int(time.time()), meta))
-            self.db.commit()
-            return name
+            # Opened here, so a rename or delete meanwhile can't swap the file.
+            source = open(real, "rb")
+            self.copies[ticket] = (user["name"], size)
+        try:
+            # Outside the lock: a big clip takes a while, and the vault goes on.
+            with source, open(part, "xb") as target:
+                shutil.copyfileobj(source, target, BLOCK)
+            with self.lock:
+                dest_key, dest = self.resolve(user, folder)
+                if not dest.is_dir():
+                    raise Fail(404, "the folder was removed")
+                name = self.free_name(dest, real.name)
+                os.replace(part, dest / name)
+                self.db.execute(
+                    "INSERT OR REPLACE INTO items (path, is_dir, owner, size, sha256, added, meta) "
+                    "VALUES (?, 0, ?, ?, ?, ?, ?)",
+                    (f"{dest_key}/{name}", user["name"], size, sha, int(time.time()), meta))
+                self.db.commit()
+                return name
+        finally:
+            with self.lock:
+                del self.copies[ticket]
+            part.unlink(missing_ok=True)
 
     def check_space(self, user, size):
         if self.used() + self.pending() + size > self.config["quota_gb"] * GB:

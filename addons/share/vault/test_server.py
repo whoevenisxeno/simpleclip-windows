@@ -839,6 +839,37 @@ class VaultTest(unittest.TestCase):
         self.vault.config["quota_gb"] = 0.0000001
         self.assertEqual(self.post("bob", "/v1/copy", copy), 507)
 
+    def test_a_long_copy_holds_its_space_and_leaves_the_vault_free(self):
+        self.upload("ann", "shared", "a.mp4")
+        go, begun, original = threading.Event(), threading.Event(), server.shutil.copyfileobj
+
+        def slow(*args):
+            begun.set()
+            go.wait(10)
+            return original(*args)
+
+        server.shutil.copyfileobj = slow
+        self.addCleanup(setattr, server.shutil, "copyfileobj", original)
+        got = []
+        copy = {"path": "shared/a.mp4", "folder": "mine"}
+        thread = threading.Thread(target=lambda: got.append(self.post("bob", "/v1/copy", copy)))
+        thread.start()
+        try:
+            self.assertTrue(begun.wait(5))
+            self.assertEqual(self.names("ann", "shared"), ["a.mp4"])
+            self.assertEqual(self.names("bob", "mine"), [])
+            self.vault.config["quota_gb"] = 2.5 * len(CLIP) / server.GB
+            self.assertEqual(self.post("ann", "/v1/copy", copy), 507)
+            # The clip may go while it is being copied. The copy is still whole.
+            if server.os.name != "nt":
+                self.assertEqual(self.post("ann", "/v1/delete", {"path": "shared/a.mp4"}), 200)
+        finally:
+            go.set()
+            thread.join()
+        self.assertEqual(got, [200])
+        self.assertEqual(self.call("bob", "GET", "/v1/file?path=mine/a.mp4")[1], CLIP)
+        self.assertEqual((self.vault.copies, list(self.vault.uploads_dir.iterdir())), ({}, []))
+
     def test_forwarded_address_is_trusted_only_from_loopback(self):
         for _ in range(server.FAIL_LIMIT):
             self.call("nobody", "GET", "/v1/info", headers={"CF-Connecting-IP": "203.0.113.5"})
