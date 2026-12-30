@@ -154,6 +154,7 @@ impl App {
         let (node, events) = Node::new(keys, settings.policy(), || {});
         let alerts = std::sync::Arc::new(alert::Switches::default());
         alerts.set(&settings.prefs);
+        alert::keep_going(alerts.clone());
         let events = alert::watch(events, alerts.clone(), move || waker.request_repaint());
         node.set_describer(crate::p2p::Describer {
             meta: crate::media::describe,
@@ -816,7 +817,16 @@ impl eframe::App for App {
             }
         }
         self.alerts.find_windows(self.host.as_ref());
+        self.alerts
+            .drawn
+            .store(true, std::sync::atomic::Ordering::Relaxed);
         self.announce();
+        // A frame that is due but that Windows won't draw keeps this thread
+        // spinning, so none is due soon. `alert::keep_going` calls instead.
+        if self.shots.is_none() && self.alerts.unseen() {
+            ctx.request_repaint_after(Duration::from_secs(3600));
+            return;
+        }
         self.screen(ctx);
         if let Some(mut shots) = self.shots.take() {
             shots.step(self, ctx);

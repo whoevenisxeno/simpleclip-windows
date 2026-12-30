@@ -40,7 +40,7 @@ enum Say {
 }
 
 /// Keeps the vault told while we share. It has its own thread because the
-/// window isn't drawn while minimised, and sharing carries on.
+/// window must not wait for the vault.
 pub struct Announcer {
     send: Sender<Say>,
     last: Option<String>,

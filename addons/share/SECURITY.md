@@ -64,7 +64,7 @@ or for any other damage.
 - Only `.mp4 .mkv .mov .webm .png .jpg .jpeg` are accepted. File names are
   cleaned, nothing is overwritten, the first bytes must match the type, the
   size and SHA-256 must match, and files are marked as coming from the internet.
-- The port is open only after you allow it, and closes when you press Close,
+- The port is open only after you allow it, and closes when you press Turn off,
   close SimpleClip or its window, or after 2 hours with nobody connected.
 - On SimpleClip 7.7.0 and later the page keeps running while you use other
   screens, **so an open port stays open**. The sidebar shows "Open" while it is.

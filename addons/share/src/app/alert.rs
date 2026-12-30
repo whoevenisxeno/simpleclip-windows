@@ -17,10 +17,11 @@ use std::sync::mpsc::{self, Receiver};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use windows::core::w;
-use windows::Win32::Foundation::{HWND, RECT};
+use windows::Win32::Foundation::{HWND, LPARAM, RECT, WPARAM};
 use windows::Win32::Media::Audio::{PlaySoundW, SND_ALIAS, SND_ASYNC, SND_NODEFAULT};
 use windows::Win32::UI::WindowsAndMessaging::{
-    FlashWindowEx, GetForegroundWindow, GetWindowRect, FLASHWINFO, FLASHW_TIMERNOFG, FLASHW_TRAY,
+    FlashWindowEx, GetAncestor, GetForegroundWindow, GetWindowRect, IsIconic, IsWindowVisible,
+    PostMessageW, FLASHWINFO, FLASHW_TIMERNOFG, FLASHW_TRAY, GA_ROOT, WM_PAINT,
 };
 
 impl Switches {
@@ -36,17 +37,21 @@ impl Switches {
                 let (window, page) = host.windows();
                 self.window.store(window, Ordering::Relaxed);
                 self.page.store(page, Ordering::Relaxed);
+                self.own.store(page, Ordering::Relaxed);
             }
             None => {
                 if self.window.load(Ordering::Relaxed) == 0 {
-                    self.window
-                        .store(hosted::standalone_window(), Ordering::Relaxed);
+                    let window = hosted::standalone_window();
+                    self.window.store(window, Ordering::Relaxed);
+                    self.own.store(window, Ordering::Relaxed);
                 }
             }
         }
     }
 }
 
+/// How often a hidden window is looked after.
+const ROUNDS: Duration = Duration::from_secs(1);
 /// The same friend asking again this soon says nothing new.
 const AGAIN_AFTER: Duration = Duration::from_secs(20);
 /// However many ask, no more than this many notifications in a minute.
@@ -59,8 +64,44 @@ pub struct Switches {
     pub sound: AtomicBool,
     /// SimpleClip's window when we are a page in it, otherwise ours.
     pub window: AtomicIsize,
+    /// The window we draw in, page or not. 0 until it is known.
+    pub own: AtomicIsize,
     /// Our page, when we are one.
     pub page: AtomicIsize,
+    /// Whether the window did its rounds since `keep_going` last looked.
+    pub drawn: AtomicBool,
+}
+
+impl Switches {
+    /// Nobody can see the window: it, or SimpleClip's around it, is hidden or
+    /// minimised.
+    pub fn unseen(&self) -> bool {
+        let own = self.own.load(Ordering::Relaxed);
+        own != 0
+            && unsafe {
+                !IsWindowVisible(handle(own)).as_bool()
+                    || IsIconic(GetAncestor(handle(own), GA_ROOT)).as_bool()
+            }
+    }
+}
+
+/// All the upkeep (closing the port after a while, renewing the router's rule,
+/// starting the next upload) is done where the window is drawn, and Windows
+/// doesn't draw one that is hidden or minimised. So a window that has not been
+/// drawn lately is asked to by hand.
+pub fn keep_going(switches: Arc<Switches>) {
+    std::thread::spawn(move || loop {
+        std::thread::sleep(ROUNDS);
+        if switches.drawn.swap(false, Ordering::Relaxed) {
+            continue;
+        }
+        let window = switches.own.load(Ordering::Relaxed);
+        if window != 0 {
+            unsafe {
+                let _ = PostMessageW(Some(handle(window)), WM_PAINT, WPARAM(0), LPARAM(0));
+            }
+        }
+    });
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
