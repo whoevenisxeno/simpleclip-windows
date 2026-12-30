@@ -7,7 +7,7 @@ pub enum Error {
     #[error("io error: {0}")]
     Io(#[from] std::io::Error),
 
-    #[error("config error: {0}")]
+    #[error("{0}")]
     Config(String),
 
     #[error("config file not found at {0}")]

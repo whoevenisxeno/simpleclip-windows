@@ -252,6 +252,9 @@ impl ScApp {
                 ToastKind::Ok,
             );
         }
+        if let Some(text) = sc_core::config::Config::take_notice(&config_io::path()) {
+            app.toast(text, ToastKind::Warn);
+        }
         app
     }
 
