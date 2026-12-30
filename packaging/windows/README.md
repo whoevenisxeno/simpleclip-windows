@@ -95,7 +95,7 @@ Deleting sends a clip to the Recycle Bin.
 
 ## Lower CPU use
 
-Settings > Quality > "Convert colours on the GPU" keeps the picture on the graphics
+Settings > Quality > "Record on the graphics card" keeps the picture on the graphics
 card (AMD and NVIDIA) instead of converting it on the CPU first. It falls back to the
 normal path by itself if the encoder doesn't accept it. On by default.
 
