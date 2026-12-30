@@ -216,5 +216,5 @@ now running a public service. Keep the server updated.
 ## Tests
 
 ```sh
-python -m unittest test_server
+python -m unittest test_server test_updater
 ```

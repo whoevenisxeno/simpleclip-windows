@@ -1,5 +1,30 @@
 # Clip sharing changelog
 
+## Unreleased
+
+### Changed
+- Joining someone new from your vault's "sharing now" list waits for you to confirm the safety code before anything is shared. People you already know reconnect as before.
+- The tunnel and the clip player wait for data instead of looking for it hundreds of times a second, so they use less processor.
+- Damaged settings or a damaged sharing key are kept next to the new file as `NAME.bad`, and the page says so. If the file can't be read for the moment, sharing doesn't start, instead of replacing it.
+
+### Fixed
+- An upload survives a lost connection. It keeps trying for a minute and a half and goes on from where it was, also with older vaults.
+- Sharing keeps working while SimpleClip is minimised or hidden: requests come in, the 2 hour limit counts and the vault still hears from you. A minimised SimpleClip no longer keeps a processor core busy on the Sharing page.
+- Two files with the same name that finish downloading together are both kept.
+- Turning sharing off and on again quickly no longer leaves the router port closed or left behind.
+- A file preview that failed to load is tried again when you open it again.
+- An encrypted PDF is no longer always called password protected. Many open without one.
+- Small grey text, coloured labels and file tiles can be read in every theme.
+
+### Vault server
+- `new-key` also takes away the web page password and ends every sign-in. Before, someone with a leaked key could keep a way in through the web page.
+- The proof that a machine is your vault is given only on the home network, never through a tunnel or proxy, so another machine can't pass it on to get your key.
+- A piece of an upload that is sent again after a lost connection is recognised instead of refused.
+- Copying a big clip no longer makes everyone else wait.
+- The nightly update puts the index back only from a complete backup.
+- The hourly tidy-up goes on when a file disappears while it runs, and a damaged preview is no longer made again and again.
+- The web page no longer tells people who can only watch to add clips to an empty folder.
+
 ## 2.13.0
 
 ### Added

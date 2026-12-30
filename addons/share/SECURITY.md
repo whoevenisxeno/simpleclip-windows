@@ -219,7 +219,8 @@ signed yet.
 In `%LOCALAPPDATA%\SimpleClip\data\share-data`: your sharing name, your sharing
 key and vault token (encrypted for your Windows account), the friends you have
 connected with and their last known addresses, your always-allowed and blocked
-friends, and settings. No account, no analytics, no telemetry.
+friends, and settings. A damaged file is kept beside the new one, with `.bad`
+added to its name. No account, no analytics, no telemetry.
 Malware or another person using your Windows account can still use these.
 
 ## Removing it
@@ -234,7 +235,8 @@ Firewall rule if one was made. For a server, see [vault/README.md](vault/README.
 
 ## If something goes wrong
 
-- Close the window: this closes the port and drops every connection.
+- Press **Turn off** on the Friends page: this closes the port and drops every
+  connection.
 - Leaked vault key: the owner runs `new-key NAME`. The old key, the web page
   password and every sign-in on the web page stop working at once. A clip made or
   changed with the old key stays. Lost trust: `remove-user NAME`.

@@ -90,7 +90,7 @@ to it.
 cd addons\share
 # set FFMPEG_DIR as for SimpleClip; Python and FFmpeg's bin must be on PATH
 cargo test
-cd vault; python -m unittest test_server
+cd vault; python -m unittest test_server test_updater
 powershell -ExecutionPolicy Bypass -File ..\package.ps1
 ```
 
