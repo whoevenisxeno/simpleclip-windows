@@ -66,7 +66,7 @@ pub fn victim_tint(planes: &Planes, you: &Word) -> Option<f32> {
             }
         }
     }
-    (count >= MIN_PIXELS).then(|| sum as f32 / count as f32)
+    (count >= MIN_PIXELS).then_some(sum as f32 / count as f32)
 }
 
 pub fn victim_side(planes: &Planes, you: &Word) -> Side {
