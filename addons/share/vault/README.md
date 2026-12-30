@@ -105,6 +105,9 @@ From your own computer (Git Bash works on Windows):
 With `--lan-ip` the vault also answers on that one home network address.
 Apps on the same network use it instead of the tunnel, which is many times
 faster. It only answers plain HTTP there, so use it on a network you trust.
+Before it sends its key there, an app checks that the machine really is your
+vault. The vault takes part in that check only on the home network, never through
+the tunnel.
 
 It runs as a systemd user service in `~/sc-vault`, without root.
 

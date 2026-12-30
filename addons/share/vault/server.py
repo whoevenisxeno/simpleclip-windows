@@ -1328,6 +1328,15 @@ class Handler(BaseHTTPRequestHandler):
                 pass
         return peer
 
+    def from_outside(self):
+        """Whether this came through a tunnel or proxy, or from the internet.
+        Only apps on the home network ask for the proof. If the tunnel answered
+        too, a machine posing as the vault there could fetch the right answer
+        and be sent the key. Cloudflare adds these headers itself, so a caller
+        can't leave them out."""
+        relayed = ("CF-Connecting-IP", "CF-Ray", "X-Forwarded-For", "X-Forwarded-Proto", "Forwarded", "Via")
+        return any(self.headers.get(name) for name in relayed) or ipaddress.ip_address(self.client_address[0]).is_global
+
     def has_unread_body(self):
         headers = getattr(self, "headers", None)
         if headers is None or self.consumed:
@@ -1580,6 +1589,8 @@ class Handler(BaseHTTPRequestHandler):
             url = urlsplit(self.path)
             if self.command == "GET" and url.path == "/v1/hello":
                 nonce = parse_qs(url.query).get("nonce", [""])[0]
+                if self.from_outside():
+                    raise Fail(404, "not found")
                 if not NONCE.match(nonce):
                     raise Fail(400, "bad nonce")
                 self.reply(200, {"proof": self.server.vault.proof(nonce)})

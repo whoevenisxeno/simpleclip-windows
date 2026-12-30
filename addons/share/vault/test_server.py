@@ -939,6 +939,13 @@ class VaultTest(unittest.TestCase):
             self.assertEqual(conn.getresponse().status, 400, bad)
             conn.close()
 
+    def test_the_proof_is_never_given_through_a_tunnel(self):
+        for name in ("CF-Connecting-IP", "CF-Ray", "X-Forwarded-For"):
+            got = self.raw(f"GET /v1/hello?nonce={'ab' * 16} HTTP/1.1\r\nHost: v\r\n"
+                           f"Connection: close\r\n{name}: 203.0.113.5\r\n\r\n")
+            self.assertTrue(got.startswith(b"HTTP/1.1 404"), got[:80])
+            self.assertNotIn(b"proof", got)
+
     def test_the_vault_id_survives_a_restart(self):
         first = self.call("ann", "GET", "/v1/info")[1]["id"]
         again = server.Vault(self.root)

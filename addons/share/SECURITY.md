@@ -119,6 +119,11 @@ or for any other damage.
   addresses (including the range VPNs such as Tailscale use). On an untrusted
   Wi-Fi, a private address is **not** safe: others can read your key and clips.
 - Never forward the vault port on a router. Use HTTPS or a VPN.
+- A vault may offer an address on your home network. Before the app sends its key
+  there, the machine has to prove it is your vault. The vault gives that proof only
+  on the home network, not through the tunnel, so another machine with the same
+  address somewhere else can't pass it on. It recognises a tunnel by the headers
+  Cloudflare and other proxies add. A proxy that adds none is not noticed.
 - If HTTPS is provided by a third party such as Cloudflare, it can see your
   traffic.
 - The vault limits file types, sizes, quotas, path names and wrong-key guesses.
