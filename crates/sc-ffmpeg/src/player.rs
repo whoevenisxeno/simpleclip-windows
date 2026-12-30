@@ -1,4 +1,4 @@
-use crate::{Error, Result};
+use crate::{err, Error, Result};
 use crossbeam_channel::{bounded, Receiver, SendTimeoutError, Sender};
 use ffmpeg_next as ff;
 use std::path::{Path, PathBuf};
@@ -13,10 +13,6 @@ pub struct VideoFrame {
     pub width: u32,
     pub height: u32,
     pub rgba: Vec<u8>,
-}
-
-fn err(e: ff::Error) -> Error {
-    Error::Ffmpeg(e.to_string())
 }
 
 fn send<T>(tx: &Sender<T>, mut item: T, stop: &AtomicBool) -> bool {

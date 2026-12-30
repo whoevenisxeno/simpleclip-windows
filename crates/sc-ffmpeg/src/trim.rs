@@ -1,4 +1,5 @@
-use crate::{Error, Result};
+use crate::mux::{finish_file, start_file, NO_MEMORY};
+use crate::{write_whole, Error, Result};
 use ffmpeg_next::ffi;
 use std::ffi::CString;
 use std::path::Path;
@@ -67,6 +68,10 @@ pub fn probe_duration(path: &Path) -> Result<f64> {
 }
 
 pub fn trim_copy(src: &Path, dst: &Path, start_secs: f64, end_secs: f64) -> Result<f64> {
+    write_whole(dst, |part| copy_range(src, part, start_secs, end_secs))
+}
+
+fn copy_range(src: &Path, dst: &Path, start_secs: f64, end_secs: f64) -> Result<f64> {
     if end_secs <= start_secs {
         return Err(Error::Ffmpeg("trim end must be after start".into()));
     }
@@ -102,13 +107,14 @@ pub fn trim_copy(src: &Path, dst: &Path, start_secs: f64, end_secs: f64) -> Resu
             let ost = ffi::avformat_new_stream(oc, ptr::null());
             if ost.is_null() {
                 return Err(Error::Av {
-                    code: -1,
+                    code: NO_MEMORY,
                     ctx: "avformat_new_stream",
                 });
             }
-            if ffi::avcodec_parameters_copy((*ost).codecpar, (*st).codecpar) < 0 {
+            let rc = ffi::avcodec_parameters_copy((*ost).codecpar, (*st).codecpar);
+            if rc < 0 {
                 return Err(Error::Av {
-                    code: -1,
+                    code: rc,
                     ctx: "avcodec_parameters_copy",
                 });
             }
@@ -121,26 +127,7 @@ pub fn trim_copy(src: &Path, dst: &Path, start_secs: f64, end_secs: f64) -> Resu
         }
         let video_in = video_in.ok_or_else(|| Error::Ffmpeg("no video stream".into()))?;
 
-        if ffi::avio_open(&mut (*oc).pb, dst_c.as_ptr(), ffi::AVIO_FLAG_WRITE) < 0 {
-            return Err(Error::Av {
-                code: -1,
-                ctx: "avio_open",
-            });
-        }
-        let mut opts: *mut ffi::AVDictionary = ptr::null_mut();
-        let (k, v) = (
-            CString::new("movflags").unwrap(),
-            CString::new("+faststart").unwrap(),
-        );
-        ffi::av_dict_set(&mut opts, k.as_ptr(), v.as_ptr(), 0);
-        let rc = ffi::avformat_write_header(oc, &mut opts);
-        ffi::av_dict_free(&mut opts);
-        if rc < 0 {
-            return Err(Error::Av {
-                code: rc,
-                ctx: "avformat_write_header",
-            });
-        }
+        start_file(oc, &dst_c)?;
 
         let start_us = (start_secs.max(0.0) * 1_000_000.0) as i64;
         let end_us = (end_secs * 1_000_000.0) as i64;
@@ -220,12 +207,7 @@ pub fn trim_copy(src: &Path, dst: &Path, start_secs: f64, end_secs: f64) -> Resu
         };
         ffi::av_packet_free(&mut pkt);
         result?;
-        if ffi::av_write_trailer(oc) < 0 {
-            return Err(Error::Av {
-                code: -1,
-                ctx: "av_write_trailer",
-            });
-        }
+        finish_file(oc)?;
         drop(out);
         Ok(last_us as f64 / 1_000_000.0)
     }
@@ -332,13 +314,14 @@ unsafe fn copy_stream(oc: *mut ffi::AVFormatContext, st: *mut ffi::AVStream) -> 
     let ost = ffi::avformat_new_stream(oc, ptr::null());
     if ost.is_null() {
         return Err(Error::Av {
-            code: -1,
+            code: NO_MEMORY,
             ctx: "avformat_new_stream",
         });
     }
-    if ffi::avcodec_parameters_copy((*ost).codecpar, (*st).codecpar) < 0 {
+    let rc = ffi::avcodec_parameters_copy((*ost).codecpar, (*st).codecpar);
+    if rc < 0 {
         return Err(Error::Av {
-            code: -1,
+            code: rc,
             ctx: "avcodec_parameters_copy",
         });
     }
@@ -352,6 +335,10 @@ unsafe fn copy_stream(oc: *mut ffi::AVFormatContext, st: *mut ffi::AVStream) -> 
 }
 
 pub fn with_sound_of(video: &Path, sound: &Path, dst: &Path) -> Result<()> {
+    write_whole(dst, |part| join(video, sound, part))
+}
+
+fn join(video: &Path, sound: &Path, dst: &Path) -> Result<()> {
     let pic = Input::open(video)?;
     let snd = Input::open(sound)?;
     let dst_c = cpath(dst)?;
@@ -382,26 +369,7 @@ pub fn with_sound_of(video: &Path, sound: &Path, dst: &Path) -> Result<()> {
             .map(|&i| start_secs(snd.0, i))
             .unwrap_or(0.0);
 
-        if ffi::avio_open(&mut (*oc).pb, dst_c.as_ptr(), ffi::AVIO_FLAG_WRITE) < 0 {
-            return Err(Error::Av {
-                code: -1,
-                ctx: "avio_open",
-            });
-        }
-        let mut opts: *mut ffi::AVDictionary = ptr::null_mut();
-        let (k, val) = (
-            CString::new("movflags").unwrap(),
-            CString::new("+faststart").unwrap(),
-        );
-        ffi::av_dict_set(&mut opts, k.as_ptr(), val.as_ptr(), 0);
-        let rc = ffi::avformat_write_header(oc, &mut opts);
-        ffi::av_dict_free(&mut opts);
-        if rc < 0 {
-            return Err(Error::Av {
-                code: rc,
-                ctx: "avformat_write_header",
-            });
-        }
+        start_file(oc, &dst_c)?;
 
         let mut feeds = [
             Feed {
@@ -435,12 +403,7 @@ pub fn with_sound_of(video: &Path, sound: &Path, dst: &Path) -> Result<()> {
             feeds[pick].next();
         }
         drop(feeds);
-        if ffi::av_write_trailer(oc) < 0 {
-            return Err(Error::Av {
-                code: -1,
-                ctx: "av_write_trailer",
-            });
-        }
+        finish_file(oc)?;
         drop(out);
     }
     Ok(())

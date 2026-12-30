@@ -1,6 +1,6 @@
 use crate::compress::{decode_audio_mix, source_fps};
 use crate::stretch::stretch;
-use crate::{AacEncoder, Encoder, Error, Mp4Muxer, Result};
+use crate::{err, AacEncoder, Encoder, Error, Mp4Muxer, Result};
 use ffmpeg_next as ff;
 use sc_core::audio::{AudioBuffer, AudioRole};
 use sc_core::edit::{orient, Overlay, Plan};
@@ -173,10 +173,6 @@ pub struct Rendered {
     pub bytes: u64,
     pub width: u32,
     pub height: u32,
-}
-
-fn err(e: ff::Error) -> Error {
-    Error::Ffmpeg(e.to_string())
 }
 
 fn shifted(mix: &[f32], secs: f64) -> std::borrow::Cow<'_, [f32]> {
@@ -498,6 +494,16 @@ pub fn render_painted(
     dst: &Path,
     plan: &Plan,
     progress: &Progress,
+    paint: Option<&mut Painter>,
+) -> Result<Rendered> {
+    crate::write_whole(dst, |part| render_to(src, part, plan, progress, paint))
+}
+
+fn render_to(
+    src: &Path,
+    dst: &Path,
+    plan: &Plan,
+    progress: &Progress,
     mut paint: Option<&mut Painter>,
 ) -> Result<Rendered> {
     crate::init()?;
@@ -683,13 +689,9 @@ pub fn render_painted(
         }
     }
     if let Some(e) = failure {
-        drop(sink);
-        let _ = std::fs::remove_file(dst);
         return Err(e);
     }
     if first_out.is_none() {
-        drop(sink);
-        let _ = std::fs::remove_file(dst);
         return Err(Error::Ffmpeg("nothing to save in that selection".into()));
     }
     sink.finish()?;
