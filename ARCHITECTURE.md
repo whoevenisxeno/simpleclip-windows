@@ -45,7 +45,8 @@ copies the packets it needs and writes the file while recording goes on.
 
 ## IPC
 
-The pipe is `simpleclip.sock`, or the name in `SC_SOCKET`. Every message carries a version, a
+The pipe is `simpleclip.sock`, or the name in `SC_SOCKET`. When another Windows user on the same PC
+already has it, the service takes `simpleclip-<user>.sock` (`ipc::socket_name` finds it). Every message carries a version, a
 number and a payload (`crates/sc-core/src/ipc.rs`). Older clients and add-ons keep working, so
 messages and fields are only added, never renamed or taken away.
 

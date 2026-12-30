@@ -9,6 +9,29 @@ use std::path::PathBuf;
 pub const IPC_VERSION: u32 = 1;
 
 pub const DEFAULT_SOCKET_NAME: &str = "simpleclip.sock";
+
+/// Used instead when someone else signed in to this PC already has that name.
+pub fn own_socket_name() -> String {
+    let user = std::env::var("USERNAME").unwrap_or_default();
+    format!("simpleclip-{}.sock", user.replace(['\\', '/'], "-"))
+}
+
+/// The pipe to talk to: the one named in `SC_SOCKET`, else this user's own if
+/// their service had to take one, else the usual one.
+pub fn socket_name() -> String {
+    if let Ok(name) = std::env::var("SC_SOCKET") {
+        return name;
+    }
+    let own = own_socket_name();
+    let taken = std::fs::read_dir(r"\\.\pipe\")
+        .is_ok_and(|pipes| pipes.flatten().any(|p| p.file_name() == own.as_str()));
+    if taken {
+        own
+    } else {
+        DEFAULT_SOCKET_NAME.to_string()
+    }
+}
+
 /// One message is one line. A longer one is refused instead of being read into
 /// memory without end.
 const MAX_LINE: u64 = 32 * 1024 * 1024;

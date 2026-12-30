@@ -115,7 +115,9 @@ least every 8 seconds or it disappears. The badge shows the first 8 characters.
 ### Other things you can use
 
 - **The service:** `sc.exe save`, `sc.exe screenshot`, `sc.exe status` and the
-  rest, or the named pipe `simpleclip.sock` with one JSON message per line.
+  rest, or the named pipe `simpleclip.sock` with one JSON message per line. If
+  the `SC_SOCKET` environment variable is set, that is the pipe's name instead:
+  a second person signed in to the same PC gets their own.
 - **New clips:** `saves.json` in the add-ons folder lists the latest saves.
 - **Tags on clips:** write a JSON file `{"path":"...","tag":"..."}` into the
   `clip-tags` folder beside the add-on folders.
