@@ -34,6 +34,15 @@ fn audio_plan(secs: f64, shift: f64) -> (f64, usize) {
     }
 }
 
+/// cpal keeps one COM object for the whole run, but COM unloads the code behind
+/// it when the thread that made it ends. The next use then crashed.
+fn keep_com() {
+    static KEEP: std::sync::Once = std::sync::Once::new();
+    KEEP.call_once(|| {
+        let _ = unsafe { windows::Win32::System::Com::CoIncrementMTAUsage() };
+    });
+}
+
 struct Track {
     rx: Receiver<Vec<f32>>,
     buf: Vec<f32>,
@@ -417,6 +426,7 @@ impl Player {
         let speed = Speed::new(self.rate);
         if tracks > 0 {
             if self.out.is_none() {
+                keep_com();
                 self.out = OutputStream::try_default().ok();
             }
             if let Some((_, handle)) = &self.out {
@@ -676,6 +686,20 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("clip.mp4");
         make_clip(&path, secs, 320, 180, false).then_some(path)
+    }
+
+    /// On a PC with no sound device nothing else keeps COM going in between.
+    #[test]
+    fn the_sound_device_outlives_the_thread_that_first_asked_for_it() {
+        use rodio::cpal::traits::HostTrait;
+        for _ in 0..2 {
+            std::thread::spawn(|| {
+                keep_com();
+                let _ = rodio::cpal::default_host().default_output_device();
+            })
+            .join()
+            .unwrap();
+        }
     }
 
     fn play_for(p: &mut Player, ctx: &egui::Context, secs: f64) {
