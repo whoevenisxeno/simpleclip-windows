@@ -1719,8 +1719,10 @@ impl VaultState {
 /// A small coloured label, such as "Runs code".
 fn tag(ui: &mut egui::Ui, text: &str, color: egui::Color32) {
     let p = pal_ui(ui);
+    let fill = theme::mix(p.card, color, 0.18);
+    let color = theme::readable(color, p.text, &[fill]);
     egui::Frame::none()
-        .fill(theme::mix(p.card, color, 0.18))
+        .fill(fill)
         .rounding(egui::Rounding::same(99.0))
         .inner_margin(egui::Margin::symmetric(8.0, 1.0))
         .show(ui, |ui| {
@@ -1847,7 +1849,7 @@ fn peek_panel(ui: &mut egui::Ui, key: &str, looks: Option<&mut Looks>) {
                         ui.label(
                             RichText::new(format!("\u{26A0}  {text}"))
                                 .size(12.5)
-                                .color(p.orange),
+                                .color(theme::readable(p.orange, p.text, &[p.bg])),
                         );
                     }
                     Block::Note(text) => small(ui, text),
@@ -2622,7 +2624,11 @@ fn places(app: &mut App, ui: &mut egui::Ui, ctx: &egui::Context) {
             "Shared"
         };
         let crumb = |ui: &mut egui::Ui, text: &str, last: bool| {
-            let color = if last { p.text } else { p.accent };
+            let color = if last {
+                p.text
+            } else {
+                theme::readable(p.accent, p.text, &[p.bg])
+            };
             ui.add(
                 egui::Label::new(
                     RichText::new(text)

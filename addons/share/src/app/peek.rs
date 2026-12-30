@@ -138,8 +138,8 @@ pub fn tile(ui: &egui::Ui, rect: Rect, name: &str) {
     let kind = Kind::of(name);
     let color = kind.color(&p);
     let round = Rounding::same(8.0);
-    ui.painter()
-        .rect_filled(rect, round, mix(p.card_hi, color, 0.16));
+    let fill = mix(p.card_hi, color, 0.16);
+    ui.painter().rect_filled(rect, round, fill);
     ui.painter()
         .rect_stroke(rect, round, Stroke::new(1.0_f32, mix(p.card, color, 0.40)));
     let tall = rect.height() > 70.0;
@@ -158,7 +158,7 @@ pub fn tile(ui: &egui::Ui, rect: Rect, name: &str) {
         Align2::CENTER_CENTER,
         ending(name),
         FontId::new(size, theme::semibold()),
-        color,
+        theme::readable(color, p.text, &[fill]),
     );
     if rect.height() > 44.0 {
         ui.painter().text(
@@ -166,7 +166,7 @@ pub fn tile(ui: &egui::Ui, rect: Rect, name: &str) {
             Align2::CENTER_CENTER,
             kind.label(),
             FontId::proportional(11.0),
-            p.text_2,
+            theme::readable(p.text_2, p.text, &[fill]),
         );
     }
 }

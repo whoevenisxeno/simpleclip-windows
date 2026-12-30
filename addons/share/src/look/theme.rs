@@ -258,6 +258,18 @@ pub fn card_shadow(p: &Palette) -> egui::Shadow {
     }
 }
 
+/// `color`, moved towards `text` until small words in it read on all of `on`.
+pub fn readable(color: Color32, text: Color32, on: &[Color32]) -> Color32 {
+    let rgb = |c: Color32| [c.r(), c.g(), c.b()];
+    (0..=20)
+        .map(|n| mix(color, text, n as f32 * 0.05))
+        .find(|c| {
+            on.iter()
+                .all(|bg| sc_core::logo::contrast(rgb(*c), rgb(*bg)) >= 4.5)
+        })
+        .unwrap_or(text)
+}
+
 /// White where it reaches 4.5:1 on the accent, black otherwise.
 pub fn on_accent(p: &Palette) -> Color32 {
     let a = [p.accent.r(), p.accent.g(), p.accent.b()];

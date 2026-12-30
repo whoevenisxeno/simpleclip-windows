@@ -335,7 +335,7 @@ fn hosting_card(app: &mut App, ui: &mut egui::Ui, ctx: &egui::Context) {
                             app.copied = Some(std::time::Instant::now());
                         }
                         if app.copied.is_some_and(|t| t.elapsed().as_secs() < 4) {
-                            ui.label(RichText::new("Copied").color(p.green));
+                            ui.label(RichText::new("Copied").color(theme::readable(p.green, p.text, &[p.card])));
                         }
                     });
                     let short: String = code.chars().take(56).collect();

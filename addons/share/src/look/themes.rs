@@ -262,6 +262,16 @@ pub fn parse_hex(hex: &str) -> Option<Color32> {
     Some(Color32::from_rgb((n >> 16) as u8, (n >> 8) as u8, n as u8))
 }
 
+/// The theme with its two greys strong enough for small words.
+fn readable(p: Palette) -> Palette {
+    let on = [p.bg, p.sidebar, p.card, p.card_hi];
+    Palette {
+        text_2: theme::readable(p.text_2, p.text, &on),
+        text_3: theme::readable(p.text_3, p.text, &on),
+        ..p
+    }
+}
+
 pub fn set_theme(ctx: &egui::Context, id: &str, accent: Option<&str>) {
     let def = THEMES.iter().find(|t| t.id == id).unwrap_or(&THEMES[0]);
     let accent = accent.and_then(parse_hex);
@@ -285,7 +295,8 @@ pub fn set_theme(ctx: &egui::Context, id: &str, accent: Option<&str>) {
             });
             ctx.set_theme(egui::ThemePreference::System);
         }
-        Some(mut p) => {
+        Some(p) => {
+            let mut p = readable(p);
             if let Some(a) = accent {
                 p.accent = a;
             }
@@ -303,4 +314,35 @@ pub fn set_theme(ctx: &egui::Context, id: &str, accent: Option<&str>) {
         }
     }
     ctx.request_repaint();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn small_words_can_be_read_in_every_theme() {
+        let rgb = |c: Color32| [c.r(), c.g(), c.b()];
+        for def in THEMES {
+            let ctx = egui::Context::default();
+            set_theme(&ctx, def.id, None);
+            let shown = match def.pal {
+                Some(_) => vec![theme::pal(&ctx)],
+                None => vec![DARK, LIGHT],
+            };
+            for p in shown {
+                for bg in [p.bg, p.sidebar, p.card, p.card_hi] {
+                    for ink in [p.text, p.text_2, p.text_3] {
+                        let c = sc_core::logo::contrast(rgb(ink), rgb(bg));
+                        assert!(c >= 4.5, "{} {ink:?} on {bg:?}: {c:.2}", def.name);
+                    }
+                }
+                for color in [p.accent, p.green, p.red, p.orange] {
+                    let bg = theme::mix(p.card, color, 0.18);
+                    let ink = theme::readable(color, p.text, &[bg]);
+                    assert!(sc_core::logo::contrast(rgb(ink), rgb(bg)) >= 4.5);
+                }
+            }
+        }
+    }
 }
