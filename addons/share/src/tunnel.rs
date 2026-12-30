@@ -189,9 +189,49 @@ fn would_block(e: &std::io::Error) -> bool {
     )
 }
 
+/// How long a quiet connection takes to notice it should stop.
+const LOOK_UP: Duration = Duration::from_millis(250);
+
+/// Sleeps until one of these sockets can be read or written as asked, or for
+/// `LOOK_UP`.
+fn wait_for(sockets: [(&TcpStream, bool, bool); 2]) {
+    use std::os::windows::io::AsRawSocket;
+    use windows::Win32::Networking::WinSock::{
+        WSAPoll, POLLIN, POLLOUT, SOCKET, WSAPOLLFD, WSAPOLL_EVENT_FLAGS,
+    };
+    let mut asked: Vec<WSAPOLLFD> = sockets
+        .into_iter()
+        .filter(|(_, read, write)| *read || *write)
+        .map(|(socket, read, write)| {
+            let mut events = WSAPOLL_EVENT_FLAGS(0);
+            if read {
+                events |= POLLIN;
+            }
+            if write {
+                events |= POLLOUT;
+            }
+            WSAPOLLFD {
+                fd: SOCKET(socket.as_raw_socket() as usize),
+                events,
+                revents: WSAPOLL_EVENT_FLAGS(0),
+            }
+        })
+        .collect();
+    let count = asked.len() as u32;
+    if count == 0 || unsafe { WSAPoll(asked.as_mut_ptr(), count, LOOK_UP.as_millis() as i32) } < 0 {
+        std::thread::sleep(Duration::from_millis(3));
+    }
+}
+
 /// Moves bytes both ways until either side ends. Both sockets must already be
-/// non-blocking. Nothing is read faster than the other side takes it.
-fn pump<S: Read + Write>(mut web: WebSocket<S>, mut local: TcpStream, stop: &AtomicBool) {
+/// non-blocking. `line` is the socket under `web`. Nothing is read faster than
+/// the other side takes it.
+fn pump<S: Read + Write>(
+    mut web: WebSocket<S>,
+    line: &TcpStream,
+    mut local: TcpStream,
+    stop: &AtomicBool,
+) {
     let mut buf = vec![0u8; BLOCK];
     // Bytes from the web side still waiting to go into the local socket.
     let mut held: Vec<u8> = Vec::new();
@@ -245,7 +285,10 @@ fn pump<S: Read + Write>(mut web: WebSocket<S>, mut local: TcpStream, stop: &Ato
             }
         }
         if !moved {
-            std::thread::sleep(Duration::from_millis(3));
+            wait_for([
+                (line, held.is_empty(), unsent),
+                (&local, !unsent, !held.is_empty()),
+            ]);
         }
     }
     let _ = web.close(None);
@@ -292,12 +335,13 @@ pub fn host_bridge(sharing_port: u16, stop: Arc<AtomicBool>) -> Result<u16, Stri
                 let Ok(local) = TcpStream::connect((Ipv4Addr::LOCALHOST, sharing_port)) else {
                     return;
                 };
-                if web.get_ref().set_nonblocking(true).is_err()
-                    || local.set_nonblocking(true).is_err()
-                {
+                let Ok(line) = web.get_ref().try_clone() else {
+                    return;
+                };
+                if line.set_nonblocking(true).is_err() || local.set_nonblocking(true).is_err() {
                     return;
                 }
-                pump(web, local, &stop);
+                pump(web, &line, local, &stop);
             });
         }
     });
@@ -367,7 +411,7 @@ pub fn dial(host: &str) -> Result<u16, String> {
             return;
         };
         if socket.set_nonblocking(true).is_ok() && local.set_nonblocking(true).is_ok() {
-            pump(web, local, &AtomicBool::new(false));
+            pump(web, &socket, local, &AtomicBool::new(false));
         }
     });
     Ok(port)
@@ -540,8 +584,11 @@ mod tests {
             "too slow: {:?}",
             start.elapsed()
         );
+        // A quiet connection still ends when sharing does.
         stop.store(true, Ordering::SeqCst);
-        let _ = web.close(None);
+        let end = Instant::now();
+        while web.read().is_ok() {}
+        assert!(end.elapsed() < Duration::from_secs(5), "it did not stop");
         echo.join().unwrap();
     }
 }
