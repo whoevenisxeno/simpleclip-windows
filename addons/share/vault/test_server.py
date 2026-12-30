@@ -762,6 +762,36 @@ class VaultTest(unittest.TestCase):
         self.upload("ann", "mine", "secret.mp4")
         self.assertEqual(self.ranged("bob", "bytes=0-9", "mine/secret.mp4")[0], 404)
 
+    def test_a_preview_that_cannot_be_made_smaller_is_not_tried_again(self):
+        calls = []
+        self.vault.ffmpeg = "ffmpeg"
+        self.vault.run_ffmpeg = lambda *a, **k: calls.append(a) or b""
+        (self.vault.thumbs / "broken").write_bytes(b"\x89PNG\r\n\x1a\nnot really")
+        self.config(web_page=True)
+        for _ in range(3):
+            self.vault.make_missing_previews()
+        self.assertEqual(len(calls), 1)
+
+    def test_cleaning_up_survives_files_that_vanish_meanwhile(self):
+        (self.vault.thumbs / "a.tmp").write_bytes(b"x")
+        bin_dir = self.vault.trash / "1-abcd"
+        bin_dir.mkdir()
+        (bin_dir / "a.mp4").write_bytes(CLIP)
+        stat, seen = Path.stat, []
+
+        def gone(path, **options):
+            if path.name in ("a.tmp", "a.mp4"):
+                seen.append(path.name)
+                raise FileNotFoundError(path)
+            return stat(path, **options)
+
+        Path.stat = gone
+        try:
+            self.vault.clean()
+        finally:
+            Path.stat = stat
+        self.assertIn("a.tmp", seen)
+
     def test_the_server_makes_a_missing_preview_once(self):
         self.upload("ann", "shared", "a.mp4")
         png = b"\x89PNG\r\n\x1a\nmade here"

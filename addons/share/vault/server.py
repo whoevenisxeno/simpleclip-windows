@@ -428,6 +428,7 @@ class Vault:
         self.ffmpeg = shutil.which("ffmpeg") if self.config["make_previews"] else None
         self.cut_off = cut_off_prefix() if self.ffmpeg else []
         self.no_preview = set()
+        self.no_small = set()
         self.preview_turn = threading.Lock()
         # Each password check takes 16 MB, so only one runs at a time.
         self.password_turn = threading.Lock()
@@ -889,7 +890,7 @@ class Vault:
         target = self.small / sha
         if target.is_file():
             return True
-        if not self.ffmpeg:
+        if not self.ffmpeg or sha in self.no_small:
             return False
         source = self.thumbs / sha
         with self.preview_turn:
@@ -901,6 +902,7 @@ class Vault:
             except OSError:
                 return False
             if not data or not data.startswith(b"\xff\xd8\xff") or len(data) > MAX_THUMB:
+                self.no_small.add(sha)
                 return False
             temp = self.small / f"{secrets.token_hex(8)}.tmp"
             temp.write_bytes(data)
@@ -983,20 +985,24 @@ class Vault:
                     self.drop_upload(key)
             wanted = {r[0] for r in self.db.execute("SELECT sha256 FROM items WHERE is_dir = 0")}
             for thumb in (*self.thumbs.iterdir(), *self.small.iterdir()):
-                # Kept a while, so a clip restored from the trash still has one.
-                if thumb.name not in wanted and now - thumb.stat().st_mtime > self.config["trash_days"] * 86400:
-                    thumb.unlink(missing_ok=True)
+                # The preview maker and `empty-trash` don't wait for this lock,
+                # so anything may be gone by the time it is looked at.
+                with contextlib.suppress(FileNotFoundError):
+                    # Kept a while, so a clip restored from the trash still has one.
+                    if thumb.name not in wanted and now - thumb.stat().st_mtime > self.config["trash_days"] * 86400:
+                        thumb.unlink()
             bins = []
             for entry in self.trash.iterdir():
                 stamp = entry.name.split("-")[0]
                 if not entry.is_dir() or not stamp.isdigit():
                     continue
-                size = sum(f.stat().st_size for f in entry.rglob("*") if f.is_file())
-                bins.append((int(stamp), entry.name, entry, size))
-            bins.sort(key=lambda b: (b[2].stat().st_mtime_ns, b[1]))
-            total = sum(b[3] for b in bins)
+                with contextlib.suppress(FileNotFoundError):
+                    size = sum(f.stat().st_size for f in entry.rglob("*") if f.is_file())
+                    bins.append((entry.stat().st_mtime_ns, entry.name, int(stamp), entry, size))
+            bins.sort()
+            total = sum(b[4] for b in bins)
             cap = self.config["quota_gb"] * GB / 10
-            for at, (stamp, _, entry, size) in enumerate(bins):
+            for at, (_, _, stamp, entry, size) in enumerate(bins):
                 # The latest deletion survives the size cap, so a mistake can be undone.
                 over = total > cap and at < len(bins) - 1
                 if now - stamp > self.config["trash_days"] * 86400 or over:
@@ -2883,7 +2889,10 @@ def cmd_serve(args):
     def sweep():
         while True:
             time.sleep(3600)
-            vault.clean()
+            try:
+                vault.clean()
+            except Exception as error:  # one bad hour must not end the worker
+                print(f"cleanup error: {error!r}", file=sys.stderr, flush=True)
 
     def previews():
         # Fills in clips that arrived without a preview, now and from now on.
