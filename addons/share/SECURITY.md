@@ -46,8 +46,9 @@ or for any other damage.
   people you don't know well. The code holds your network or tunnel address. The
   server keeps it in memory only, for 90 seconds after it was last repeated, and
   does not log it. You still approve anyone not on your Always allow list. The
-  vault's owner can see it, and a dishonest owner could list a false code: after
-  connecting to someone new this way, compare the safety code.
+  vault's owner can see it, and a dishonest owner could list a false code. So when
+  you join someone new this way, nothing is shared until you confirm that the
+  safety codes match.
 - Notifications show the other person's name, which they typed themselves, on
   your screen, and it may appear on a stream or screen share. Anyone with your
   invite code can cause one. They are limited to a few a minute, and you can

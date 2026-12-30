@@ -341,8 +341,11 @@ impl App {
                     incoming,
                 } => {
                     self.connecting = None;
+                    if !incoming {
+                        self.again.trying = None;
+                    }
                     self.note(true, format!("Connected to {}", peer.name));
-                    // By address, they are remembered once the codes match.
+                    // Otherwise they are remembered once the codes match.
                     if verified {
                         self.remember_friend(&peer, incoming);
                     }

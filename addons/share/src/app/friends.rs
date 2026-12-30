@@ -468,11 +468,11 @@ fn connect(app: &mut App) {
         match code.tunnel {
             Some(host) => {
                 app.connecting = Some("Connecting through their Cloudflare tunnel\u{2026}".into());
-                app.node.connect_through(direct, host, code.key);
+                app.node.connect_through(direct, host, code.key, true);
             }
             None => {
                 app.connecting = Some("Connecting\u{2026}".into());
-                app.node.connect(direct, Some(code.key));
+                app.node.connect(direct, Some(code.key), true);
             }
         }
     } else {

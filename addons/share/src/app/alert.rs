@@ -295,7 +295,7 @@ mod tests {
         });
         let port = host.open(std::net::Ipv4Addr::LOCALHOST, 0).unwrap();
         let (guest, _guest_events) = Node::new(crate::wire::generate_keys(), policy("Vin"), || {});
-        guest.connect(vec![([127, 0, 0, 1], port).into()], None);
+        guest.connect(vec![([127, 0, 0, 1], port).into()], None, false);
         let (title, line) = popups
             .recv_timeout(Duration::from_secs(15))
             .expect("no popup was asked for");

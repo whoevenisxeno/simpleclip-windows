@@ -291,7 +291,7 @@ fn question(app: &mut App, ctx: &egui::Context) {
                     app.connecting = Some("Connecting\u{2026}".into());
                     app.again.trying = None;
                     app.again.dialing = Some(crate::known::Reach::typed(addrs));
-                    app.node.connect(addrs.clone(), None);
+                    app.node.connect(addrs.clone(), None, false);
                     app.target.clear();
                     keep = false;
                 }

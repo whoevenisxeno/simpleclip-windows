@@ -58,10 +58,15 @@ struct Pair {
 
 /// `pinned` is the invite code path, false is typing an address by hand.
 fn pair(dir: &Path, pinned: bool) -> Pair {
+    pair_by(dir, pinned, pinned)
+}
+
+/// Pinned but not settled is joining someone new from the vault's list.
+fn pair_by(dir: &Path, pinned: bool, settled: bool) -> Pair {
     let (host, host_rx) = node("Host", dir.join("host-in"));
     let (guest, guest_rx) = node("Guest", dir.join("guest-in"));
     let port = host.open(Ipv4Addr::LOCALHOST, 0).unwrap();
-    guest.connect(local(port), pinned.then(|| host.public_key()));
+    guest.connect(local(port), pinned.then(|| host.public_key()), settled);
     let asked = wait(&host_rx, |e| match e {
         Event::Request { peer } => Some(peer),
         _ => None,
@@ -77,7 +82,7 @@ fn pair(dir: &Path, pinned: bool) -> Pair {
         Event::Connected { peer, verified, .. } => Some((peer.session, verified)),
         _ => None,
     });
-    assert_eq!(verified, pinned);
+    assert_eq!(verified, settled);
     wait(&host_rx, |e| {
         matches!(e, Event::Connected { .. }).then_some(())
     });
@@ -194,8 +199,14 @@ fn only_clips_can_go_on_the_share_list() {
 
 #[test]
 fn nothing_moves_before_the_safety_codes_are_confirmed() {
+    for pinned in [false, true] {
+        nothing_moves_yet(pinned);
+    }
+}
+
+fn nothing_moves_yet(pinned: bool) {
     let dir = temp("unverified");
-    let p = pair(&dir, false);
+    let p = pair_by(&dir, pinned, false);
     let file = clip(&dir, "mine.mp4", 100);
     p.guest.set_shares(std::slice::from_ref(&file));
     assert!(p.guest.offer(p.guest_session, &file).is_err());
@@ -219,7 +230,7 @@ fn saying_no_keeps_them_out() {
     let (host, host_rx) = node("Host", dir.join("a"));
     let (guest, guest_rx) = node("Guest", dir.join("b"));
     let port = host.open(Ipv4Addr::LOCALHOST, 0).unwrap();
-    guest.connect(local(port), Some(host.public_key()));
+    guest.connect(local(port), Some(host.public_key()), true);
     let peer = wait(&host_rx, |e| match e {
         Event::Request { peer } => Some(peer),
         _ => None,
@@ -233,7 +244,7 @@ fn saying_no_keeps_them_out() {
 
     // Knocking again straight away, even as someone new, asks nothing.
     let (again, again_rx) = node("Guest again", dir.join("c"));
-    again.connect(local(port), Some(host.public_key()));
+    again.connect(local(port), Some(host.public_key()), true);
     wait(&again_rx, |e| {
         matches!(e, Event::ConnectFailed(_)).then_some(())
     });
@@ -249,7 +260,7 @@ fn a_wrong_pinned_key_is_refused_before_anyone_is_asked() {
     let (host, host_rx) = node("Host", dir.join("a"));
     let (guest, guest_rx) = node("Guest", dir.join("b"));
     let port = host.open(Ipv4Addr::LOCALHOST, 0).unwrap();
-    guest.connect(local(port), Some([9; 32]));
+    guest.connect(local(port), Some([9; 32]), true);
     wait(&guest_rx, |e| {
         matches!(e, Event::ConnectFailed(_)).then_some(())
     });

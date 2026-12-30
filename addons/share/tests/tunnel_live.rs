@@ -53,7 +53,7 @@ fn a_clip_crosses_a_real_quick_tunnel_both_ways() {
     println!("tunnel ready in {:.1?}", t.elapsed());
 
     // One press of Join, straight away: the retries are the app's job.
-    guest.connect_through(Vec::new(), link.host.clone(), host.public_key());
+    guest.connect_through(Vec::new(), link.host.clone(), host.public_key(), true);
     let t = Instant::now();
     let asked = wait(&host_rx, 90, |e| match e {
         Event::Request { peer } => Some(peer),

@@ -129,9 +129,6 @@ impl App {
                 Reach::came_from(&peer.addr)
             }
         };
-        if !incoming {
-            self.again.trying = None;
-        }
         let key = safe::hex(&peer.key);
         known::remember(&mut self.settings.known, &key, &peer.name, reach, now());
         self.store();
@@ -172,18 +169,22 @@ impl App {
         ctx.request_repaint_after(ASK_EVERY);
     }
 
-    /// Connects to a computer known by its key.
+    /// Connects to a computer known by its key. A key only the vault gave us
+    /// still has to be compared with the friend.
     fn dial(&mut self, name: &str, direct: Vec<SocketAddr>, tunnel: Option<String>, key: [u8; 32]) {
+        let hex = safe::hex(&key);
+        let known = self.settings.known.iter().any(|f| f.key == hex);
         self.again.trying = Some(name.to_string());
         self.again.dialing = Some(Reach {
             addrs: Reach::typed(&direct).addrs,
             tunnel: tunnel.clone(),
             dialled: true,
         });
-        self.connecting = Some(format!("Reconnecting to {name}\u{2026}"));
+        let verb = if known { "Reconnecting" } else { "Connecting" };
+        self.connecting = Some(format!("{verb} to {name}\u{2026}"));
         match tunnel {
-            Some(host) => self.node.connect_through(direct, host, key),
-            None => self.node.connect(direct, Some(key)),
+            Some(host) => self.node.connect_through(direct, host, key, known),
+            None => self.node.connect(direct, Some(key), known),
         }
     }
 
