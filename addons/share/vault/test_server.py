@@ -51,7 +51,13 @@ class VaultTest(unittest.TestCase):
         path.write_text(json.dumps({**json.loads(path.read_text()), **changes}))
 
     def add(self, name, role):
-        key = self.run_cli("add-user", name, "--role", role).strip().splitlines()[-1]
+        return self.token_in(self.run_cli("add-user", name, "--role", role))
+
+    def vault_key(self, name):
+        return self.token_in(self.run_cli("new-key", name))
+
+    def token_in(self, said):
+        key = next(line for line in said.splitlines() if line.startswith("SCV1-"))
         raw = key.removeprefix("SCV1-")
         return json.loads(server.base64.urlsafe_b64decode(raw + "=" * (-len(raw) % 4)))["t"]
 
@@ -257,6 +263,14 @@ class VaultTest(unittest.TestCase):
         by_key = self.sign_in("ann").split(";")[0]
         self.set_password("ann", "another one")
         self.assertEqual([works(cookie), works(by_key)], [False, True])
+        cookie = enter("ann", "another one")[1]
+        # A stolen key could have been used to set the password, so a new key ends both.
+        self.assertIn("password", self.run_cli("new-key", "ann"))
+        self.assertEqual([works(cookie), works(by_key), enter("ann", "another one")[0]], [False, False, 401])
+        self.assertNotIn("password", self.vault.users()[0])
+        self.keys["ann"] = self.vault_key("ann")
+        by_key = self.sign_in("ann").split(";")[0]
+        self.set_password("ann", "another one")
         cookie = enter("ann", "another one")[1]
         self.set_password("ann", "", "--remove")
         self.assertEqual([works(cookie), works(by_key), enter("ann", "another one")[0]], [False, True, 401])

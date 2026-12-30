@@ -229,7 +229,9 @@ Firewall rule if one was made. For a server, see [vault/README.md](vault/README.
 ## If something goes wrong
 
 - Close the window: this closes the port and drops every connection.
-- Leaked vault key: the owner runs `new-key NAME`. Lost trust: `remove-user NAME`.
+- Leaked vault key: the owner runs `new-key NAME`. The old key, the web page
+  password and every sign-in on the web page stop working at once. A clip made or
+  changed with the old key stays. Lost trust: `remove-user NAME`.
 - Check your router's port forwarding list for "SimpleClip sharing".
 - Report a security problem privately to the maintainer through GitHub's
   private vulnerability reporting, not in a public issue.

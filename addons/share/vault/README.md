@@ -57,9 +57,9 @@ $V set-password alex --remove   # only the key works again
 
 No restart is needed. A copied link opens only for someone with a key.
 "Stay signed in" lasts 30 days, otherwise 12 hours or until the browser closes.
-`remove-user` ends all of that person's sign-ins at once, `new-key` those made
-with the key and `set-password` those made with the password. If you no longer
-trust someone's password, change or remove it too: a new key leaves it alone.
+`remove-user` ends all of that person's sign-ins at once, and
+`set-password` those made with the password. `new-key` ends every sign-in and
+takes the password away, since whoever had the old key could have set it.
 A password works on the web page only. The app needs the key.
 
 On a phone it can be added to the home screen. Swipe a clip sideways for the
@@ -143,7 +143,7 @@ Clip sharing, the friend opens **Vault**, pastes it and agrees to the notice.
 
 ```sh
 $V status            # space used per person
-$V new-key alex      # lost or leaked key: the old one stops working at once
+$V new-key alex      # lost or leaked key: it, the web password and sign-ins stop at once
 $V remove-user alex  # shut someone out at once (their files stay)
 $V set-quota 200     # then: systemctl --user restart sc-vault
 $V empty-trash

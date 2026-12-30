@@ -2671,8 +2671,12 @@ def cmd_new_key(args):
         if user["name"] == args.name:
             token = secrets.token_urlsafe(32)
             user["token_sha256"] = token_hash(token)
+            # Whoever had the old key could have set a password with it.
+            had_password = user.pop("password", None)
             save_users(vault, users)
             hand_out(vault, args, args.name, token)
+            if had_password:
+                print(f"\nTheir web page password is gone too. They can set a new one, or use set-password {args.name}.")
             return
     raise SystemExit("No such user.")
 
