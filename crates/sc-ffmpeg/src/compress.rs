@@ -1,4 +1,4 @@
-use crate::{AacEncoder, Encoder, Error, Mp4Muxer, Result};
+use crate::{err, AacEncoder, Encoder, Error, Mp4Muxer, Result};
 use ffmpeg_next as ff;
 use sc_core::audio::{AudioBuffer, AudioRole};
 use sc_core::compress::CompressOptions;
@@ -40,10 +40,6 @@ pub struct CompressPlan {
     pub fps: u32,
     pub video_kbps: u32,
     pub audio_kbps: u32,
-}
-
-fn err(e: ff::Error) -> Error {
-    Error::Ffmpeg(e.to_string())
 }
 
 /// The rate a clip was recorded at. The average is no use: a still screen holds
@@ -116,9 +112,7 @@ pub fn source_facts(path: &Path) -> Result<Source> {
         fps: source_fps(path)?,
         secs: info.duration,
         has_audio: info.audio_streams > 0,
-        bytes: std::fs::metadata(path)
-            .map_err(|e| Error::Ffmpeg(e.to_string()))?
-            .len(),
+        bytes: std::fs::metadata(path).map_err(Error::Io)?.len(),
     })
 }
 
@@ -456,6 +450,15 @@ pub fn compress_watched(
     opts: &CompressOptions,
     step: &mut dyn FnMut(f32) -> bool,
 ) -> Result<Compressed> {
+    crate::write_whole(dst, |part| compress_to(src, part, opts, step))
+}
+
+fn compress_to(
+    src: &Path,
+    dst: &Path,
+    opts: &CompressOptions,
+    step: &mut dyn FnMut(f32) -> bool,
+) -> Result<Compressed> {
     crate::init()?;
     opts.validate().map_err(Error::Ffmpeg)?;
     let facts = source_facts(src)?;
@@ -485,9 +488,8 @@ pub fn compress_watched(
 
     for _ in 0..3 {
         let (w, h) = pick_size(facts.width, facts.height, fps, video_kbps, opts.max_height);
-        let _ = std::fs::remove_file(dst);
         let secs = facts.secs.max(0.5);
-        let done = encode_once(
+        encode_once(
             src,
             dst,
             (w, h),
@@ -496,14 +498,8 @@ pub fn compress_watched(
             video_kbps as u32,
             &audio,
             &mut |at| step((at / secs).clamp(0.0, 1.0) as f32),
-        );
-        if let Err(e) = done {
-            let _ = std::fs::remove_file(dst);
-            return Err(e);
-        }
-        let got = std::fs::metadata(dst)
-            .map_err(|e| Error::Ffmpeg(e.to_string()))?
-            .len();
+        )?;
+        let got = std::fs::metadata(dst).map_err(Error::Io)?.len();
         if got <= target_bytes {
             return Ok(Compressed {
                 bytes: got,
@@ -515,7 +511,6 @@ pub fn compress_watched(
         }
         video_kbps = (video_kbps * target_bytes as f64 / got as f64 * 0.95).max(80.0);
     }
-    let _ = std::fs::remove_file(dst);
     Err(Error::Ffmpeg(
         "couldn't get this clip under that size; try a larger limit".into(),
     ))

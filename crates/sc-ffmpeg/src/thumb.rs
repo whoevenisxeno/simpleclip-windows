@@ -1,10 +1,6 @@
-use crate::{Error, Result};
+use crate::{err, Error, Result};
 use ffmpeg_next as ff;
 use std::path::Path;
-
-fn err(e: ff::Error) -> Error {
-    Error::Ffmpeg(e.to_string())
-}
 
 pub fn thumbnail(path: &Path, max_width: u32) -> Result<(u32, u32, Vec<u8>)> {
     match decode(path, max_width, Target::Quarter) {

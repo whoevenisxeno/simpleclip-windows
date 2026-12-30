@@ -1,14 +1,96 @@
 use crate::encoder::CodecParams;
-use crate::{Error, Result};
+use crate::{Error, Result, OPEN_TO_WRITE};
 use ffmpeg_next::ffi;
 use sc_core::encode::EncodedPacket;
 use std::ffi::CString;
+use std::path::{Path, PathBuf};
 use std::ptr;
 
 const IN_TB: ffi::AVRational = ffi::AVRational {
     num: 1,
     den: 1_000_000,
 };
+
+pub(crate) const NO_MEMORY: i32 = -12;
+
+/// Where `write_whole` keeps the file until it is complete.
+pub fn part_path(dst: &Path) -> PathBuf {
+    let mut name = dst.file_name().unwrap_or_default().to_os_string();
+    name.push(".part");
+    dst.with_file_name(name)
+}
+
+/// Gives `write` a temporary path beside `dst`, and the file its real name only
+/// if that worked. After any error nothing is left behind.
+pub fn write_whole<T, E: From<Error>>(
+    dst: &Path,
+    write: impl FnOnce(&Path) -> std::result::Result<T, E>,
+) -> std::result::Result<T, E> {
+    let part = part_path(dst);
+    if let Err(e) = std::fs::remove_file(&part) {
+        // Another save is still writing it.
+        if e.kind() != std::io::ErrorKind::NotFound {
+            return Err(Error::Io(e).into());
+        }
+    }
+    let done = write(&part).and_then(|out| {
+        move_over(&part, dst).map_err(Error::Io)?;
+        Ok(out)
+    });
+    if done.is_err() {
+        let _ = std::fs::remove_file(&part);
+    }
+    done
+}
+
+fn move_over(part: &Path, dst: &Path) -> std::io::Result<()> {
+    let mut tries = 0;
+    while let Err(e) = std::fs::rename(part, dst) {
+        // A virus scanner can hold a new file for a moment.
+        tries += 1;
+        if tries == 10 || e.kind() == std::io::ErrorKind::NotFound {
+            return Err(e);
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20 * tries));
+    }
+    Ok(())
+}
+
+/// Opens the file and writes its header. Every stream must be added already.
+pub(crate) unsafe fn start_file(oc: *mut ffi::AVFormatContext, path: &CString) -> Result<()> {
+    let rc = ffi::avio_open(&mut (*oc).pb, path.as_ptr(), ffi::AVIO_FLAG_WRITE);
+    if rc < 0 {
+        return Err(Error::Av {
+            code: rc,
+            ctx: OPEN_TO_WRITE,
+        });
+    }
+    let mut opts: *mut ffi::AVDictionary = ptr::null_mut();
+    ffi::av_dict_set(&mut opts, c"movflags".as_ptr(), c"+faststart".as_ptr(), 0);
+    let rc = ffi::avformat_write_header(oc, &mut opts);
+    ffi::av_dict_free(&mut opts);
+    if rc < 0 {
+        return Err(Error::Av {
+            code: rc,
+            ctx: "avformat_write_header",
+        });
+    }
+    Ok(())
+}
+
+/// Writes the end of the file and closes it. A full disk may only show here.
+pub(crate) unsafe fn finish_file(oc: *mut ffi::AVFormatContext) -> Result<()> {
+    let trailer = ffi::av_write_trailer(oc);
+    let pending = (*(*oc).pb).error;
+    let closed = ffi::avio_closep(&mut (*oc).pb);
+    match [pending, trailer, closed].into_iter().find(|rc| *rc < 0) {
+        Some(code) => Err(Error::Av {
+            code,
+            ctx: "av_write_trailer",
+        }),
+        None => Ok(()),
+    }
+}
 
 pub struct Mp4Muxer {
     oc: *mut ffi::AVFormatContext,
@@ -19,12 +101,12 @@ pub struct Mp4Muxer {
 }
 
 impl Mp4Muxer {
-    pub fn from_params(path: &std::path::Path, video: &CodecParams) -> Result<Self> {
+    pub fn from_params(path: &Path, video: &CodecParams) -> Result<Self> {
         Self::open_all(path, video, &[])
     }
 
     pub fn with_audio(
-        path: &std::path::Path,
+        path: &Path,
         video: &CodecParams,
         audio: &CodecParams,
         audio_rate: i32,
@@ -33,7 +115,7 @@ impl Mp4Muxer {
     }
 
     pub fn with_audio_tracks(
-        path: &std::path::Path,
+        path: &Path,
         video: &CodecParams,
         tracks: &[(&CodecParams, i32)],
     ) -> Result<Self> {
@@ -42,11 +124,7 @@ impl Mp4Muxer {
 }
 
 impl Mp4Muxer {
-    fn open_all(
-        path: &std::path::Path,
-        video: &CodecParams,
-        audio: &[(&CodecParams, i32)],
-    ) -> Result<Self> {
+    fn open_all(path: &Path, video: &CodecParams, audio: &[(&CodecParams, i32)]) -> Result<Self> {
         let path_c = CString::new(path.to_string_lossy().as_bytes())
             .map_err(|_| Error::Ffmpeg("path has interior NUL".into()))?;
         unsafe {
@@ -73,13 +151,14 @@ impl Mp4Muxer {
         let st = ffi::avformat_new_stream(self.oc, ptr::null());
         if st.is_null() {
             return Err(Error::Av {
-                code: -1,
+                code: NO_MEMORY,
                 ctx: "avformat_new_stream",
             });
         }
-        if ffi::avcodec_parameters_copy((*st).codecpar, params) < 0 {
+        let rc = ffi::avcodec_parameters_copy((*st).codecpar, params);
+        if rc < 0 {
             return Err(Error::Av {
-                code: -1,
+                code: rc,
                 ctx: "avcodec_parameters_copy",
             });
         }
@@ -113,26 +192,7 @@ impl Mp4Muxer {
         for &(p, rate) in audio {
             aidx.push(self.add_stream(p.as_ptr(), ffi::AVRational { num: 1, den: rate })?);
         }
-        if ffi::avio_open(&mut (*self.oc).pb, path_c.as_ptr(), ffi::AVIO_FLAG_WRITE) < 0 {
-            return Err(Error::Av {
-                code: -1,
-                ctx: "avio_open",
-            });
-        }
-        let mut opts: *mut ffi::AVDictionary = ptr::null_mut();
-        let (k, v) = (
-            CString::new("movflags").unwrap(),
-            CString::new("+faststart").unwrap(),
-        );
-        ffi::av_dict_set(&mut opts, k.as_ptr(), v.as_ptr(), 0);
-        let rc = ffi::avformat_write_header(self.oc, &mut opts);
-        ffi::av_dict_free(&mut opts);
-        if rc < 0 {
-            return Err(Error::Av {
-                code: rc,
-                ctx: "avformat_write_header",
-            });
-        }
+        start_file(self.oc, path_c)?;
         self.video_tb = stream_tb(self.oc, vidx);
         for ai in aidx {
             self.audio.push((ai, stream_tb(self.oc, ai)));
@@ -181,10 +241,11 @@ impl Mp4Muxer {
         let pts_us = (ep.timestamp.as_nanos() - base) / 1000;
         unsafe {
             let mut pkt = ffi::av_packet_alloc();
-            if ffi::av_new_packet(pkt, ep.data.len() as i32) < 0 {
+            let rc = ffi::av_new_packet(pkt, ep.data.len() as i32);
+            if rc < 0 {
                 ffi::av_packet_free(&mut pkt);
                 return Err(Error::Av {
-                    code: -1,
+                    code: rc,
                     ctx: "av_new_packet",
                 });
             }
@@ -210,16 +271,8 @@ impl Mp4Muxer {
     }
 
     pub fn finish(mut self) -> Result<()> {
-        unsafe {
-            if ffi::av_write_trailer(self.oc) < 0 {
-                return Err(Error::Av {
-                    code: -1,
-                    ctx: "av_write_trailer",
-                });
-            }
-        }
         self.finished = true;
-        Ok(())
+        unsafe { finish_file(self.oc) }
     }
 
     fn cleanup(&mut self) {
@@ -241,5 +294,76 @@ impl Drop for Mp4Muxer {
             tracing::warn!("Mp4Muxer dropped without finish(); file incomplete");
         }
         self.cleanup();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::sample::make_clip;
+
+    fn temp(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("sc-mux-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn names(dir: &Path) -> Vec<String> {
+        std::fs::read_dir(dir)
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect()
+    }
+
+    #[test]
+    fn a_file_gets_its_name_only_once_it_is_complete() {
+        let dir = temp("whole");
+        let dst = dir.join("clip.mp4");
+        let bad: Result<()> = write_whole(&dst, |p| {
+            std::fs::write(p, b"half").unwrap();
+            assert_eq!(names(&dir), ["clip.mp4.part"]);
+            Err(Error::Ffmpeg("stopped".into()))
+        });
+        assert!(bad.is_err());
+        assert!(names(&dir).is_empty());
+
+        std::fs::write(part_path(&dst), b"left by a crash").unwrap();
+        write_whole(&dst, |p| {
+            assert!(!p.exists());
+            std::fs::write(p, b"all").map_err(Error::Io)
+        })
+        .unwrap();
+        assert_eq!(names(&dir), ["clip.mp4"]);
+
+        let bad: Result<()> = write_whole(&dst, |_| Err(Error::Ffmpeg("stopped".into())));
+        assert!(bad.is_err());
+        assert_eq!(std::fs::read(&dst).unwrap(), b"all");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_folder_that_cannot_be_written_is_explained() {
+        let dir = temp("why");
+        let src = dir.join("source.mp4");
+        if !make_clip(&src, 1, 320, 180, false) {
+            return;
+        }
+        let why = |dst: &Path| {
+            crate::trim_copy(&src, dst, 0.0, 0.5)
+                .unwrap_err()
+                .to_string()
+        };
+        assert_eq!(
+            why(&dir.join("gone").join("a.mp4")),
+            "the folder is missing"
+        );
+        std::fs::create_dir(dir.join("b.mp4.part")).unwrap();
+        assert_eq!(
+            why(&dir.join("b.mp4")),
+            "Windows doesn't allow writing there"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
