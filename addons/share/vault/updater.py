@@ -149,6 +149,16 @@ class Service:
         return True
 
 
+def copy_whole(source, to):
+    """Under a passing name first, so `to` is a whole copy or not there at all."""
+    temp = to.with_name(f".{to.name}.copying")
+    try:
+        shutil.copy2(source, temp)
+        os.replace(temp, to)
+    finally:
+        temp.unlink(missing_ok=True)
+
+
 def swap(new, here, root, service):
     """Puts the new files in place. If the vault does not come back healthy, the
     old files and the old index return."""
@@ -160,9 +170,9 @@ def swap(new, here, root, service):
     try:
         for name in FILES:
             if (here / name).exists():
-                shutil.copy2(here / name, old / name)
+                copy_whole(here / name, old / name)
         if index.exists():
-            shutil.copy2(index, old / "index.sqlite")
+            copy_whole(index, old / "index.sqlite")
         for name in FILES:
             os.replace(new / name, here / name)
         service.start()
@@ -182,14 +192,18 @@ def restore(old, here, index, service):
         service.stop()
     except Refused:
         pass
-    for name in FILES:
-        if (old / name).exists():
-            shutil.copy2(old / name, here / name)
-    if (old / "index.sqlite").exists():
-        for extra in ("-journal", "-wal", "-shm"):
-            Path(f"{index}{extra}").unlink(missing_ok=True)
-        shutil.copy2(old / "index.sqlite", index)
-    service.start()
+    try:
+        for name in FILES:
+            if (old / name).exists():
+                copy_whole(old / name, here / name)
+        if (old / "index.sqlite").exists():
+            ready = index.with_name("index.restored")
+            copy_whole(old / "index.sqlite", ready)
+            for extra in ("-journal", "-wal", "-shm"):
+                Path(f"{index}{extra}").unlink(missing_ok=True)
+            os.replace(ready, index)
+    finally:
+        service.start()
 
 
 def run(root, program, current, args, service=None):

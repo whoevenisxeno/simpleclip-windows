@@ -2,6 +2,7 @@
 
 import argparse
 import contextlib
+import gc
 import hashlib
 import io
 import json
@@ -47,6 +48,8 @@ class UpdateTest(unittest.TestCase):
             shutil.copy(HERE / name, self.here / name)
         with contextlib.redirect_stdout(io.StringIO()):
             server.main(["--root", str(self.root), "init", "--quota-gb", "1"])
+        # Windows won't replace an index that something still holds open.
+        gc.collect()
         self.key, self.signers = self.make_key(base / "key")
 
     def tearDown(self):
@@ -127,8 +130,7 @@ class UpdateTest(unittest.TestCase):
     def test_an_unhealthy_start_puts_the_old_program_and_index_back(self):
         self.publish()
         index = self.root / "index.sqlite"
-        with contextlib.redirect_stdout(io.StringIO()):
-            server.main(["--root", str(self.root), "status"])
+        server.upgrade_data(self.root).close()
 
         def damage():
             if b"99.0.0" in self.installed():
@@ -143,6 +145,26 @@ class UpdateTest(unittest.TestCase):
         db = sqlite3.connect(index)
         self.assertEqual(db.execute("SELECT COUNT(*) FROM items").fetchone()[0], 0)
         db.close()
+
+    def test_a_disk_that_fills_up_during_the_backup_harms_nothing(self):
+        self.publish()
+        index = self.root / "index.sqlite"
+        before, data = self.installed(), index.read_bytes()
+        original = updater.shutil.copy2
+
+        def full(source, to):
+            if Path(source) == index:
+                Path(to).write_bytes(data[:100])
+                raise OSError(28, "No space left on device")
+            return original(source, to)
+
+        updater.shutil.copy2 = full
+        self.addCleanup(setattr, updater.shutil, "copy2", original)
+        service = FakeService()
+        code, said = self.update(service)
+        self.assertEqual((code, self.installed()), (1, before), said)
+        self.assertEqual(index.read_bytes(), data)
+        self.assertEqual(service.log[-1], "start")
 
     def test_it_waits_while_someone_uploads(self):
         self.publish()
