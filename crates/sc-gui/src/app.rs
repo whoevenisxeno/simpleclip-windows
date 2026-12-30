@@ -193,7 +193,6 @@ impl ScApp {
             &cfg.general.theme,
             cfg.general.accent.as_deref(),
         );
-        let applied_look = (cfg.general.theme.clone(), cfg.general.accent.clone());
         let mut updated_from = None;
         if shot.is_none() {
             std::thread::spawn(crate::update::clean_old_downloads);
@@ -213,36 +212,8 @@ impl ScApp {
         } else {
             Screen::Wizard
         };
-        let mut app = Self {
-            saved_cfg: cfg.clone(),
-            cfg,
-            autosave: AutoSave::default(),
-            link: Link::Disconnected,
-            link_rx: rx,
-            screen,
-            wizard: Default::default(),
-            toast: None,
-            fitted: false,
-            devices: Devices::default(),
-            gallery: Default::default(),
-            editor: Default::default(),
-            settings: Default::default(),
-            shown_opened: None,
-            thumbs: crate::thumbs::Thumbs::new(cc.egui_ctx.clone()),
-            library: crate::library::Library::load(),
-            sheet: Default::default(),
-            star: Default::default(),
-            applied_look,
-            icon_stale: true,
-            presets: crate::presets::load(),
-            share: None,
-            updater: Default::default(),
-            shot,
-            tags_read: None,
-            pages: Default::default(),
-            asks_read: None,
-            back_to: None,
-        };
+        let mut app = Self::assemble(&cc.egui_ctx, cfg, rx, shot);
+        app.screen = screen;
         if app.shot.is_some() {
             app.settings.addon.demo(true);
         }
@@ -251,6 +222,51 @@ impl ScApp {
                 format!("SimpleClip updated to {}", env!("CARGO_PKG_VERSION")),
                 ToastKind::Ok,
             );
+        }
+        app
+    }
+
+    fn assemble(
+        ctx: &egui::Context,
+        cfg: Config,
+        link_rx: crossbeam_channel::Receiver<Link>,
+        shot: Option<Shot>,
+    ) -> Self {
+        let mut library = crate::library::Library::load();
+        let (presets, presets_problem) = crate::presets::load();
+        let problem = library.problem.take().or(presets_problem);
+        let mut app = Self {
+            applied_look: (cfg.general.theme.clone(), cfg.general.accent.clone()),
+            saved_cfg: cfg.clone(),
+            cfg,
+            autosave: AutoSave::default(),
+            link: Link::Disconnected,
+            link_rx,
+            screen: Screen::Dashboard,
+            wizard: Default::default(),
+            toast: None,
+            fitted: false,
+            devices: Devices::default(),
+            gallery: Default::default(),
+            editor: Default::default(),
+            settings: Default::default(),
+            shown_opened: None,
+            thumbs: crate::thumbs::Thumbs::new(ctx.clone()),
+            library,
+            sheet: Default::default(),
+            star: Default::default(),
+            icon_stale: true,
+            presets,
+            share: None,
+            updater: Default::default(),
+            shot,
+            tags_read: None,
+            pages: Default::default(),
+            asks_read: None,
+            back_to: None,
+        };
+        if let Some(text) = problem {
+            app.toast(text, ToastKind::Error);
         }
         app
     }
@@ -320,6 +336,18 @@ impl ScApp {
 
 impl eframe::App for ScApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.draw(ctx);
+    }
+
+    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        self.pages.close();
+        let _ = self.library.save();
+        self.flush_config();
+    }
+}
+
+impl ScApp {
+    fn draw(&mut self, ctx: &egui::Context) {
         if self.screen != Screen::Settings {
             widgets::set_search_query(ctx, "");
         }
@@ -445,12 +473,6 @@ impl eframe::App for ScApp {
         }
         self.show_toast(ctx);
         self.drive_shot(ctx);
-    }
-
-    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
-        self.pages.close();
-        let _ = self.library.save();
-        self.flush_config();
     }
 }
 
@@ -1249,5 +1271,190 @@ mod fit_tests {
             fitting_size(window, egui::vec2(1280.0, 720.0)),
             Some(egui::vec2(1080.0, 620.0))
         );
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod headless {
+    use super::*;
+    use std::path::Path;
+
+    /// The whole window without a window, away from the real settings, clips
+    /// and service.
+    pub struct Window {
+        pub ctx: egui::Context,
+        pub app: ScApp,
+        pub tx: crossbeam_channel::Sender<Link>,
+        pub home: PathBuf,
+        pub time: f64,
+        pub texts: Vec<String>,
+        /// How soon the last frame asked for the next one.
+        pub next: Duration,
+        pub commands: Vec<egui::ViewportCommand>,
+        pub minimized: bool,
+        pub closing: bool,
+    }
+
+    static SETUP: std::sync::Once = std::sync::Once::new();
+
+    pub fn sandbox() -> PathBuf {
+        let base = std::env::temp_dir().join(format!("sc-gui-headless-{}", std::process::id()));
+        SETUP.call_once(|| {
+            let _ = std::fs::remove_dir_all(&base);
+            std::fs::create_dir_all(&base).unwrap();
+            std::env::set_var("SC_HOME", base.join("home"));
+            std::env::set_var("SC_SOCKET", format!("sc-headless-{}", std::process::id()));
+        });
+        base
+    }
+
+    fn texts(shape: &egui::Shape, out: &mut Vec<String>) {
+        match shape {
+            egui::Shape::Text(t) => out.push(t.galley.text().to_string()),
+            egui::Shape::Vec(v) => v.iter().for_each(|s| texts(s, out)),
+            _ => {}
+        }
+    }
+
+    impl Window {
+        pub fn new(name: &str) -> Self {
+            let home = sandbox().join(name);
+            let _ = std::fs::remove_dir_all(&home);
+            std::fs::create_dir_all(home.join("clips")).unwrap();
+            let mut cfg = Config::default();
+            cfg.save.directory = Some(home.join("clips"));
+            cfg.general.update_check = false;
+            cfg.general.star_prompt_done = true;
+            cfg.general.setup_complete = true;
+            let ctx = egui::Context::default();
+            theme::apply(&ctx);
+            let (tx, rx) = crossbeam_channel::unbounded();
+            let mut app = ScApp::assemble(&ctx, cfg, rx, None);
+            app.library = crate::library::Library::load_from(home.join("library.json"));
+            app.icon_stale = false;
+            app.fitted = true;
+            Self {
+                ctx,
+                app,
+                tx,
+                home,
+                time: 0.0,
+                texts: Vec::new(),
+                next: Duration::ZERO,
+                commands: Vec::new(),
+                minimized: false,
+                closing: false,
+            }
+        }
+
+        pub fn connect(&self, state: sc_core::capture::CaptureState) {
+            let status = serde_json::json!({
+                "state": state, "recording": false, "buffer_secs": 30, "buffer_fill": 1.0,
+                "monitor": null, "encoder": null, "drift_ms": 0.0, "daemon_version": "0",
+            });
+            let status = serde_json::from_value(status).unwrap();
+            self.tx.send(Link::Connected(status)).unwrap();
+        }
+
+        pub fn clips(&self) -> PathBuf {
+            self.home.join("clips")
+        }
+
+        pub fn clip(&self, name: &str) -> PathBuf {
+            let path = self.clips().join(name);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(&path, b"clip").unwrap();
+            path
+        }
+
+        pub fn frame(&mut self, events: Vec<egui::Event>) -> Duration {
+            self.time += 0.05;
+            let mut input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    vec2(1080.0, 720.0),
+                )),
+                time: Some(self.time),
+                events,
+                ..Default::default()
+            };
+            let view = input.viewports.entry(egui::ViewportId::ROOT).or_default();
+            view.minimized = Some(self.minimized);
+            if self.closing {
+                view.events.push(egui::ViewportEvent::Close);
+            }
+            let since = Instant::now();
+            let app = &mut self.app;
+            let mut out = self.ctx.run(input, |ctx| app.draw(ctx));
+            let took = since.elapsed();
+            self.texts.clear();
+            for s in &out.shapes {
+                texts(&s.shape, &mut self.texts);
+            }
+            if let Some(v) = out.viewport_output.remove(&egui::ViewportId::ROOT) {
+                self.next = v.repaint_delay;
+                self.commands = v.commands;
+            }
+            took
+        }
+
+        pub fn has(&self, text: &str) -> bool {
+            self.texts.iter().any(|t| t.contains(text))
+        }
+
+        /// Draws until something is on screen, for what arrives from a thread.
+        pub fn until(&mut self, text: &str) {
+            for _ in 0..200 {
+                self.frame(Vec::new());
+                if self.has(text) {
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            panic!("\"{text}\" never showed: {:?}", self.texts);
+        }
+    }
+
+    pub fn many(dir: &Path, n: usize) {
+        for i in 0..n {
+            let game = ["apex", "cs2", "valorant", "rainbowsix"][i % 4];
+            let kind = ["", "", "", "-trim", "-10mb"][i % 5];
+            let folder = dir.join(format!("day{}", i % 60));
+            if i < 60 {
+                std::fs::create_dir_all(&folder).unwrap();
+            }
+            std::fs::write(folder.join(format!("sc-{game}-{i}{kind}.mp4")), b"x").unwrap();
+        }
+    }
+
+    /// Run with: cargo test --release -p sc-gui frame_times -- --ignored --nocapture
+    #[test]
+    #[ignore = "a measurement"]
+    fn frame_times_with_5000_clips() {
+        let mut w = Window::new("speed");
+        many(&w.clips(), 5000);
+        w.connect(sc_core::capture::CaptureState::Active);
+        for screen in [Screen::Dashboard, Screen::Gallery] {
+            let name = if screen == Screen::Gallery {
+                "Clips"
+            } else {
+                "Home"
+            };
+            w.app.screen = screen;
+            for _ in 0..40 {
+                w.frame(Vec::new());
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            let mut took: Vec<f64> = Vec::new();
+            for _ in 0..60 {
+                took.push(w.frame(Vec::new()).as_secs_f64() * 1e3);
+                std::thread::sleep(Duration::from_millis(100));
+            }
+            took.sort_by(f64::total_cmp);
+            println!(
+                "{name}: median {:.2} ms, worst {:.2} ms, next frame in {:?}",
+                took[30], took[59], w.next
+            );
+        }
     }
 }

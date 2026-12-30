@@ -1,6 +1,6 @@
 use sc_core::config::{AudioTracks, Config};
 use serde::{Deserialize, Serialize};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Preset {
@@ -93,22 +93,42 @@ fn file() -> PathBuf {
         .unwrap_or_else(|| PathBuf::from("presets.json"))
 }
 
-pub fn load() -> Vec<Preset> {
-    std::fs::read(file())
-        .ok()
-        .and_then(|b| serde_json::from_slice(&b).ok())
-        .unwrap_or_default()
+/// The saved presets, and what to say if their file was damaged.
+pub fn load() -> (Vec<Preset>, Option<String>) {
+    load_from(&file())
+}
+
+fn load_from(path: &Path) -> (Vec<Preset>, Option<String>) {
+    use crate::library::{read_file, Read};
+    match read_file(path) {
+        Read::Fine(list) => (list, None),
+        Read::Missing => (Vec::new(), None),
+        Read::Damaged(Some(list)) => (
+            list,
+            Some("The file with your presets was damaged. The last good copy is back.".into()),
+        ),
+        Read::Damaged(None) => (
+            Vec::new(),
+            Some("The file with your presets was damaged and there was no copy.".into()),
+        ),
+        Read::Locked => (
+            Vec::new(),
+            Some("Your presets can’t be read right now.".into()),
+        ),
+    }
 }
 
 pub fn save(presets: &[Preset]) -> Result<(), String> {
-    let path = file();
-    if let Some(dir) = path.parent() {
-        std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+    save_to(&file(), presets)
+}
+
+fn save_to(path: &Path, presets: &[Preset]) -> Result<(), String> {
+    use crate::library::{read_file, write_file, Read};
+    // Keeps what is there now as the copy, and never replaces what can't be read.
+    if read_file::<Vec<Preset>>(path) == Read::Locked {
+        return Err("The file with your presets is in use. Try again in a moment.".into());
     }
-    let json = serde_json::to_vec_pretty(presets).map_err(|e| e.to_string())?;
-    let tmp = path.with_extension("json.tmp");
-    std::fs::write(&tmp, json).map_err(|e| e.to_string())?;
-    std::fs::rename(&tmp, &path).map_err(|e| e.to_string())
+    write_file(path, &presets).map_err(|e| e.to_string())
 }
 
 pub fn upsert(list: &mut Vec<Preset>, preset: Preset) {
@@ -174,5 +194,21 @@ mod tests {
         upsert(&mut list, changed);
         assert_eq!(list.len(), 1);
         assert_eq!(list[0].fps, 120);
+    }
+
+    #[test]
+    fn damaged_presets_come_back_from_the_last_good_copy() {
+        let dir = std::env::temp_dir().join(format!("sc-presets-{}", std::process::id()));
+        let file = dir.join("presets.json");
+        assert_eq!(load_from(&file), (Vec::new(), None));
+        let mine = vec![capture(&Config::default(), "Mine")];
+        save_to(&file, &mine).unwrap();
+        assert_eq!(load_from(&file), (mine.clone(), None));
+        std::fs::write(&file, b"[{\"name\":").unwrap();
+        let (list, told) = load_from(&file);
+        assert_eq!(list, mine);
+        assert!(told.is_some());
+        assert!(dir.join("presets.json.bad").exists());
+        let _ = std::fs::remove_dir_all(dir);
     }
 }

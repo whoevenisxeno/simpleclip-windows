@@ -1,3 +1,4 @@
+use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -63,6 +64,80 @@ pub struct Library {
     path: PathBuf,
     #[serde(skip)]
     dirty_since: Option<std::time::Instant>,
+    /// Goes up with every change, so what was worked out from it can be kept.
+    #[serde(skip)]
+    pub revision: u64,
+    /// The file is there but could not be read, so it must not be replaced.
+    #[serde(skip)]
+    locked: bool,
+    #[serde(skip)]
+    failed_at: u64,
+    /// Something to tell the person about the file, once.
+    #[serde(skip)]
+    pub problem: Option<String>,
+}
+
+/// How a file of yours was read.
+#[derive(Debug, PartialEq)]
+pub enum Read<T> {
+    Fine(T),
+    Missing,
+    /// It was damaged and moved aside. Holds the last good copy, if any.
+    Damaged(Option<T>),
+    Locked,
+}
+
+fn beside(path: &Path, end: &str) -> PathBuf {
+    let mut name = path.as_os_str().to_owned();
+    name.push(end);
+    PathBuf::from(name)
+}
+
+/// Reads a JSON file that holds things only the person can make again. A
+/// damaged one is kept as `.bad`, and `.bak` is the last one that read well.
+pub fn read_file<T: DeserializeOwned>(path: &Path) -> Read<T> {
+    let mut tries = 0;
+    let bytes = loop {
+        match std::fs::read(path) {
+            Ok(b) => break b,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Read::Missing,
+            Err(_) if tries < 5 => {
+                tries += 1;
+                std::thread::sleep(std::time::Duration::from_millis(40));
+            }
+            Err(_) => return Read::Locked,
+        }
+    };
+    let bak = beside(path, ".bak");
+    if let Ok(v) = serde_json::from_slice(&bytes) {
+        let _ = std::fs::write(&bak, &bytes);
+        return Read::Fine(v);
+    }
+    let bad = (1..)
+        .map(|n| match n {
+            1 => beside(path, ".bad"),
+            n => beside(path, &format!(".bad{n}")),
+        })
+        .find(|p| !p.exists())
+        .unwrap();
+    if std::fs::rename(path, bad).is_err() {
+        return Read::Locked;
+    }
+    Read::Damaged(
+        std::fs::read(bak)
+            .ok()
+            .and_then(|b| serde_json::from_slice(&b).ok()),
+    )
+}
+
+/// Written beside it and moved into place, so it is never left half written.
+pub fn write_file<T: Serialize>(path: &Path, value: &T) -> std::io::Result<()> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let tmp = path.with_extension("json.tmp");
+    std::fs::write(&tmp, serde_json::to_vec_pretty(value)?)?;
+    std::fs::rename(&tmp, path)
 }
 
 fn key(path: &Path) -> String {
@@ -84,39 +159,78 @@ impl Library {
     }
 
     pub fn load_from(path: PathBuf) -> Self {
-        let mut lib: Library = std::fs::read_to_string(&path)
-            .ok()
-            .and_then(|s| serde_json::from_str(&s).ok())
-            .unwrap_or_default();
+        let got = read_file(&path);
+        let (mut locked, mut problem) = (false, None);
+        let mut lib: Library = match got {
+            Read::Fine(lib) => lib,
+            Read::Missing => Library::default(),
+            Read::Damaged(Some(lib)) => {
+                problem = Some(
+                    "The file with your notes and bookmarks was damaged. \
+                     The last good copy is back, so only recent changes may be missing."
+                        .to_string(),
+                );
+                lib
+            }
+            Read::Damaged(None) => {
+                problem = Some(format!(
+                    "The file with your notes and bookmarks was damaged and there was no copy. \
+                     It was kept in {}.",
+                    path.parent().unwrap_or(&path).display()
+                ));
+                Library::default()
+            }
+            Read::Locked => {
+                locked = true;
+                problem = Some(
+                    "Your notes and bookmarks can’t be read right now, and new ones won’t be \
+                     saved. Close SimpleClip and open it again."
+                        .to_string(),
+                );
+                Library::default()
+            }
+        };
         lib.path = path;
+        lib.locked = locked;
+        lib.problem = problem;
         lib
     }
 
+    /// Writes the file if anything changed since it was read or written.
     pub fn save(&mut self) -> std::io::Result<()> {
-        self.dirty_since = None;
-        if let Some(parent) = self.path.parent() {
-            std::fs::create_dir_all(parent)?;
+        if self.dirty_since.is_none() || self.locked {
+            return Ok(());
         }
-        let tmp = self.path.with_extension("json.tmp");
-        std::fs::write(&tmp, serde_json::to_vec_pretty(self)?)?;
-        std::fs::rename(&tmp, &self.path)
+        write_file(&self.path, self)?;
+        self.dirty_since = None;
+        Ok(())
     }
 
     fn touch(&mut self) {
+        self.revision += 1;
         self.dirty_since.get_or_insert_with(std::time::Instant::now);
     }
 
     pub fn flush_if_due(&mut self) {
         if self
             .dirty_since
-            .is_some_and(|t| t.elapsed() > std::time::Duration::from_millis(500))
+            .is_none_or(|t| t.elapsed() <= std::time::Duration::from_millis(500))
         {
-            let _ = self.save();
+            return;
+        }
+        if let Err(e) = self.save() {
+            // Tried again in a while, and said once.
+            let first = self.revision != self.failed_at;
+            self.failed_at = self.revision;
+            self.dirty_since = Some(std::time::Instant::now());
+            if first {
+                self.problem = Some(format!("Couldn’t save your notes and bookmarks: {e}"));
+            }
         }
     }
 
     pub fn is_dirty(&self) -> bool {
-        self.dirty_since.is_some()
+        self.dirty_since.is_some() && !self.locked
     }
 
     pub fn bookmark(&self, id: u32) -> Option<&Bookmark> {
@@ -287,6 +401,30 @@ impl Library {
         }
     }
 
+    /// Gives a copy made from a clip what you wrote on the clip. What the copy
+    /// already has stays.
+    pub fn inherit(&mut self, from: &Path, to: &Path) {
+        let Some(old) = self.meta(from).cloned().filter(|_| from != to) else {
+            return;
+        };
+        let m = self.meta_mut(to);
+        for id in old.bookmarks {
+            if !m.bookmarks.contains(&id) {
+                m.bookmarks.push(id);
+            }
+        }
+        let note = old.note.trim();
+        if m.note.trim().is_empty() {
+            m.note = note.to_string();
+        } else if !m.note.contains(note) {
+            m.note = format!("{}\n{note}", m.note.trim_end());
+        }
+        m.game = m.game.take().or(old.game);
+        m.tag = m.tag.take().or(old.tag);
+        m.from = m.from.take().or(old.from);
+        self.prune(to);
+    }
+
     pub fn forget(&mut self, path: &Path) {
         if self.clips.remove(&key(path)).is_some() {
             self.touch();
@@ -355,11 +493,19 @@ pub fn rename_clip(path: &Path, new_stem: &str) -> Result<PathBuf, String> {
     if path.file_stem().and_then(|s| s.to_str()) == Some(stem.as_str()) {
         return Ok(path.to_path_buf());
     }
-    let target = free_path(dir, &stem, ext);
+    let old = path.file_stem().and_then(|s| s.to_str()).unwrap_or("");
+    let target = if old.to_lowercase() == stem.to_lowercase() {
+        // Windows would call the new name taken: it is this very file.
+        dir.join(format!("{stem}.{ext}"))
+    } else {
+        free_path(dir, &stem, ext)
+    };
     std::fs::rename(path, &target).map_err(|e| format!("Couldn’t rename: {e}"))?;
     Ok(target)
 }
 
+/// Moves a clip into a folder. To another drive it is a copy, which can take
+/// a while, so call this off the UI thread.
 pub fn move_clip(path: &Path, dest_dir: &Path) -> Result<PathBuf, String> {
     if path.parent() == Some(dest_dir) {
         return Ok(path.to_path_buf());
@@ -368,12 +514,34 @@ pub fn move_clip(path: &Path, dest_dir: &Path) -> Result<PathBuf, String> {
     let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("clip");
     let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("mp4");
     let target = free_path(dest_dir, stem, ext);
-    if std::fs::rename(path, &target).is_err() {
-        std::fs::copy(path, &target).map_err(|e| format!("Couldn’t move: {e}"))?;
-        std::fs::remove_file(path)
-            .map_err(|e| format!("Moved a copy but couldn’t remove the original: {e}"))?;
+    match std::fs::rename(path, &target) {
+        Ok(()) => Ok(target),
+        Err(e) if e.kind() == std::io::ErrorKind::CrossesDevices => copy_over(path, &target),
+        Err(e) => Err(format!("Couldn’t move the clip: {e}")),
     }
-    Ok(target)
+}
+
+/// Copies under another name first, so a copy that stops halfway never looks
+/// like a clip and leaves nothing behind.
+fn copy_over(path: &Path, target: &Path) -> Result<PathBuf, String> {
+    let part = beside(target, ".part");
+    let done = (|| {
+        let size = std::fs::metadata(path)?.len();
+        if std::fs::copy(path, &part)? != size {
+            return Err(std::io::Error::other("the copy is incomplete"));
+        }
+        std::fs::rename(&part, target)?;
+        std::fs::remove_file(path).inspect_err(|_| {
+            let _ = std::fs::remove_file(target);
+        })
+    })();
+    match done {
+        Ok(()) => Ok(target.to_path_buf()),
+        Err(e) => {
+            let _ = std::fs::remove_file(&part);
+            Err(format!("Couldn’t move the clip: {e}"))
+        }
+    }
 }
 
 pub fn create_folder(root: &Path, name: &str) -> Result<PathBuf, String> {
@@ -533,5 +701,134 @@ mod tests {
         let moved = move_clip(&renamed, &folder).unwrap();
         assert!(moved.exists() && !renamed.exists());
         assert!(rename_clip(&moved, "  ").is_err());
+    }
+
+    fn noted(file: &Path) -> Library {
+        let mut lib = Library::load_from(file.to_path_buf());
+        lib.set_note(Path::new("a.mp4"), "ace");
+        lib.save().unwrap();
+        Library::load_from(file.to_path_buf())
+    }
+
+    #[test]
+    fn a_damaged_library_is_kept_and_the_last_good_one_comes_back() {
+        let dir = tmp("damaged");
+        let file = dir.join("library.json");
+        let lib = noted(&file);
+        assert!(lib.problem.is_none());
+        std::fs::write(&file, b"{\"clips\": {\"a.mp4").unwrap();
+
+        let mut lib = Library::load_from(file.clone());
+        assert_eq!(lib.note(Path::new("a.mp4")), "ace");
+        assert!(lib.problem.take().unwrap().contains("last good copy"));
+        assert!(dir.join("library.json.bad").exists());
+
+        lib.set_note(Path::new("b.mp4"), "new");
+        lib.save().unwrap();
+        assert_eq!(
+            Library::load_from(file.clone()).note(Path::new("a.mp4")),
+            "ace"
+        );
+
+        std::fs::write(&file, b"").unwrap();
+        std::fs::remove_file(dir.join("library.json.bak")).unwrap();
+        let lib = Library::load_from(file.clone());
+        assert!(lib.problem.unwrap().contains("no copy"));
+        assert!(dir.join("library.json.bad2").exists());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_library_that_cannot_be_read_is_never_written_over() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let dir = tmp("locked");
+        let file = dir.join("library.json");
+        noted(&file);
+        let before = std::fs::read(&file).unwrap();
+        let hold = std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(0)
+            .open(&file)
+            .unwrap();
+        let mut lib = Library::load_from(file.clone());
+        drop(hold);
+        assert!(lib.problem.is_some());
+        lib.set_note(Path::new("b.mp4"), "new");
+        lib.save().unwrap();
+        assert_eq!(std::fs::read(&file).unwrap(), before);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_library_nobody_changed_is_not_written() {
+        let dir = tmp("unchanged");
+        let file = dir.join("library.json");
+        Library::load_from(file.clone()).save().unwrap();
+        assert!(!file.exists());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_copy_takes_over_what_was_written_on_the_clip() {
+        let mut lib = Library::default();
+        let (a, b) = (Path::new("a.mp4"), Path::new("a-trim.mp4"));
+        lib.inherit(a, b);
+        assert!(lib.meta(b).is_none());
+        let (fun, ace) = (
+            lib.add_bookmark("Fun", COLORS[0]),
+            lib.add_bookmark("Ace", COLORS[1]),
+        );
+        lib.toggle_bookmark(a, fun);
+        lib.toggle_bookmark(a, ace);
+        lib.set_note(a, "1v3");
+        lib.set_game_if_unset(a, "Apex");
+        lib.toggle_bookmark(b, ace);
+        lib.set_note(b, "mine");
+        lib.set_trimmed(b, true);
+        lib.inherit(a, b);
+        lib.inherit(a, b);
+        let m = lib.meta(b).unwrap();
+        assert_eq!(m.bookmarks, vec![ace, fun]);
+        assert_eq!(m.note, "mine\n1v3");
+        assert_eq!(m.game.as_deref(), Some("Apex"));
+        assert!(m.trimmed);
+        assert!(!lib.meta(a).unwrap().trimmed);
+    }
+
+    #[test]
+    fn changing_only_the_case_of_a_name_works() {
+        let dir = tmp("case");
+        let a = dir.join("ace.mp4");
+        std::fs::write(&a, b"1").unwrap();
+        let new = rename_clip(&a, "Ace").unwrap();
+        assert_eq!(new, dir.join("Ace.mp4"));
+        let names: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        assert_eq!(names, ["Ace.mp4"]);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_move_that_fails_halfway_leaves_the_clip_and_nothing_else() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let dir = tmp("copyover");
+        let (a, to) = (dir.join("a.mp4"), dir.join("to"));
+        std::fs::create_dir_all(&to).unwrap();
+        std::fs::write(&a, b"clip").unwrap();
+        let hold = std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(1)
+            .open(&a)
+            .unwrap();
+        assert!(copy_over(&a, &to.join("a.mp4")).is_err());
+        assert!(a.exists());
+        assert_eq!(std::fs::read_dir(&to).unwrap().count(), 0);
+        drop(hold);
+        let moved = copy_over(&a, &to.join("a.mp4")).unwrap();
+        assert_eq!(std::fs::read(moved).unwrap(), b"clip");
+        assert!(!a.exists());
+        let _ = std::fs::remove_dir_all(dir);
     }
 }
