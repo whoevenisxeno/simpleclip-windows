@@ -118,7 +118,7 @@ accent colour on top: the buttons, the sidebar and the C in the logo follow it.
 
 | | |
 |---|---|
-| **Hardware encoding** | NVENC, AMF or QuickSync, then software x264, then Media Foundation. The first that works. |
+| **Hardware encoding** | NVENC, AMF or QuickSync, then Media Foundation. The first that works. Software x264 is only in a GPL build you make yourself. |
 | **Light on your PC** | On AMD and NVIDIA cards the picture never leaves the graphics card. HEVC makes clips smaller still. A still screen is barely encoded, and it can record only while a game is open. |
 | **Audio** | Game and app sound plus an optional microphone, mixed or on its own track, with a sound timing control. |
 | **Hotkeys** | <kbd>Alt</kbd>+<kbd>F10</kbd> save, <kbd>Alt</kbd>+<kbd>F9</kbd> screenshot, <kbd>Alt</kbd>+<kbd>F8</kbd> open or minimise. Any key works, the backtick included. |
@@ -181,11 +181,9 @@ The `sc` command talks to the running service. Example output:
 ```
 > sc status
 state:     Active
-recording: false
 buffer:    30s (98% full)
 monitor:   captured display (1920x1080)
 encoder:   Amf
-drift:     0.0 ms
 daemon:    v8.1.0
 
 > sc save
@@ -216,6 +214,7 @@ What a fresh install writes, printed by the code itself. Comments added by hand.
 monitor-id = ""
 show-cursor = true
 target-fps = 60
+fullscreen-fallback = "auto"   # off on NVIDIA cards. Or on, off
 
 [audio]
 desktop-enabled = true
@@ -240,7 +239,6 @@ gpu-convert = true
 library-folders = []
 filename-template = "sc-{app}-{date}"
 folder-policy = "per-day"
-container = "mp4"
 warn-at-gb = 50
 
 [hotkeys]
@@ -265,8 +263,11 @@ theme = "system"               # SimpleClip black. Or auto, midnight, graphite, 
 share-prompt = true
 discord-presence = true
 notify = true
+games-only = false             # record only while a game is open
+extra-games = []
 autostart = true
 setup-complete = false
+debug-logging = false
 
 [events]                       # the optional game events add-on
 enabled = false
@@ -311,9 +312,7 @@ it rests entirely until a game starts.
 
 Being straight about this so you don't hit it by surprise:
 
-- **MP4 with H.264 or HEVC only.** The config has a `container` field and `codec = "av1"`, but MKV
-  and AV1 recording are not implemented. Edited and compressed copies are always H.264.
-- **`post_save_hook` is in the config but does nothing.**
+- **MP4 with H.264 or HEVC only.** Edited and compressed copies are always H.264.
 - **`ram-cap-mb` is only used to estimate and validate the buffer size**, it is not a hard limit.
 - **Quick trims and `sc trim` cut on keyframes.** With the default 2 second keyframe spacing at
   60 fps, cuts can land up to about 2 seconds early. The editor avoids this because it re-encodes.
@@ -321,7 +320,8 @@ Being straight about this so you don't hit it by surprise:
 - **Games in true exclusive fullscreen** can freeze Windows Graphics Capture. SimpleClip notices
   after about a second and records through Desktop Duplication until the game lets go. A pointer
   drawn by Windows is not in that picture (a game's own pointer is). Tested with a test program at
-  30 fps, not yet with a real game.
+  30 fps, not yet with a real game. It is off by default on NVIDIA cards, where it can hide the
+  game's cursor; turn it on in Settings, Capture.
 - **Only the AMD (AMF) encoder path has been tested.** The NVENC and QuickSync paths are written
   but have not been run on real hardware. QuickSync does not record on the card; it takes the
   older route through memory.
@@ -356,14 +356,20 @@ cargo test --workspace
 | `scd` | the background service: pipeline, tray, hotkeys, save card, IPC server |
 | `sc` | the command line client |
 | `sc-gui` | the app (egui) |
+| `sc-events` | the Game events add-on |
+| `sc-voice` | the Clip that add-on |
+| `sc-roulette` | the Clip roulette add-on |
+| `sc-meme` | the Meme captions add-on |
+| `sc-keys` | the Key overlay add-on |
+
+Clip sharing, transcripts and the starter add-on are workspaces of their own in `addons`.
 
 The service and the clients talk over a named pipe using one JSON message per line. Design notes
-are in [docs/DECISIONS.md](docs/DECISIONS.md).
+are in [ARCHITECTURE.md](ARCHITECTURE.md) and [docs/DECISIONS.md](docs/DECISIONS.md).
 
 ## Credits and licence
 
-SimpleClip began as a fork of my own Linux-first version; those code paths are still in the tree
-but untested as part of this one. MIT licence, see [LICENSE](LICENSE). FFmpeg is a separate project
+SimpleClip began as a fork of my own Linux version. This one is Windows only. MIT licence, see [LICENSE](LICENSE). FFmpeg is a separate project
 under its own licence, and the installer ships its licence text next to the binaries. The Geist
 typeface is under the SIL Open Font License.
 

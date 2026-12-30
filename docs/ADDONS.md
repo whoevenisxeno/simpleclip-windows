@@ -106,7 +106,7 @@ never read.
 | `{"do":"back"}` | returns to the screen the person was on before your page opened |
 
 The app reads these while it is open. Requests older than 30 seconds are
-dropped, unknown ones are ignored, and text is cut at 200 characters.
+dropped, unknown ones are ignored, a toast is cut at 200 characters and a note at 2000.
 
 To show a status line in your card, and a short badge beside your sidebar entry,
 write `status.json`: `{"line":"Open","updated":<unix seconds>}`. Refresh it at

@@ -9,8 +9,9 @@ PATH and add a desktop shortcut. Default save hotkey is
 **Alt+F10** (screenshot: **Alt+F9**); change both in Settings. Clips land in
 `Videos\SimpleClip`.
 
-Uninstall from Settings > Apps (your clips and settings are kept). Silent install
-for scripts: `Setup.exe /VERYSILENT /TASKS="autostart,addpath"`.
+Uninstall from Settings > Apps. That removes the app, its add-ons, logs and previews.
+Your clips, settings, bookmarks, notes, transcripts and sharing keys are kept. Silent
+install for scripts: `Setup.exe /VERYSILENT /TASKS="autostart,addpath"`.
 
 The portable zip (`SimpleClip-<version>-win64.zip`) has the same files plus
 `install.ps1` / `uninstall.ps1`, a no-installer alternative that does the same job
@@ -39,7 +40,7 @@ To build by hand instead:
 | LLVM, with `LIBCLANG_PATH` pointing at its `bin` | `ffmpeg-sys-next` runs bindgen |
 | a **shared** FFmpeg 8.1 dev build, with `FFMPEG_DIR` pointing at it (`bin`, `lib`, `include`) | encode and mux |
 
-Then `cargo build --release --workspace`. To run from `target\release`, copy
+Then `cargo build --release --locked --workspace`. To run from `target\release`, copy
 FFmpeg's `bin\*.dll` next to the executables (or put that folder on `PATH`).
 
 ### FFmpeg flavour
@@ -94,9 +95,9 @@ Deleting sends a clip to the Recycle Bin.
 
 ## Lower CPU use
 
-Settings > Quality > "Convert colours on the GPU" hands raw frames to the GPU encoder
-(AMF, NVENC, QuickSync) instead of converting them on the CPU first. In testing at 1080p60 it lowered the daemon's CPU use a little. It falls back to
-the normal path automatically if the encoder doesn't accept it. Off by default.
+Settings > Quality > "Convert colours on the GPU" keeps the picture on the graphics
+card (AMD and NVIDIA) instead of converting it on the CPU first. It falls back to the
+normal path by itself if the encoder doesn't accept it. On by default.
 
 ## Trimmed clips folder
 
