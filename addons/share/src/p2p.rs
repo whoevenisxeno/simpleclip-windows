@@ -1244,8 +1244,7 @@ fn keep(r: Incoming, dir: &Path, sha256: &str) -> Result<PathBuf, String> {
         if !safe::looks_like_media(&part, &name) {
             return Err("it is not really a video or picture, so it was deleted".to_string());
         }
-        let to = safe::free_path(dir, &name);
-        std::fs::rename(&part, &to).map_err(|e| format!("couldn't save: {e}"))?;
+        let to = safe::settle(&part, dir, &name).map_err(|e| format!("couldn't save: {e}"))?;
         safe::mark_from_internet(&to);
         Ok(to)
     };

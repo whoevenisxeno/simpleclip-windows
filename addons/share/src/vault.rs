@@ -1068,8 +1068,7 @@ impl Client {
             if safe::is_clip_name(&name) && !safe::looks_like_media(&part, &name) {
                 return Err("it is not really a video or picture, so it was deleted".into());
             }
-            let to = safe::free_path(into, &name);
-            std::fs::rename(&part, &to).map_err(write)?;
+            let to = safe::settle(&part, into, &name).map_err(write)?;
             safe::mark_from_internet(&to);
             Ok(to)
         };
