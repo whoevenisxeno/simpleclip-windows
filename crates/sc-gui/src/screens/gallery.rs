@@ -1061,7 +1061,7 @@ pub fn preview(app: &mut ScApp, ui: &mut Ui, clip: &Clip, size: egui::Vec2) -> e
         }
     };
     if !clip.is_image {
-        if let Some(len) = crate::lengths::of(ui.ctx(), &clip.path) {
+        if let Some(len) = crate::lengths::of(ui.ctx(), &clip.path, clip.modified) {
             badge(ui, resp.rect, &len);
         }
     }
