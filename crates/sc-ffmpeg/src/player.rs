@@ -41,7 +41,7 @@ pub fn media_info(path: &Path) -> Result<MediaInfo> {
     let v = ictx
         .streams()
         .best(ff::media::Type::Video)
-        .ok_or_else(|| Error::Ffmpeg("no video stream".into()))?;
+        .ok_or_else(|| Error::Ffmpeg("there is no video in that file".into()))?;
     let dec = ff::codec::context::Context::from_parameters(v.parameters())
         .map_err(err)?
         .decoder()
@@ -87,7 +87,7 @@ fn run_video(
         let s = ictx
             .streams()
             .best(ff::media::Type::Video)
-            .ok_or_else(|| Error::Ffmpeg("no video stream".into()))?;
+            .ok_or_else(|| Error::Ffmpeg("there is no video in that file".into()))?;
         let r = s.time_base();
         let tb = r.numerator() as f64 / r.denominator().max(1) as f64;
         let off = if s.start_time() > 0 {

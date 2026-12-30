@@ -30,7 +30,7 @@ fn decode(path: &Path, max_width: u32, target: Target) -> Result<(u32, u32, Vec<
         let stream = ictx
             .streams()
             .best(ff::media::Type::Video)
-            .ok_or_else(|| Error::Ffmpeg("no video stream".into()))?;
+            .ok_or_else(|| Error::Ffmpeg("there is no video in that file".into()))?;
         let r = stream.time_base();
         (
             stream.index(),
@@ -84,7 +84,7 @@ fn decode(path: &Path, max_width: u32, target: Target) -> Result<(u32, u32, Vec<
         }
     }
     if !got {
-        return Err(Error::Ffmpeg("no frame decoded".into()));
+        return Err(Error::Ffmpeg("that video could not be read".into()));
     }
 
     let (sw, sh) = (frame.width(), frame.height());

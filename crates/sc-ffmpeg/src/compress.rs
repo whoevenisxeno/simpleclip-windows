@@ -51,7 +51,7 @@ pub fn source_fps(path: &Path) -> Result<u32> {
         let s = ictx
             .streams()
             .best(ff::media::Type::Video)
-            .ok_or_else(|| Error::Ffmpeg("no video stream".into()))?;
+            .ok_or_else(|| Error::Ffmpeg("there is no video in that file".into()))?;
         let (tb, r) = (s.time_base(), s.avg_frame_rate());
         let average = if r.denominator() > 0 {
             r.numerator() as f64 / r.denominator() as f64
@@ -340,7 +340,7 @@ fn read_frames(
         let s = ictx
             .streams()
             .best(ff::media::Type::Video)
-            .ok_or_else(|| Error::Ffmpeg("no video stream".into()))?;
+            .ok_or_else(|| Error::Ffmpeg("there is no video in that file".into()))?;
         let r = s.time_base();
         (
             s.index(),
