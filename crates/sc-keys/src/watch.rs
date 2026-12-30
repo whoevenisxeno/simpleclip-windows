@@ -46,7 +46,7 @@ fn name_of(p: &Path) -> String {
 
 fn helper(dir: &Path, clip: &Path, start: f64, events: &[tape::Event]) -> Result<Outcome, String> {
     use std::os::windows::process::CommandExt;
-    let work = dir.join("work");
+    let work = burn::work_dir(dir);
     std::fs::create_dir_all(&work).map_err(|e| e.to_string())?;
     let list = work.join("events.txt");
     std::fs::write(&list, tape::encode(events)).map_err(|e| e.to_string())?;
@@ -65,7 +65,7 @@ fn helper(dir: &Path, clip: &Path, start: f64, events: &[tape::Event]) -> Result
         .stderr(std::process::Stdio::null())
         .creation_flags(NO_WINDOW | BELOW_NORMAL)
         .output();
-    let _ = std::fs::remove_file(&list);
+    let _ = std::fs::remove_dir_all(&work);
     let out = out.map_err(|e| format!("the helper could not start: {e}"))?;
     burn::read_report(
         String::from_utf8_lossy(&out.stdout)
@@ -96,9 +96,9 @@ fn handle(dir: &Path, saved: &Saved) {
             say(&format!("Added your keys to {name}"), false);
         }
         Ok(Outcome::Beside(p)) => {
-            tracing::info!("the clip was busy, saved a copy with keys");
+            tracing::info!("the clip was open or edited, saved a copy with keys");
             say(
-                &format!("{name} was open, saved {} with your keys", name_of(&p)),
+                &format!("Left {name} as it is, saved {} with your keys", name_of(&p)),
                 false,
             );
         }
@@ -118,17 +118,16 @@ pub fn spawn(dir: PathBuf) {
     let Some(root) = dir.parent().map(Path::to_path_buf) else {
         return;
     };
-    let _ = std::fs::remove_dir_all(dir.join("work"));
     let _ = std::thread::Builder::new()
         .name("clips".into())
         .spawn(move || {
-            let mut seen = store::read_saves(&root)
-                .iter()
-                .map(|s| s.end_ms)
-                .max()
-                .unwrap_or(0);
+            let saves = store::read_saves(&root);
+            let mut seen = saves.iter().map(|s| s.end_ms).max().unwrap_or(0);
+            let clips: Vec<PathBuf> = saves.into_iter().map(|s| s.path).collect();
+            burn::tidy(&dir, &clips, crate::parent::alive);
             loop {
                 std::thread::sleep(LOOK);
+                tape::forget_old();
                 for saved in fresh(&store::read_saves(&root), seen) {
                     seen = seen.max(saved.end_ms);
                     handle(&dir, &saved);

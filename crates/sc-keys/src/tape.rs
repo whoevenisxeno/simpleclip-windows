@@ -15,6 +15,12 @@ pub fn recorded(from: f64, to: f64) -> Vec<Event> {
     TAPE.lock().map(|t| t.between(from, to)).unwrap_or_default()
 }
 
+pub fn forget_old() {
+    if let Ok(mut t) = TAPE.lock() {
+        t.forget_before(now() - KEEP);
+    }
+}
+
 pub fn now() -> f64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -157,7 +163,11 @@ impl Tape {
 
     pub fn push(&mut self, e: Event) {
         self.events.push_back(e);
-        while self.events.front().is_some_and(|f| e.at - f.at > KEEP) {
+        self.forget_before(e.at - KEEP);
+    }
+
+    pub fn forget_before(&mut self, at: f64) {
+        while self.events.front().is_some_and(|f| f.at < at) {
             self.events.pop_front();
         }
     }
@@ -358,5 +368,7 @@ mod tests {
             .iter()
             .all(|e| e.at >= 4800.0 - LOOK_BACK && e.at <= 5000.0));
         assert_eq!(part.len(), 1);
+        t.forget_before(9_000_000.0);
+        assert!(t.is_empty(), "nothing stays once the typing stops");
     }
 }

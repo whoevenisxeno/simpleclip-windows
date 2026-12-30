@@ -44,7 +44,7 @@ fn burn_one(dir: &Path, clip: &Path, o: &Options) -> Result<burn::Outcome, Strin
         &events,
         &s,
         draw::font().as_ref(),
-        &dir.join("work"),
+        &burn::work_dir(dir),
     )
 }
 
@@ -98,7 +98,12 @@ fn attach_console() {
 
 fn init_logging(dir: &Path) -> Option<tracing_appender::non_blocking::WorkerGuard> {
     let logs = dir.parent()?.parent()?.join("logs");
-    let appender = tracing_appender::rolling::daily(logs, "sc-keys.log");
+    let appender = tracing_appender::rolling::Builder::new()
+        .rotation(tracing_appender::rolling::Rotation::DAILY)
+        .filename_prefix("sc-keys.log")
+        .max_log_files(5)
+        .build(logs)
+        .ok()?;
     let (writer, guard) = tracing_appender::non_blocking(appender);
     tracing_subscriber::fmt()
         .with_writer(writer)
