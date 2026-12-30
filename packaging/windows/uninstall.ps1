@@ -14,10 +14,27 @@ Remove-ItemProperty 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run' -Name 
 Remove-Item "HKCU:\Software\Classes\AppUserModelId\SimpleClip" -Recurse -ErrorAction SilentlyContinue
 Remove-Item (Join-Path ([Environment]::GetFolderPath('Programs')) 'SimpleClip.lnk') -ErrorAction SilentlyContinue
 
-$userPath = [Environment]::GetEnvironmentVariable('Path', 'User')
-if ($userPath) {
-    $kept = ($userPath -split ';' | Where-Object { $_ -and $_ -ne $InstallDir }) -join ';'
-    [Environment]::SetEnvironmentVariable('Path', $kept, 'User')
+# Read and written as it is stored, so entries like %USERPROFILE%\bin stay that way.
+$key = [Microsoft.Win32.Registry]::CurrentUser.CreateSubKey('Environment')
+$userPath = [string]$key.GetValue('Path', '', 'DoNotExpandEnvironmentNames')
+if (($userPath -split ';') -contains $InstallDir) {
+    $key.SetValue('Path', (($userPath -split ';' | Where-Object { $_ -and $_ -ne $InstallDir }) -join ';'), 'ExpandString')
+    # Clearing a variable that isn't there only tells Windows that PATH changed.
+    [Environment]::SetEnvironmentVariable('SimpleClipPath', $null, 'User')
+}
+
+$data = Join-Path $env:LOCALAPPDATA 'SimpleClip\data'
+foreach ($addon in Get-ChildItem "$data\addons" -Directory -ErrorAction SilentlyContinue) {
+    $exe = Join-Path $addon.FullName "sc-$($addon.Name).exe"
+    if (-not (Test-Path $exe)) { continue }
+    Get-Process "sc-$($addon.Name)" -ErrorAction SilentlyContinue | Where-Object { $_.Path -eq $exe } | Stop-Process -Force
+    # These two would delete the keys and the transcripts.
+    if ($addon.Name -notin 'share', 'transcribe') {
+        Start-Process $exe '--uninstall' -WorkingDirectory $InstallDir -WindowStyle Hidden -Wait
+    }
+}
+foreach ($folder in 'addons', 'logs', 'thumbs', 'update') {
+    Remove-Item "$data\$folder" -Recurse -Force -ErrorAction SilentlyContinue
 }
 
 if ($PSScriptRoot -like "$InstallDir*") {
@@ -30,6 +47,9 @@ else {
 if ($RemoveData) {
     Remove-Item (Join-Path $env:APPDATA 'SimpleClip') -Recurse -Force -ErrorAction SilentlyContinue
     Remove-Item (Join-Path $env:LOCALAPPDATA 'SimpleClip') -Recurse -Force -ErrorAction SilentlyContinue
-    Write-Host 'Removed settings and logs. Clips in your Videos\SimpleClip folder were left alone.'
+    Write-Host 'Removed settings, transcripts and sharing keys. Clips in your Videos\SimpleClip folder were left alone.'
+}
+else {
+    Write-Host 'Your clips, settings, bookmarks, notes, transcripts and sharing keys were kept.'
 }
 Write-Host 'SimpleClip removed.' -ForegroundColor Green

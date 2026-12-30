@@ -9,7 +9,9 @@ $ErrorActionPreference = 'Stop'
 $src = $PSScriptRoot
 if (-not (Test-Path "$src\scd.exe")) { throw "scd.exe not found next to install.ps1 - run this from the dist\SimpleClip folder." }
 
+$ErrorActionPreference = 'Continue'
 if (Test-Path "$InstallDir\sc.exe") { & "$InstallDir\sc.exe" quit 2>$null | Out-Null }
+$ErrorActionPreference = 'Stop'
 Get-Process scd, sc-gui -ErrorAction SilentlyContinue |
     Where-Object { $_.Path -like "$InstallDir\*" } | Stop-Process -Force
 Start-Sleep -Milliseconds 500
@@ -27,14 +29,26 @@ $lnk.Description = 'SimpleClip instant replay'
 $lnk.Save()
 
 if (-not $NoPath) {
-    $userPath = [Environment]::GetEnvironmentVariable('Path', 'User')
+    # Read and written as it is stored, so entries like %USERPROFILE%\bin stay that way.
+    $key = [Microsoft.Win32.Registry]::CurrentUser.CreateSubKey('Environment')
+    $userPath = [string]$key.GetValue('Path', '', 'DoNotExpandEnvironmentNames')
     if (($userPath -split ';') -notcontains $InstallDir) {
-        [Environment]::SetEnvironmentVariable('Path', ($userPath.TrimEnd(';') + ";$InstallDir"), 'User')
+        $key.SetValue('Path', "$($userPath.TrimEnd(';'));$InstallDir".TrimStart(';'), 'ExpandString')
+        # Clearing a variable that isn't there only tells Windows that PATH changed.
+        [Environment]::SetEnvironmentVariable('SimpleClipPath', $null, 'User')
         Write-Host "Added $InstallDir to your PATH (open a new terminal to use 'sc')."
     }
 }
 
-if (-not $NoAutostart) {
+if ($NoAutostart) {
+    # The app starts with Windows unless its settings say otherwise.
+    $config = Join-Path $env:APPDATA 'SimpleClip\config\config.toml'
+    $settings = if (Test-Path $config) { [IO.File]::ReadAllText($config) } else { "[general]`nautostart = false`n" }
+    New-Item -ItemType Directory -Force (Split-Path $config) | Out-Null
+    [IO.File]::WriteAllText($config, ($settings -replace '(?m)^autostart = true', 'autostart = false'))
+    Remove-ItemProperty 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run' -Name 'SimpleClip' -ErrorAction SilentlyContinue
+}
+else {
     Set-ItemProperty 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run' -Name 'SimpleClip' -Value "`"$InstallDir\scd.exe`""
     Write-Host 'The daemon will start when you sign in (toggle it from the tray icon).'
 }
