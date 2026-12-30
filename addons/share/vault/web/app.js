@@ -277,9 +277,10 @@ function drawResults() {
       onclick: () => { view.search = ""; $("#search").value = ""; $("#search").focus(); drawResults(); },
     }, "Clear search")));
   } else if (!folders.length) {
-    out.push(empty("No clips here yet", view.place === "mine"
-      ? "Only you see this folder here. Send a clip to it from SimpleClip and it shows up."
-      : "Send a clip to the vault from SimpleClip and it shows up here."));
+    let text = "Send a clip to the vault from SimpleClip and it shows up here.";
+    if (view.place === "mine") text = "Only you see this folder here. Send a clip to it from SimpleClip and it shows up.";
+    else if (vault.info.role === "viewer") text = "When someone adds a clip it shows up here.";
+    out.push(empty("No clips here yet", text));
   }
   box.replaceChildren(...out);
 }

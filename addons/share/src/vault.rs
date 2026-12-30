@@ -10,7 +10,7 @@ use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 const PREFIX: &str = "SCV1-";
 /// The vault server released with this version of the add-on.
@@ -24,6 +24,21 @@ const PIECE: usize = 4 * 1024 * 1024;
 /// A download asks for the file in parts of this size, several at once.
 const GET_PIECE: u64 = 8 * 1024 * 1024;
 const GET_AT_ONCE: u64 = 4;
+
+/// How long a piece is tried again after the connection is lost.
+const KEEP_TRYING: Duration = Duration::from_secs(90);
+/// Older vaults hold on to a lost connection for a minute.
+const OLD_VAULT_LETS_GO: Duration = Duration::from_secs(if cfg!(test) { 2 } else { 65 });
+/// What the vault says while an earlier try of the same piece is not over.
+const STILL_ARRIVING: &str = "that piece is still arriving";
+
+/// Waits, but not past being told to stop.
+fn pause(time: Duration, halt: &AtomicBool) {
+    let end = Instant::now() + time;
+    while Instant::now() < end && !halt.load(Ordering::SeqCst) {
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
 
 /// A piece on its way out, counting what has gone so progress moves smoothly,
 /// and stopping part way when asked to.
@@ -785,7 +800,10 @@ impl Client {
         sent: &AtomicU64,
         halt: &AtomicBool,
     ) -> Result<(), String> {
+        let size = data.len() as u64;
         let mut tries = 0;
+        // When the connection was first and last lost.
+        let mut lost: Option<(Instant, Instant)> = None;
         loop {
             let mut body = Counted {
                 data,
@@ -795,22 +813,43 @@ impl Client {
             };
             let res = self
                 .request("PUT", path)
-                .set("Content-Length", &data.len().to_string())
+                .set("Content-Length", &size.to_string())
                 .send(&mut body);
             let went = body.at as u64;
-            match res {
-                Err(ureq::Error::Transport(_)) if tries < 3 && !halt.load(Ordering::SeqCst) => {
-                    sent.fetch_sub(went, Ordering::Relaxed);
-                    tries += 1;
-                    std::thread::sleep(Duration::from_secs(tries));
+            let halted = halt.load(Ordering::SeqCst);
+            match (res, lost) {
+                // A proxy in front of the vault answers with these when it loses it.
+                (
+                    Err(ureq::Error::Transport(_) | ureq::Error::Status(502..=504 | 520..=530, _)),
+                    _,
+                ) if !halted && lost.is_none_or(|(first, _)| first.elapsed() < KEEP_TRYING) => {
+                    let now = Instant::now();
+                    lost = Some((lost.map_or(now, |(first, _)| first), now));
                 }
-                // The earlier try arrived and only its answer got lost.
-                Err(ureq::Error::Status(409, _)) if tries > 0 => {
-                    sent.fetch_add(data.len() as u64 - went, Ordering::Relaxed);
-                    return Ok(());
+                (Err(e @ ureq::Error::Status(409, _)), Some((first, last))) if !halted => {
+                    let why = explain(e);
+                    if why == STILL_ARRIVING {
+                        if first.elapsed() >= KEEP_TRYING {
+                            return Err(why);
+                        }
+                    } else if last.elapsed() < OLD_VAULT_LETS_GO {
+                        // An older vault says the same when the piece is there and
+                        // when its first try still hangs on, so ask again once
+                        // that one is sure to be over.
+                        sent.fetch_sub(went, Ordering::Relaxed);
+                        pause(OLD_VAULT_LETS_GO - last.elapsed(), halt);
+                        continue;
+                    } else {
+                        // The earlier try arrived and only its answer got lost.
+                        sent.fetch_add(size - went, Ordering::Relaxed);
+                        return Ok(());
+                    }
                 }
-                other => return Self::ok(other).map(|_| ()),
+                (other, _) => return Self::ok(other).map(|_| ()),
             }
+            sent.fetch_sub(went, Ordering::Relaxed);
+            tries += 1;
+            pause(Duration::from_secs(tries.min(5)), halt);
         }
     }
 
@@ -1068,8 +1107,7 @@ impl Client {
             if safe::is_clip_name(&name) && !safe::looks_like_media(&part, &name) {
                 return Err("it is not really a video or picture, so it was deleted".into());
             }
-            let to = safe::free_path(into, &name);
-            std::fs::rename(&part, &to).map_err(write)?;
+            let to = safe::settle(&part, into, &name).map_err(write)?;
             safe::mark_from_internet(&to);
             Ok(to)
         };
@@ -1084,6 +1122,58 @@ impl Client {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io::{BufRead, BufReader};
+
+    /// Sends one piece to a stand-in vault that gives these answers in turn.
+    /// None takes the piece and lets the connection drop.
+    fn piece_against(answers: &'static [Option<(u16, &str)>]) -> (Result<(), String>, u64) {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let vault = std::thread::spawn(move || {
+            for answer in answers {
+                let (mut socket, _) = listener.accept().unwrap();
+                let mut reader = BufReader::new(socket.try_clone().unwrap());
+                let mut line = String::new();
+                while reader.read_line(&mut line).unwrap() > 2 {
+                    line.clear();
+                }
+                reader.read_exact(&mut [0; 1000]).unwrap();
+                if let Some((status, why)) = answer {
+                    let body = format!(r#"{{"error":"{why}"}}"#);
+                    write!(
+                        socket,
+                        "HTTP/1.1 {status} x\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    )
+                    .unwrap();
+                }
+            }
+        });
+        let client = Client::new(&url, "token-token-token-token").unwrap();
+        let sent = AtomicU64::new(0);
+        let halt = AtomicBool::new(false);
+        let got = client.send_piece("/v1/upload/x?offset=0", &[7; 1000], &sent, &halt);
+        vault.join().unwrap();
+        (got, sent.into_inner())
+    }
+
+    #[test]
+    fn a_piece_is_tried_again_until_the_vault_is_sure_to_have_it() {
+        const WRONG: &str = "wrong place in the upload";
+        // The answer got lost, and the vault says it has the piece.
+        assert_eq!(piece_against(&[None, Some((200, ""))]), (Ok(()), 1000));
+        // The first try still hangs on, then the vault lets go of it.
+        let held = &[None, Some((409, STILL_ARRIVING)), Some((200, ""))];
+        assert_eq!(piece_against(held), (Ok(()), 1000));
+        // An older vault held on to it as well, but could not say so.
+        let old = &[None, Some((409, WRONG)), Some((200, ""))];
+        assert_eq!(piece_against(old), (Ok(()), 1000));
+        // It says it again once nothing can hang on: the piece is there.
+        let there = &[None, Some((409, WRONG)), Some((409, WRONG))];
+        assert_eq!(piece_against(there), (Ok(()), 1000));
+        // Without a lost connection it is a real refusal.
+        assert_eq!(piece_against(&[Some((409, WRONG))]).0, Err(WRONG.into()));
+    }
 
     #[test]
     fn other_files_have_a_tree_of_their_own() {

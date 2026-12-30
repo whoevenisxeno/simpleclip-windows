@@ -58,8 +58,7 @@ fn button(request: inbox::Request, hosted: bool) {
 
 /// SimpleClip asks this after a clip is edited: is there a vault to offer?
 fn offer() {
-    let settings = data::load();
-    let connected = settings.terms >= data::TERMS && settings.vault.is_some();
+    let connected = data::load().is_ok_and(|s| s.terms >= data::TERMS && s.vault.is_some());
     let answer = if connected {
         serde_json::json!({ "offer": true })
     } else {
@@ -70,7 +69,7 @@ fn offer() {
 
 /// SimpleClip calls this before deleting the add-on.
 fn uninstall() {
-    if let Some(port) = data::load().mapped_port {
+    if let Some(port) = data::load().ok().and_then(|s| s.mapped_port) {
         let _ = net::close_router(port);
     }
     let _ = data::wipe();

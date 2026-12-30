@@ -335,7 +335,7 @@ fn hosting_card(app: &mut App, ui: &mut egui::Ui, ctx: &egui::Context) {
                             app.copied = Some(std::time::Instant::now());
                         }
                         if app.copied.is_some_and(|t| t.elapsed().as_secs() < 4) {
-                            ui.label(RichText::new("Copied").color(p.green));
+                            ui.label(RichText::new("Copied").color(theme::readable(p.green, p.text, &[p.card])));
                         }
                     });
                     let short: String = code.chars().take(56).collect();
@@ -468,11 +468,11 @@ fn connect(app: &mut App) {
         match code.tunnel {
             Some(host) => {
                 app.connecting = Some("Connecting through their Cloudflare tunnel\u{2026}".into());
-                app.node.connect_through(direct, host, code.key);
+                app.node.connect_through(direct, host, code.key, true);
             }
             None => {
                 app.connecting = Some("Connecting\u{2026}".into());
-                app.node.connect(direct, Some(code.key));
+                app.node.connect(direct, Some(code.key), true);
             }
         }
     } else {

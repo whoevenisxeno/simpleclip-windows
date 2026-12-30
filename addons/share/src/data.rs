@@ -4,6 +4,7 @@
 use crate::safe;
 use crate::wire::{self, Keys};
 use serde::{Deserialize, Serialize};
+use std::io::{ErrorKind, Write};
 use std::path::PathBuf;
 
 /// Raise this when the safety notice changes enough to be accepted again.
@@ -178,39 +179,83 @@ fn file() -> PathBuf {
     dir().join("settings.json")
 }
 
-pub fn load() -> Settings {
-    let mut s: Settings = std::fs::read_to_string(file())
-        .ok()
-        .and_then(|t| serde_json::from_str(&t).ok())
-        .unwrap_or_default();
+/// The settings, new ones only when there are none yet. A file that can't be
+/// read is an error, so nobody saves over the friends and vault in it.
+pub fn load() -> Result<Settings, String> {
+    let mut s: Settings = match std::fs::read(file()) {
+        Ok(bytes) => serde_json::from_slice(&bytes).map_err(|e| e.to_string())?,
+        Err(e) if e.kind() == ErrorKind::NotFound => Settings::default(),
+        Err(e) => return Err(e.to_string()),
+    };
     if s.name.is_empty() {
         s.name = "Player".into();
     }
-    s
+    Ok(s)
+}
+
+/// Keeps a damaged file under another name. An error means it is still in
+/// place, and must not be written over.
+pub fn set_aside(name: &str) -> Result<PathBuf, String> {
+    safe::settle(&dir().join(name), &dir(), &format!("{name}.bad"))
+        .map_err(|e| format!("{name} can't be read or moved out of the way: {e}"))
+}
+
+/// The settings to start with, and what to tell the user if the old ones were
+/// lost.
+pub fn load_or_reset() -> Result<(Settings, Option<String>), String> {
+    let why = match load() {
+        Ok(s) => return Ok((s, None)),
+        Err(why) => why,
+    };
+    let kept = set_aside("settings.json")?;
+    Ok((
+        load()?,
+        Some(format!(
+            "Your sharing settings couldn't be read ({why}), so they start over: friends, blocks and \
+             the vault have to be added again. The old file is kept as {}",
+            kept.display()
+        )),
+    ))
 }
 
 pub fn save(s: &Settings) -> Result<(), String> {
     let write = || -> std::io::Result<()> {
         std::fs::create_dir_all(dir())?;
         let tmp = dir().join("settings.json.tmp");
-        std::fs::write(&tmp, serde_json::to_string_pretty(s).unwrap_or_default())?;
+        let mut out = std::fs::File::create(&tmp)?;
+        out.write_all(serde_json::to_string_pretty(s)?.as_bytes())?;
+        // On the disk before it takes the old one's place, or a power cut
+        // could leave neither.
+        out.sync_all()?;
+        drop(out);
         std::fs::rename(tmp, file())
     };
     write().map_err(|e| format!("couldn't save your sharing settings: {e}"))
 }
 
-/// This PC's long-term identity, made once. Friends recognise you by it.
-pub fn identity() -> Result<Keys, String> {
+/// This PC's long-term identity, made once. Friends recognise you by it. With
+/// it comes what to tell the user if the old one was lost.
+pub fn identity() -> Result<(Keys, Option<String>), String> {
     let path = dir().join("identity.key");
-    let stored = std::fs::read(&path)
-        .ok()
-        .and_then(|b| unprotect(&b))
-        .filter(|b| b.len() == 64);
-    if let Some(b) = stored {
-        return Ok(Keys {
-            public: b[32..].try_into().map_err(|_| "bad identity file")?,
-            private: b[..32].to_vec(),
-        });
+    let mut lost = None;
+    match std::fs::read(&path) {
+        Ok(sealed) => {
+            if let Some(b) = unprotect(&sealed).filter(|b| b.len() == 64) {
+                let keys = Keys {
+                    public: b[32..].try_into().map_err(|_| "bad identity file")?,
+                    private: b[..32].to_vec(),
+                };
+                return Ok((keys, None));
+            }
+            let kept = set_aside("identity.key")?;
+            lost = Some(format!(
+                "Windows couldn't unlock your sharing identity, so this PC has a new one. Your friends will \
+                 be asked about you as if you were new. The old file is kept as {}",
+                kept.display()
+            ));
+        }
+        Err(e) if e.kind() == ErrorKind::NotFound => {}
+        Err(e) => return Err(format!("your sharing key can't be read: {e}")),
     }
     let keys = wire::generate_keys();
     let mut plain = keys.private.clone();
@@ -218,7 +263,7 @@ pub fn identity() -> Result<Keys, String> {
     let sealed = protect(&plain).ok_or("Windows couldn't encrypt your sharing key")?;
     std::fs::create_dir_all(dir()).map_err(|e| e.to_string())?;
     std::fs::write(path, sealed).map_err(|e| format!("couldn't save your sharing key: {e}"))?;
-    Ok(keys)
+    Ok((keys, lost))
 }
 
 /// Deletes every trace of the add-on's own data. Clips are never touched.
@@ -287,6 +332,64 @@ mod tests {
         assert!(!sealed.windows(11).any(|w| w == b"vault token"));
         assert_eq!(unprotect(&sealed).unwrap(), b"vault token");
         assert_eq!(unprotect(b"junk"), None);
+    }
+
+    /// The only test that touches the data folder, since it moves it.
+    #[test]
+    fn a_damaged_file_is_kept_and_never_saved_over() {
+        let folder = std::env::temp_dir().join(format!("sc-share-data-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&folder);
+        std::env::set_var("SC_SHARE_DATA", &folder);
+        let (fresh, said) = load_or_reset().unwrap();
+        assert!(
+            fresh.name == "Player" && said.is_none(),
+            "nothing there yet is no loss"
+        );
+        let (mine, said) = identity().unwrap();
+        assert!(said.is_none());
+        let (again, said) = identity().unwrap();
+        assert!(again.public == mine.public && said.is_none());
+
+        save(&Settings {
+            name: "ann".into(),
+            ..Default::default()
+        })
+        .unwrap();
+        assert_eq!(load_or_reset().unwrap().0.name, "ann");
+        for bad in [&b"{\"name\":\"ann\",\"blo"[..], b"", b"\xff\xfe"] {
+            std::fs::write(file(), bad).unwrap();
+            assert!(load().is_err());
+            let (fresh, said) = load_or_reset().unwrap();
+            assert!(fresh.name == "Player" && said.is_some());
+        }
+        std::fs::write(folder.join("identity.key"), b"junk").unwrap();
+        let (new, said) = identity().unwrap();
+        assert!(new.public != mine.public && said.is_some());
+        let mut kept: Vec<Vec<u8>> = std::fs::read_dir(&folder)
+            .unwrap()
+            .map(|f| f.unwrap().path())
+            .filter(|f| f.extension().is_some_and(|e| e == "bad"))
+            .map(|f| std::fs::read(f).unwrap())
+            .collect();
+        kept.sort();
+        assert_eq!(
+            kept,
+            [&b""[..], b"junk", b"{\"name\":\"ann\",\"blo", b"\xff\xfe"]
+        );
+
+        // Held open by another program: it is not damaged, so nothing moves.
+        save(&Settings::default()).unwrap();
+        use std::os::windows::fs::OpenOptionsExt;
+        let held = std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(0)
+            .open(file())
+            .unwrap();
+        assert!(load_or_reset().is_err());
+        drop(held);
+        assert!(load().is_ok());
+        std::env::remove_var("SC_SHARE_DATA");
+        let _ = std::fs::remove_dir_all(&folder);
     }
 
     #[test]

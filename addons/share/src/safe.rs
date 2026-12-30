@@ -185,17 +185,24 @@ pub fn head_matches(head: &[u8; 12], ext: &str) -> bool {
     }
 }
 
-/// `dir/name`, or `dir/name (2)` and so on. Nothing is ever overwritten.
-pub fn free_path(dir: &Path, name: &str) -> PathBuf {
-    let first = dir.join(name);
-    if !first.exists() {
-        return first;
-    }
+/// Moves a finished file to `dir/name`, or `dir/name (2)` and so on. The name
+/// is claimed first, so two that finish together never share one.
+pub fn settle(part: &Path, dir: &Path, name: &str) -> std::io::Result<PathBuf> {
     let (stem, ext) = name.rsplit_once('.').unwrap_or((name, ""));
-    (2..)
-        .map(|n| dir.join(format!("{stem} ({n}).{ext}")))
-        .find(|p| !p.exists())
-        .unwrap_or(first)
+    let mut to = dir.join(name);
+    let mut n = 2;
+    while let Err(e) = std::fs::File::create_new(&to) {
+        if e.kind() != std::io::ErrorKind::AlreadyExists {
+            return Err(e);
+        }
+        to = dir.join(format!("{stem} ({n}).{ext}"));
+        n += 1;
+    }
+    if let Err(e) = std::fs::rename(part, &to) {
+        let _ = std::fs::remove_file(&to);
+        return Err(e);
+    }
+    Ok(to)
 }
 
 /// Tags a received file as coming from the internet, like a browser does.
@@ -358,7 +365,23 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("sc-share-safe-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join("a.mp4"), b"\0\0\0\x18ftypmp42").unwrap();
-        assert_eq!(free_path(&dir, "a.mp4"), dir.join("a (2).mp4"));
+        let gone = settle(&dir.join("missing.part"), &dir, "c.mp4");
+        assert!(gone.is_err() && !dir.join("c.mp4").exists());
+        // Finishing at the same moment, each still gets a name of its own.
+        std::thread::scope(|s| {
+            for i in 0..16u8 {
+                let dir = &dir;
+                s.spawn(move || {
+                    let part = dir.join(format!("{i}.part"));
+                    std::fs::write(&part, [i]).unwrap();
+                    let to = settle(&part, dir, "a.mp4").unwrap();
+                    assert_eq!(std::fs::read(to).unwrap(), [i]);
+                });
+            }
+        });
+        for n in 2..18 {
+            assert!(dir.join(format!("a ({n}).mp4")).exists(), "{n}");
+        }
         assert!(looks_like_media(&dir.join("a.mp4"), "a.mp4"));
         std::fs::write(dir.join("b.mp4"), b"MZ this is a program").unwrap();
         assert!(!looks_like_media(&dir.join("b.mp4"), "b.mp4"));

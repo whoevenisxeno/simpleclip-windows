@@ -6,6 +6,7 @@ import hashlib
 import http.client
 import io
 import json
+import os
 import socket
 import time
 import tempfile
@@ -51,7 +52,13 @@ class VaultTest(unittest.TestCase):
         path.write_text(json.dumps({**json.loads(path.read_text()), **changes}))
 
     def add(self, name, role):
-        key = self.run_cli("add-user", name, "--role", role).strip().splitlines()[-1]
+        return self.token_in(self.run_cli("add-user", name, "--role", role))
+
+    def vault_key(self, name):
+        return self.token_in(self.run_cli("new-key", name))
+
+    def token_in(self, said):
+        key = next(line for line in said.splitlines() if line.startswith("SCV1-"))
         raw = key.removeprefix("SCV1-")
         return json.loads(server.base64.urlsafe_b64decode(raw + "=" * (-len(raw) % 4)))["t"]
 
@@ -257,6 +264,14 @@ class VaultTest(unittest.TestCase):
         by_key = self.sign_in("ann").split(";")[0]
         self.set_password("ann", "another one")
         self.assertEqual([works(cookie), works(by_key)], [False, True])
+        cookie = enter("ann", "another one")[1]
+        # A stolen key could have been used to set the password, so a new key ends both.
+        self.assertIn("password", self.run_cli("new-key", "ann"))
+        self.assertEqual([works(cookie), works(by_key), enter("ann", "another one")[0]], [False, False, 401])
+        self.assertNotIn("password", self.vault.users()[0])
+        self.keys["ann"] = self.vault_key("ann")
+        by_key = self.sign_in("ann").split(";")[0]
+        self.set_password("ann", "another one")
         cookie = enter("ann", "another one")[1]
         self.set_password("ann", "", "--remove")
         self.assertEqual([works(cookie), works(by_key), enter("ann", "another one")[0]], [False, True, 401])
@@ -538,8 +553,12 @@ class VaultTest(unittest.TestCase):
         self.assertEqual(self.call("bob", "PUT", url, bytes(20))[0], 404)
         self.assertEqual(self.call("ann", "PUT", f"/v1/upload/{upload_id}?offset=18", bytes(5))[0], 413)
         self.assertEqual(self.call("ann", "PUT", f"/v1/upload/{upload_id}?offset=5", bytes(5))[0], 200)
-        # Nothing may be written over what has already arrived.
-        for offset, length in ((5, 5), (3, 3), (9, 4), (0, 20)):
+        # Nothing may be written over what has already arrived. The very same
+        # piece again means its answer got lost, so that is a success.
+        self.assertEqual(self.call("ann", "PUT", f"/v1/upload/{upload_id}?offset=5", b"other")[0], 200)
+        self.assertEqual(self.vault.uploads[upload_id]["part"].read_bytes(), bytes(10))
+        self.assertEqual(self.vault.uploads[upload_id]["done"], 5)
+        for offset, length in ((5, 4), (3, 3), (9, 4), (0, 20)):
             got = self.call("ann", "PUT", f"/v1/upload/{upload_id}?offset={offset}", bytes(length))
             self.assertEqual(got[0], 409, (offset, length))
         self.assertEqual(self.call("ann", "POST", f"/v1/upload/{upload_id}/finish", {})[0], 409)
@@ -573,6 +592,44 @@ class VaultTest(unittest.TestCase):
         status, saved = self.call("ann", "POST", f"/v1/upload/{got['id']}/finish", {})
         self.assertEqual(status, 200, saved)
         self.assertEqual(self.names("ann", "shared"), ["p.mp4"])
+
+    def cut_off_piece(self):
+        """An upload whose only piece stopped half way, with the line still open."""
+        body = {"folder": "shared", "name": "p.mp4", "size": len(CLIP),
+                "sha256": hashlib.sha256(CLIP).hexdigest()}
+        upload_id = self.call("ann", "POST", "/v1/upload", body)[1]["id"]
+        line = socket.create_connection(self.http.server_address, timeout=5)
+        self.addCleanup(line.close)
+        self.line = line
+        line.sendall(f"PUT /v1/upload/{upload_id}?offset=0 HTTP/1.1\r\nHost: v\r\n"
+                     f"Authorization: Bearer {self.keys['ann']}\r\n"
+                     f"Content-Length: {len(CLIP)}\r\n\r\n".encode() + CLIP[:1000])
+        for _ in range(100):
+            if self.vault.uploads[upload_id]["busy"]:
+                return upload_id
+            time.sleep(0.02)
+        self.fail("the piece never began")
+
+    def test_a_piece_sent_again_after_the_line_went_dead_takes_over(self):
+        upload_id = self.cut_off_piece()
+        if os.name == "nt":
+            # Windows does not wake a reader whose socket is shut down here.
+            hang_up, server.hang_up = server.hang_up, lambda _: self.line.close()
+            self.addCleanup(setattr, server, "hang_up", hang_up)
+        began = time.monotonic()
+        self.assertEqual(self.call("ann", "PUT", f"/v1/upload/{upload_id}?offset=0", CLIP)[0], 200)
+        self.assertLess(time.monotonic() - began, 5)
+        self.assertEqual(self.call("ann", "POST", f"/v1/upload/{upload_id}/finish", {})[0], 200)
+        self.assertEqual(self.call("ann", "GET", "/v1/file?path=shared/p.mp4")[1], CLIP)
+
+    def test_a_piece_whose_first_try_hangs_on_is_told_apart_from_a_wrong_one(self):
+        upload_id = self.cut_off_piece()
+        hang_up, server.hang_up = server.hang_up, lambda _: None
+        self.addCleanup(setattr, server, "hang_up", hang_up)
+        wait, server.PIECE_HANDOVER = server.PIECE_HANDOVER, 0.1
+        self.addCleanup(setattr, server, "PIECE_HANDOVER", wait)
+        self.assertEqual(self.call("ann", "PUT", f"/v1/upload/{upload_id}?offset=0", CLIP),
+                         (409, {"error": server.STILL_ARRIVING}))
 
     def test_members_sharing_now_are_listed_to_the_others_only_for_a_while(self):
         code = "SC1-" + "A" * 60
@@ -705,6 +762,36 @@ class VaultTest(unittest.TestCase):
         self.upload("ann", "mine", "secret.mp4")
         self.assertEqual(self.ranged("bob", "bytes=0-9", "mine/secret.mp4")[0], 404)
 
+    def test_a_preview_that_cannot_be_made_smaller_is_not_tried_again(self):
+        calls = []
+        self.vault.ffmpeg = "ffmpeg"
+        self.vault.run_ffmpeg = lambda *a, **k: calls.append(a) or b""
+        (self.vault.thumbs / "broken").write_bytes(b"\x89PNG\r\n\x1a\nnot really")
+        self.config(web_page=True)
+        for _ in range(3):
+            self.vault.make_missing_previews()
+        self.assertEqual(len(calls), 1)
+
+    def test_cleaning_up_survives_files_that_vanish_meanwhile(self):
+        (self.vault.thumbs / "a.tmp").write_bytes(b"x")
+        bin_dir = self.vault.trash / "1-abcd"
+        bin_dir.mkdir()
+        (bin_dir / "a.mp4").write_bytes(CLIP)
+        stat, seen = Path.stat, []
+
+        def gone(path, **options):
+            if path.name in ("a.tmp", "a.mp4"):
+                seen.append(path.name)
+                raise FileNotFoundError(path)
+            return stat(path, **options)
+
+        Path.stat = gone
+        try:
+            self.vault.clean()
+        finally:
+            Path.stat = stat
+        self.assertIn("a.tmp", seen)
+
     def test_the_server_makes_a_missing_preview_once(self):
         self.upload("ann", "shared", "a.mp4")
         png = b"\x89PNG\r\n\x1a\nmade here"
@@ -782,6 +869,37 @@ class VaultTest(unittest.TestCase):
         self.vault.config["quota_gb"] = 0.0000001
         self.assertEqual(self.post("bob", "/v1/copy", copy), 507)
 
+    def test_a_long_copy_holds_its_space_and_leaves_the_vault_free(self):
+        self.upload("ann", "shared", "a.mp4")
+        go, begun, original = threading.Event(), threading.Event(), server.shutil.copyfileobj
+
+        def slow(*args):
+            begun.set()
+            go.wait(10)
+            return original(*args)
+
+        server.shutil.copyfileobj = slow
+        self.addCleanup(setattr, server.shutil, "copyfileobj", original)
+        got = []
+        copy = {"path": "shared/a.mp4", "folder": "mine"}
+        thread = threading.Thread(target=lambda: got.append(self.post("bob", "/v1/copy", copy)))
+        thread.start()
+        try:
+            self.assertTrue(begun.wait(5))
+            self.assertEqual(self.names("ann", "shared"), ["a.mp4"])
+            self.assertEqual(self.names("bob", "mine"), [])
+            self.vault.config["quota_gb"] = 2.5 * len(CLIP) / server.GB
+            self.assertEqual(self.post("ann", "/v1/copy", copy), 507)
+            # The clip may go while it is being copied. The copy is still whole.
+            if server.os.name != "nt":
+                self.assertEqual(self.post("ann", "/v1/delete", {"path": "shared/a.mp4"}), 200)
+        finally:
+            go.set()
+            thread.join()
+        self.assertEqual(got, [200])
+        self.assertEqual(self.call("bob", "GET", "/v1/file?path=mine/a.mp4")[1], CLIP)
+        self.assertEqual((self.vault.copies, list(self.vault.uploads_dir.iterdir())), ({}, []))
+
     def test_forwarded_address_is_trusted_only_from_loopback(self):
         for _ in range(server.FAIL_LIMIT):
             self.call("nobody", "GET", "/v1/info", headers={"CF-Connecting-IP": "203.0.113.5"})
@@ -820,6 +938,13 @@ class VaultTest(unittest.TestCase):
             conn.request("GET", f"/v1/hello?nonce={bad}")
             self.assertEqual(conn.getresponse().status, 400, bad)
             conn.close()
+
+    def test_the_proof_is_never_given_through_a_tunnel(self):
+        for name in ("CF-Connecting-IP", "CF-Ray", "X-Forwarded-For"):
+            got = self.raw(f"GET /v1/hello?nonce={'ab' * 16} HTTP/1.1\r\nHost: v\r\n"
+                           f"Connection: close\r\n{name}: 203.0.113.5\r\n\r\n")
+            self.assertTrue(got.startswith(b"HTTP/1.1 404"), got[:80])
+            self.assertNotIn(b"proof", got)
 
     def test_the_vault_id_survives_a_restart(self):
         first = self.call("ann", "GET", "/v1/info")[1]["id"]

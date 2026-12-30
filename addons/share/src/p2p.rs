@@ -444,17 +444,24 @@ impl Node {
         }
     }
 
-    /// Connects through a friend's Cloudflare quick tunnel.
-    pub fn connect_through(&self, direct: Vec<SocketAddr>, host: String, pin: [u8; 32]) {
+    /// Connects through a friend's Cloudflare quick tunnel. `settled` as in
+    /// `connect`.
+    pub fn connect_through(
+        &self,
+        direct: Vec<SocketAddr>,
+        host: String,
+        pin: [u8; 32],
+        settled: bool,
+    ) {
         let inner = self.inner.clone();
         std::thread::spawn(move || {
             // The same network or VPN is faster, so that is tried first.
-            if !direct.is_empty() && dial(&inner, &direct, Some(pin)).is_ok() {
+            if !direct.is_empty() && dial(&inner, &direct, Some(pin), settled).is_ok() {
                 return;
             }
             let result = crate::tunnel::dial(&host).and_then(|port| {
                 let local = SocketAddr::from((Ipv4Addr::LOCALHOST, port));
-                dial(&inner, &[local], Some(pin))
+                dial(&inner, &[local], Some(pin), settled)
             });
             if let Err(why) = result {
                 inner.emit(Event::ConnectFailed(why));
@@ -462,11 +469,14 @@ impl Node {
         });
     }
 
-    /// Tries each address in turn. `pin` comes from an invite code.
-    pub fn connect(&self, addrs: Vec<SocketAddr>, pin: Option<[u8; 32]>) {
+    /// Tries each address in turn. `pin` is the key the other end must hold.
+    /// `settled` when it came from the friend, so there is no safety code to
+    /// compare. A key a vault passed on is not settled: the vault could have
+    /// put another one in its place.
+    pub fn connect(&self, addrs: Vec<SocketAddr>, pin: Option<[u8; 32]>, settled: bool) {
         let inner = self.inner.clone();
         std::thread::spawn(move || {
-            if let Err(why) = dial(&inner, &addrs, pin) {
+            if let Err(why) = dial(&inner, &addrs, pin, settled) {
                 inner.emit(Event::ConnectFailed(why));
             }
         });
@@ -760,7 +770,12 @@ fn ask(inner: &Arc<Inner>, peer: &Peer) -> bool {
     yes
 }
 
-fn dial(inner: &Arc<Inner>, addrs: &[SocketAddr], pin: Option<[u8; 32]>) -> Result<(), String> {
+fn dial(
+    inner: &Arc<Inner>,
+    addrs: &[SocketAddr],
+    pin: Option<[u8; 32]>,
+    settled: bool,
+) -> Result<(), String> {
     let mut why = "no address to try".to_string();
     let mut link: Option<(Link, SocketAddr)> = None;
     for addr in addrs {
@@ -807,7 +822,7 @@ fn dial(inner: &Arc<Inner>, addrs: &[SocketAddr], pin: Option<[u8; 32]>) -> Resu
         key: link.remote,
         safety: link.safety.clone(),
     };
-    let verified = pin.is_some() || trusted;
+    let verified = (settled && pin.is_some()) || trusted;
     let inner = inner.clone();
     std::thread::spawn(move || run(&inner, link, peer, None, verified));
     Ok(())
@@ -1244,8 +1259,7 @@ fn keep(r: Incoming, dir: &Path, sha256: &str) -> Result<PathBuf, String> {
         if !safe::looks_like_media(&part, &name) {
             return Err("it is not really a video or picture, so it was deleted".to_string());
         }
-        let to = safe::free_path(dir, &name);
-        std::fs::rename(&part, &to).map_err(|e| format!("couldn't save: {e}"))?;
+        let to = safe::settle(&part, dir, &name).map_err(|e| format!("couldn't save: {e}"))?;
         safe::mark_from_internet(&to);
         Ok(to)
     };

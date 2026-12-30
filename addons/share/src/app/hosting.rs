@@ -7,6 +7,7 @@ use crate::{net, tunnel};
 use eframe::egui;
 use std::net::{Ipv4Addr, SocketAddrV4};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{self, Sender};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -37,13 +38,43 @@ pub enum Cloud {
     Failed(String),
 }
 
+/// Asks the router for one thing at a time, in the order they were asked, so
+/// removing the last rule can't take away the one just made.
+pub struct Queue(Sender<Box<dyn FnOnce() + Send>>);
+
+impl Default for Queue {
+    fn default() -> Self {
+        let (send, jobs) = mpsc::channel::<Box<dyn FnOnce() + Send>>();
+        std::thread::spawn(move || jobs.into_iter().for_each(|job| job()));
+        Self(send)
+    }
+}
+
+impl Queue {
+    fn ask<T: Send + 'static>(
+        &self,
+        ctx: &egui::Context,
+        work: impl FnOnce() -> T + Send + 'static,
+    ) -> Slot<T> {
+        let slot: Slot<T> = Arc::default();
+        let (out, ctx) = (slot.clone(), ctx.clone());
+        let _ = self.0.send(Box::new(move || {
+            let got = work();
+            if let Ok(mut g) = out.lock() {
+                *g = Some(got);
+            }
+            ctx.request_repaint();
+        }));
+        slot
+    }
+}
+
 #[derive(Default)]
 pub struct Hosting {
     pub way: Way,
     pub router: Router,
     pub cloud: Cloud,
-    /// A router answer that will arrive after the port was already closed.
-    late: Option<Slot<Result<net::RouterPort, String>>>,
+    queue: Queue,
     /// Looked up when sharing starts: is this a Public network?
     looking: Option<Slot<bool>>,
     pub on_public: bool,
@@ -83,7 +114,7 @@ impl App {
                 self.settings.mapped_port = Some(port);
                 self.store();
                 self.hosting.router =
-                    Router::Asking(background(ctx, move || net::open_router(port)));
+                    Router::Asking(self.hosting.queue.ask(ctx, move || net::open_router(port)));
             }
             Way::Tunnel => {
                 let cancel = Arc::new(AtomicBool::new(false));
@@ -118,17 +149,32 @@ impl App {
         }
         // Dropping a tunnel, finished or still starting, ends its program.
         self.hosting.cloud = Cloud::Off;
-        match std::mem::take(&mut self.hosting.router) {
-            Router::Asking(slot) => self.hosting.late = Some(slot),
-            _ => self.unmap(ctx),
-        }
+        self.hosting.router = Router::Off;
+        self.unmap(ctx);
     }
 
     /// Removes our router rule. It stays written down until that works, so
     /// quitting, the next start or an uninstall can try again.
     pub fn unmap(&mut self, ctx: &egui::Context) {
         if let Some(port) = self.settings.mapped_port {
-            self.hosting.unmapping = Some(background(ctx, move || net::close_router(port).is_ok()));
+            let queue = &self.hosting.queue;
+            self.hosting.unmapping = Some(queue.ask(ctx, move || net::close_router(port).is_ok()));
+        }
+    }
+
+    /// The same at the end of the program, which waits for it.
+    pub fn unmap_and_wait(&mut self) {
+        let Some(port) = self.settings.mapped_port else {
+            return;
+        };
+        let (done, wait) = mpsc::channel();
+        let _ = self.hosting.queue.0.send(Box::new(move || {
+            let _ = done.send(net::close_router(port).is_ok());
+        }));
+        // If it fails the port stays written down, so the next start or an
+        // uninstall tries again.
+        if wait.recv_timeout(Duration::from_secs(20)) == Ok(true) {
+            self.settings.mapped_port = None;
         }
     }
 
@@ -175,11 +221,6 @@ impl App {
         if let Some(public) = take(&mut self.hosting.looking) {
             self.hosting.on_public = public;
         }
-        if let Some(answer) = take(&mut self.hosting.late) {
-            if answer.is_ok() {
-                self.unmap(ctx);
-            }
-        }
         if let Some(removed) = take(&mut self.hosting.unmapping) {
             if removed && self.node.port().is_none() {
                 self.settings.mapped_port = None;
@@ -195,8 +236,9 @@ impl App {
             },
             Router::Open(r, since) if !r.permanent && since.elapsed() >= RENEW_EVERY => {
                 if let Some(port) = port {
+                    let queue = &self.hosting.queue;
                     self.hosting.router =
-                        Router::Asking(background(ctx, move || net::open_router(port)));
+                        Router::Asking(queue.ask(ctx, move || net::open_router(port)));
                 }
             }
             _ => {}
@@ -234,5 +276,32 @@ impl App {
                 );
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Sharing turned off and on again while the router is still busy.
+    #[test]
+    fn the_router_is_asked_in_order() {
+        let ctx = egui::Context::default();
+        let queue = Queue::default();
+        let rule = Arc::new(Mutex::new(false));
+        let set = |on: bool, wait: u64| {
+            let rule = rule.clone();
+            queue.ask(&ctx, move || {
+                std::thread::sleep(Duration::from_millis(wait));
+                *rule.lock().unwrap() = on;
+            })
+        };
+        let _first = set(true, 100);
+        let _off = set(false, 50);
+        let again = set(true, 0);
+        while again.lock().unwrap().is_none() {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(*rule.lock().unwrap(), "the old rule's removal came last");
     }
 }

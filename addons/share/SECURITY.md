@@ -46,8 +46,9 @@ or for any other damage.
   people you don't know well. The code holds your network or tunnel address. The
   server keeps it in memory only, for 90 seconds after it was last repeated, and
   does not log it. You still approve anyone not on your Always allow list. The
-  vault's owner can see it, and a dishonest owner could list a false code: after
-  connecting to someone new this way, compare the safety code.
+  vault's owner can see it, and a dishonest owner could list a false code. So when
+  you join someone new this way, nothing is shared until you confirm that the
+  safety codes match.
 - Notifications show the other person's name, which they typed themselves, on
   your screen, and it may appear on a stream or screen share. Anyone with your
   invite code can cause one. They are limited to a few a minute, and you can
@@ -63,7 +64,7 @@ or for any other damage.
 - Only `.mp4 .mkv .mov .webm .png .jpg .jpeg` are accepted. File names are
   cleaned, nothing is overwritten, the first bytes must match the type, the
   size and SHA-256 must match, and files are marked as coming from the internet.
-- The port is open only after you allow it, and closes when you press Close,
+- The port is open only after you allow it, and closes when you press Turn off,
   close SimpleClip or its window, or after 2 hours with nobody connected.
 - On SimpleClip 7.7.0 and later the page keeps running while you use other
   screens, **so an open port stays open**. The sidebar shows "Open" while it is.
@@ -119,6 +120,11 @@ or for any other damage.
   addresses (including the range VPNs such as Tailscale use). On an untrusted
   Wi-Fi, a private address is **not** safe: others can read your key and clips.
 - Never forward the vault port on a router. Use HTTPS or a VPN.
+- A vault may offer an address on your home network. Before the app sends its key
+  there, the machine has to prove it is your vault. The vault gives that proof only
+  on the home network, not through the tunnel, so another machine with the same
+  address somewhere else can't pass it on. It recognises a tunnel by the headers
+  Cloudflare and other proxies add. A proxy that adds none is not noticed.
 - If HTTPS is provided by a third party such as Cloudflare, it can see your
   traffic.
 - The vault limits file types, sizes, quotas, path names and wrong-key guesses.
@@ -213,7 +219,8 @@ signed yet.
 In `%LOCALAPPDATA%\SimpleClip\data\share-data`: your sharing name, your sharing
 key and vault token (encrypted for your Windows account), the friends you have
 connected with and their last known addresses, your always-allowed and blocked
-friends, and settings. No account, no analytics, no telemetry.
+friends, and settings. A damaged file is kept beside the new one, with `.bad`
+added to its name. No account, no analytics, no telemetry.
 Malware or another person using your Windows account can still use these.
 
 ## Removing it
@@ -228,8 +235,11 @@ Firewall rule if one was made. For a server, see [vault/README.md](vault/README.
 
 ## If something goes wrong
 
-- Close the window: this closes the port and drops every connection.
-- Leaked vault key: the owner runs `new-key NAME`. Lost trust: `remove-user NAME`.
+- Press **Turn off** on the Friends page: this closes the port and drops every
+  connection.
+- Leaked vault key: the owner runs `new-key NAME`. The old key, the web page
+  password and every sign-in on the web page stop working at once. A clip made or
+  changed with the old key stays. Lost trust: `remove-user NAME`.
 - Check your router's port forwarding list for "SimpleClip sharing".
 - Report a security problem privately to the maintainer through GitHub's
   private vulnerability reporting, not in a public issue.

@@ -11,7 +11,7 @@ use crate::safe;
 use crate::vault::Client;
 use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Read, Write};
-use std::net::{Ipv4Addr, TcpListener, TcpStream};
+use std::net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
@@ -223,6 +223,7 @@ impl Shared {
 /// One clip being watched. Dropping it ends the relay.
 pub struct Relay {
     shared: Arc<Shared>,
+    port: u16,
     pub url: String,
 }
 
@@ -231,7 +232,6 @@ impl Relay {
     pub fn start(client: Client, clip: &str, ahead: u64) -> Result<Self, String> {
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).map_err(|e| e.to_string())?;
         let port = listener.local_addr().map_err(|e| e.to_string())?.port();
-        listener.set_nonblocking(true).map_err(|e| e.to_string())?;
         let ext = clip
             .rsplit_once('.')
             .map(|(_, e)| e.to_ascii_lowercase())
@@ -258,9 +258,12 @@ impl Relay {
         }
         let inner = shared.clone();
         std::thread::spawn(move || {
-            while !inner.stopped() {
-                let Ok((socket, _)) = listener.accept() else {
-                    std::thread::sleep(Duration::from_millis(3));
+            for socket in listener.incoming() {
+                if inner.stopped() {
+                    return;
+                }
+                let Ok(socket) = socket else {
+                    std::thread::sleep(Duration::from_millis(50));
                     continue;
                 };
                 if inner.active.fetch_add(1, Ordering::SeqCst) >= MAX_AT_ONCE {
@@ -269,14 +272,12 @@ impl Relay {
                 }
                 let one = inner.clone();
                 std::thread::spawn(move || {
-                    if socket.set_nonblocking(false).is_ok() {
-                        let _ = serve(&one, socket);
-                    }
+                    let _ = serve(&one, socket);
                     one.active.fetch_sub(1, Ordering::SeqCst);
                 });
             }
         });
-        Ok(Self { shared, url })
+        Ok(Self { shared, port, url })
     }
 
     /// Bytes fetched from the vault so far.
@@ -299,6 +300,9 @@ impl Drop for Relay {
     fn drop(&mut self) {
         self.shared.stop.store(true, Ordering::SeqCst);
         self.shared.changed.notify_all();
+        // It waits for a caller, so it takes one to notice.
+        let port = SocketAddr::from((Ipv4Addr::LOCALHOST, self.port));
+        let _ = TcpStream::connect_timeout(&port, Duration::from_millis(200));
     }
 }
 
@@ -539,6 +543,21 @@ fn answer(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_dropped_relay_stops_listening() {
+        let client = Client::new("http://127.0.0.1:9", "token-token-token-token").unwrap();
+        let relay = Relay::start(client, "shared/a.mp4", 0).unwrap();
+        let port = SocketAddr::from((Ipv4Addr::LOCALHOST, relay.port));
+        let reach = || TcpStream::connect_timeout(&port, Duration::from_millis(500)).is_ok();
+        assert!(reach());
+        drop(relay);
+        let end = Instant::now() + Duration::from_secs(10);
+        while reach() {
+            assert!(Instant::now() < end, "still listening");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
 
     #[test]
     fn ranges_are_read_both_ways() {

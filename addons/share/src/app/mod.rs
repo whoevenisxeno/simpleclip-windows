@@ -115,6 +115,8 @@ pub struct App {
     pub again: reconnect::Reconnect,
     came_from_clips: bool,
     pub notes: Vec<(bool, String)>,
+    /// Damaged files found at the start, shown until dismissed.
+    pub lost: Vec<String>,
     pub vault: vaultui::VaultState,
     /// Which things in the vault you have seen.
     pub fresh: fresh::Fresh,
@@ -140,9 +142,9 @@ impl App {
         theme::install_fonts(ctx);
         let theme = look::app_choice();
         look::apply(ctx, &theme);
-        let settings = data::load();
-        let keys = match &shots {
-            Some(_) => wire::generate_keys(),
+        let (settings, settings_lost) = data::load_or_reset()?;
+        let (keys, identity_lost) = match &shots {
+            Some(_) => (wire::generate_keys(), None),
             None => data::identity()?,
         };
         let waker = ctx.clone();
@@ -152,6 +154,7 @@ impl App {
         let (node, events) = Node::new(keys, settings.policy(), || {});
         let alerts = std::sync::Arc::new(alert::Switches::default());
         alerts.set(&settings.prefs);
+        alert::keep_going(alerts.clone());
         let events = alert::watch(events, alerts.clone(), move || waker.request_repaint());
         node.set_describer(crate::p2p::Describer {
             meta: crate::media::describe,
@@ -189,6 +192,7 @@ impl App {
             again: Default::default(),
             came_from_clips: false,
             notes: Vec::new(),
+            lost: settings_lost.into_iter().chain(identity_lost).collect(),
             vault: Default::default(),
             fresh: fresh::Fresh::load(),
             help: Default::default(),
@@ -341,8 +345,11 @@ impl App {
                     incoming,
                 } => {
                     self.connecting = None;
+                    if !incoming {
+                        self.again.trying = None;
+                    }
                     self.note(true, format!("Connected to {}", peer.name));
-                    // By address, they are remembered once the codes match.
+                    // Otherwise they are remembered once the codes match.
                     if verified {
                         self.remember_friend(&peer, incoming);
                     }
@@ -651,11 +658,29 @@ impl App {
             });
     }
 
+    /// What could not be read at the start, before anything else is asked.
+    fn lost_files(&mut self, ui: &mut egui::Ui) {
+        widgets::page_title(ui, "Something was damaged", None);
+        for text in &self.lost {
+            widgets::warning(ui, pal_ui(ui).orange, text);
+            ui.add_space(8.0);
+        }
+        if widgets::primary_button(ui, None, "Continue").clicked() {
+            self.lost.clear();
+        }
+    }
+
     fn screen(&mut self, ctx: &egui::Context) {
         let p = pal(ctx);
         let page = egui::Frame::none()
             .fill(p.bg)
             .inner_margin(egui::Margin::symmetric(28.0, 18.0));
+        if !self.lost.is_empty() {
+            egui::CentralPanel::default()
+                .frame(page)
+                .show(ctx, |ui| self.lost_files(ui));
+            return;
+        }
         if self.settings.terms < data::TERMS {
             egui::CentralPanel::default()
                 .frame(page)
@@ -792,7 +817,16 @@ impl eframe::App for App {
             }
         }
         self.alerts.find_windows(self.host.as_ref());
+        self.alerts
+            .drawn
+            .store(true, std::sync::atomic::Ordering::Relaxed);
         self.announce();
+        // A frame that is due but that Windows won't draw keeps this thread
+        // spinning, so none is due soon. `alert::keep_going` calls instead.
+        if self.shots.is_none() && self.alerts.unseen() {
+            ctx.request_repaint_after(Duration::from_secs(3600));
+            return;
+        }
         self.screen(ctx);
         if let Some(mut shots) = self.shots.take() {
             shots.step(self, ctx);
@@ -809,11 +843,8 @@ impl eframe::App for App {
         self.hosting.cloud = hosting::Cloud::Off;
         self.node.close();
         self.node.disconnect_all();
-        if let Some(port) = self.settings.mapped_port.take() {
-            if net::close_router(port).is_err() {
-                // Keep the note so the next start or an uninstall retries.
-                self.settings.mapped_port = Some(port);
-            }
+        if self.settings.mapped_port.is_some() {
+            self.unmap_and_wait();
             let _ = data::save(&self.settings);
         }
         if self.wipe_on_exit {
