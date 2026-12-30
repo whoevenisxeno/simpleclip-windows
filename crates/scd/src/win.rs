@@ -29,7 +29,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 
 const RUN_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
-const AUMID: &str = "SimpleClip";
+const RUN_VALUE: &str = "SimpleClip";
 
 pub fn attach_parent_console() -> Option<std::fs::File> {
     unsafe { AttachConsole(ATTACH_PARENT_PROCESS).ok()? };
@@ -512,7 +512,7 @@ pub fn autostart_enabled() -> bool {
     use winreg::RegKey;
     RegKey::predef(HKEY_CURRENT_USER)
         .open_subkey_with_flags(RUN_KEY, KEY_READ)
-        .and_then(|k| k.get_value::<String, _>(AUMID))
+        .and_then(|k| k.get_value::<String, _>(RUN_VALUE))
         .is_ok()
 }
 
@@ -529,10 +529,10 @@ pub fn set_autostart(on: bool) {
     };
     if on {
         if let Ok(exe) = std::env::current_exe() {
-            let _ = key.set_value(AUMID, &format!("\"{}\"", exe.display()));
+            let _ = key.set_value(RUN_VALUE, &format!("\"{}\"", exe.display()));
         }
     } else {
-        let _ = key.delete_value(AUMID);
+        let _ = key.delete_value(RUN_VALUE);
     }
 }
 
