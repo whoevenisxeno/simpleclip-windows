@@ -1525,7 +1525,9 @@ fn pdf_peek(f: &dyn Fetch) -> Seen {
     }
     let mut out = rows_block(rows);
     if find_bytes(&body, b"/Encrypt").is_some() {
-        out.push(Block::Warn("This PDF is password protected.".into()));
+        out.push(Block::Warn(
+            "This PDF is encrypted. It may ask for a password.".into(),
+        ));
     }
     out.push(Block::Note(
         "The pages are not drawn here. Download it to read it.".into(),

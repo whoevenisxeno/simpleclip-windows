@@ -2464,7 +2464,8 @@ with a key that can upload can add them.",
             if let Some(client) = app.vault.client() {
                 let full = app.vault.full(&path);
                 let slot = app.vault.peeks.entry(key).or_default();
-                if slot.got.is_none() && slot.slot.is_none() {
+                if slot.slot.is_none() && matches!(slot.got, None | Some(Peek::Nothing(_))) {
+                    slot.got = None;
                     slot.slot = Some(background(ctx, move || peek::read(&client, &full, size)));
                 }
             }
