@@ -833,11 +833,8 @@ impl eframe::App for App {
         self.hosting.cloud = hosting::Cloud::Off;
         self.node.close();
         self.node.disconnect_all();
-        if let Some(port) = self.settings.mapped_port.take() {
-            if net::close_router(port).is_err() {
-                // Keep the note so the next start or an uninstall retries.
-                self.settings.mapped_port = Some(port);
-            }
+        if self.settings.mapped_port.is_some() {
+            self.unmap_and_wait();
             let _ = data::save(&self.settings);
         }
         if self.wipe_on_exit {
