@@ -8,6 +8,7 @@ pub mod config;
 pub mod edit;
 pub mod encode;
 pub mod error;
+pub mod games;
 pub mod ipc;
 pub mod keys;
 pub mod logo;
