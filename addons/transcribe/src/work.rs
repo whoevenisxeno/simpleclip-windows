@@ -36,6 +36,31 @@ pub struct Problem {
 
 pub type Problems = HashMap<PathBuf, Problem>;
 
+/// A clip and its size.
+type Clip = (PathBuf, u64);
+
+/// Which clip each transcript is for, so one that did not change is not read
+/// again. None is a transcript that can't be read.
+#[derive(Default)]
+pub struct Known(HashMap<PathBuf, (u64, SystemTime, Option<Clip>)>);
+
+impl Known {
+    fn clip_of(&mut self, file: &Path) -> Option<&Clip> {
+        let Some((size, at)) = std::fs::metadata(file)
+            .ok()
+            .and_then(|m| Some((m.len(), m.modified().ok()?)))
+        else {
+            self.0.remove(file);
+            return None;
+        };
+        if self.0.get(file).is_none_or(|k| (k.0, k.1) != (size, at)) {
+            let clip = read(file).map(|t| (PathBuf::from(t.clip), t.bytes));
+            self.0.insert(file.to_path_buf(), (size, at, clip));
+        }
+        self.0.get(file)?.2.as_ref()
+    }
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct Job {
     pub clip: PathBuf,
@@ -77,11 +102,11 @@ impl Library {
         Some(self.out.join(inside.with_file_name(name)))
     }
 
-    pub fn forget_deleted(&self) {
+    pub fn forget_deleted(&self, known: &mut Known) {
         let mut files = Vec::new();
         find(&self.out, 0, &["json"], &mut files);
         for file in files {
-            let Some(clip) = read(&file).map(|t| PathBuf::from(t.clip)) else {
+            let Some((clip, _)) = known.clip_of(&file).cloned() else {
                 continue;
             };
             let reachable = std::iter::once(&self.main)
@@ -92,12 +117,13 @@ impl Library {
                 && matches!(clip.try_exists(), Ok(false))
                 && std::fs::remove_file(&file).is_ok()
             {
+                known.0.remove(&file);
                 let _ = file.parent().map(std::fs::remove_dir);
             }
         }
     }
 
-    pub fn pending(&self, problems: &Problems) -> Vec<Job> {
+    pub fn pending(&self, problems: &Problems, known: &mut Known) -> Vec<Job> {
         let mut clips = Vec::new();
         for dir in std::iter::once(&self.main).chain(&self.extra) {
             find(dir, 0, &["mp4", "mkv"], &mut clips);
@@ -115,7 +141,7 @@ impl Library {
                     clip,
                 })
             })
-            .filter(|j| wanted(j, problems))
+            .filter(|j| wanted(j, problems, known))
             .collect();
         jobs.sort_by_key(|j| std::cmp::Reverse(j.modified));
         jobs
@@ -140,14 +166,14 @@ fn find(dir: &Path, depth: u8, kinds: &[&str], out: &mut Vec<PathBuf>) {
     }
 }
 
-fn wanted(job: &Job, problems: &Problems) -> bool {
+fn wanted(job: &Job, problems: &Problems, known: &mut Known) -> bool {
     if problems
         .get(&job.clip)
         .is_some_and(|p| p.bytes == job.bytes && p.tries >= TRIES)
     {
         return false;
     }
-    read(&job.out).is_none_or(|t| t.bytes != job.bytes)
+    known.clip_of(&job.out).is_none_or(|k| k.1 != job.bytes)
 }
 
 pub fn read(path: &Path) -> Option<Transcript> {
@@ -209,30 +235,58 @@ mod tests {
     #[test]
     fn only_clips_without_a_matching_transcript_are_pending() {
         let (root, library) = library("pending");
+        let mut known = Known::default();
         put(root.join("clips/game/a.mp4"), 10);
         let b = put(root.join("clips/game/b.MKV"), 10);
         put(root.join("clips/game/shot.png"), 10);
         put(root.join("clips/ai-edited/edit.mp4"), 10);
         put(root.join("more/c.mp4"), 10);
         let none = Problems::new();
-        let jobs = library.pending(&none);
+        let jobs = library.pending(&none, &mut known);
         assert_eq!(names(&jobs), ["a.mp4", "b.MKV", "c.mp4"]);
 
         for j in &jobs {
             done(j, Vec::new());
         }
-        assert!(library.pending(&none).is_empty());
+        assert!(library.pending(&none, &mut known).is_empty());
 
         put(b, 11);
-        assert_eq!(names(&library.pending(&none)), ["b.MKV"]);
+        assert_eq!(names(&library.pending(&none, &mut known)), ["b.MKV"]);
         std::fs::write(root.join("out/game/a.mp4.json"), "{half").unwrap();
-        assert_eq!(names(&library.pending(&none)), ["a.mp4", "b.MKV"]);
+        assert_eq!(
+            names(&library.pending(&none, &mut known)),
+            ["a.mp4", "b.MKV"]
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_transcript_is_only_read_again_after_it_changed() {
+        let (root, library) = library("known");
+        let mut known = Known::default();
+        put(root.join("clips/a.mp4"), 10);
+        let job = library.pending(&Problems::new(), &mut known).remove(0);
+        done(&job, Vec::new());
+        assert!(library.pending(&Problems::new(), &mut known).is_empty());
+
+        let at = std::fs::metadata(&job.out).unwrap().modified().unwrap();
+        let size = std::fs::metadata(&job.out).unwrap().len() as usize;
+        std::fs::write(&job.out, vec![b'x'; size]).unwrap();
+        let file = std::fs::File::options().write(true).open(&job.out).unwrap();
+        file.set_modified(at).unwrap();
+        assert!(library.pending(&Problems::new(), &mut known).is_empty());
+
+        file.set_modified(at + std::time::Duration::from_secs(1))
+            .unwrap();
+        assert_eq!(library.pending(&Problems::new(), &mut known).len(), 1);
+        drop(file);
         let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
     fn a_clip_that_keeps_failing_is_left_alone_until_it_changes() {
         let (root, library) = library("failing");
+        let mut known = Known::default();
         let clip = put(root.join("clips/a.mp4"), 10);
         let problem = |tries| {
             let p = Problem {
@@ -242,36 +296,37 @@ mod tests {
             };
             Problems::from([(clip.clone(), p)])
         };
-        assert_eq!(library.pending(&problem(TRIES - 1)).len(), 1);
-        assert!(library.pending(&problem(TRIES)).is_empty());
+        assert_eq!(library.pending(&problem(TRIES - 1), &mut known).len(), 1);
+        assert!(library.pending(&problem(TRIES), &mut known).is_empty());
         put(clip.clone(), 12);
-        assert_eq!(library.pending(&problem(TRIES)).len(), 1);
+        assert_eq!(library.pending(&problem(TRIES), &mut known).len(), 1);
         let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
     fn a_transcript_goes_when_its_clip_does_but_not_when_the_folder_is_away() {
         let (root, library) = library("deleted");
+        let mut known = Known::default();
         let a = put(root.join("clips/game/a.mp4"), 10);
         put(root.join("clips/game/b.mp4"), 10);
         put(root.join("clips/solo/c.mp4"), 10);
         put(root.join("more/d.mp4"), 10);
-        for j in library.pending(&Problems::new()) {
+        for j in library.pending(&Problems::new(), &mut known) {
             done(&j, Vec::new());
         }
         let there = |p: &str| root.join("out").join(p).exists();
-        library.forget_deleted();
+        library.forget_deleted(&mut known);
         assert!(there("game/a.mp4.json") && there("solo/c.mp4.json") && there("more/d.mp4.json"));
 
         std::fs::remove_file(a).unwrap();
         std::fs::remove_dir_all(root.join("clips/solo")).unwrap();
         std::fs::rename(root.join("more"), root.join("unplugged")).unwrap();
-        library.forget_deleted();
+        library.forget_deleted(&mut known);
         assert!(!there("game/a.mp4.json") && there("game/b.mp4.json"));
         assert!(!there("solo") && there("more/d.mp4.json"));
 
         std::fs::rename(root.join("clips"), root.join("gone")).unwrap();
-        library.forget_deleted();
+        library.forget_deleted(&mut known);
         assert!(there("game/b.mp4.json"));
         let _ = std::fs::remove_dir_all(&root);
     }
