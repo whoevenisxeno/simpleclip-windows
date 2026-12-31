@@ -15,7 +15,6 @@ const MAX_WIDTH: u32 = 960;
 const AUDIO_LAG: f64 = 0.04;
 /// No sample asked for in this long means the sound device is gone.
 const DEVICE_GONE: Duration = Duration::from_millis(700);
-const PREVIEW_HEIGHT: f32 = 330.0;
 
 #[derive(Clone, Copy, Default, PartialEq)]
 pub struct View {
@@ -617,7 +616,13 @@ impl Player {
         }
     }
 
-    pub fn frame(&mut self, ui: &mut Ui, view: View) -> Option<(Rect, egui::Response)> {
+    /// The picture, at most `height` tall.
+    pub fn frame(
+        &mut self,
+        ui: &mut Ui,
+        view: View,
+        height: f32,
+    ) -> Option<(Rect, egui::Response)> {
         let p = pal_ui(ui);
         if let Err(e) = &self.info {
             widgets::notice(ui, p.red, &format!("Couldn’t open this clip: {e}"));
@@ -632,7 +637,7 @@ impl Player {
             (iw.max(1) as f32, ih.max(1) as f32)
         };
         let avail = ui.available_width();
-        let w = avail.min(PREVIEW_HEIGHT * iw / ih).min(820.0);
+        let w = avail.min(height * iw / ih).min(820.0);
         let size = vec2(w, (w * ih / iw).round());
         let pad = ((avail - w) / 2.0).max(0.0);
         let mut out = None;

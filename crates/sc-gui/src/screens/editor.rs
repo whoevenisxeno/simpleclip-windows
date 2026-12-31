@@ -18,6 +18,9 @@ use std::time::{Duration, Instant};
 const RULER: f32 = 18.0;
 const FRAME: f64 = 1.0 / 30.0;
 const TRACK: f32 = 58.0;
+/// What the page keeps above itself, and the room the preview leaves for the tool below it.
+const PAGE_TOP: f32 = 20.0;
+const TOOL_ROOM: f32 = 135.0;
 const STRIP_TILES: usize = 14;
 const SEEK_EVERY: Duration = Duration::from_millis(110);
 const SPEEDS: [(f64, &str); 7] = [
@@ -136,6 +139,8 @@ pub struct EditorState {
     peaks: Vec<f32>,
     peaks_rx: Option<Receiver<Vec<f32>>>,
     cap_tex: std::collections::HashMap<usize, (u64, egui::TextureHandle)>,
+    /// How tall everything above the tool is, without the preview.
+    chrome: Option<f32>,
 }
 
 impl EditorState {
@@ -715,11 +720,14 @@ pub fn view(app: &mut ScApp, ui: &mut Ui, path: &Path) {
     poll_strip(&mut app.editor, &ctx);
     poll_peaks(&mut app.editor, &ctx);
 
-    let name = path
-        .file_name()
+    let title = path
+        .file_stem()
         .and_then(|n| n.to_str())
-        .unwrap_or("clip")
+        .unwrap_or("Clip")
         .to_string();
+    let page_top = ui.cursor().top();
+    // A short window has no room for a line with only the name on it.
+    let short = ctx.screen_rect().height() < 640.0;
     let busy = app.editor.job.is_some();
     let mut leave = false;
     let (mut undo, mut redo, mut reset, mut save) = (false, false, false, false);
@@ -728,6 +736,7 @@ pub fn view(app: &mut ScApp, ui: &mut Ui, path: &Path) {
             leave = true;
         }
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            ui.spacing_mut().item_spacing.x = 8.0;
             let st = &app.editor;
             ui.add_enabled_ui(!busy && st.error.is_none(), |ui| {
                 save = widgets::primary_button(ui, Some(icon::SAVE), "Save\u{2026}").clicked();
@@ -744,18 +753,29 @@ pub fn view(app: &mut ScApp, ui: &mut Ui, path: &Path) {
                     })
                     .inner;
             });
+            if short {
+                ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                    ui.add(name_label(ui, &title, 15.0));
+                });
+            }
         });
     });
     if leave {
         app.goto(Screen::Gallery);
         return;
     }
-    let title = std::path::Path::new(&name)
-        .file_stem()
-        .and_then(|s| s.to_str())
-        .unwrap_or(&name)
-        .to_string();
-    widgets::page_title(ui, &title, None);
+    if short {
+        ui.add_space(6.0);
+    } else {
+        ui.add_space(4.0);
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = vec2(6.0, 6.0);
+            ui.add(name_label(ui, &title, 28.0));
+            ui.add_space(8.0);
+            crate::screens::sheet::bookmark_picker(app, ui, path);
+        });
+        ui.add_space(8.0);
+    }
 
     if let Some(err) = app.editor.error.clone() {
         widgets::notice(ui, p.red, &err);
@@ -807,10 +827,17 @@ pub fn view(app: &mut ScApp, ui: &mut Ui, path: &Path) {
         pl.set_gain(gain);
         pl.set_audio_shift(shift);
     }
+    let above = ui.cursor().top() - page_top;
+    // The preview gives up height so the chosen tool shows below it.
+    let room = ctx.screen_rect().height() - PAGE_TOP - TOOL_ROOM;
+    let height = (room - app.editor.chrome.unwrap_or(400.0)).clamp(130.0, 520.0);
     let frame = {
         let st = &mut app.editor;
-        st.player.as_mut().and_then(|pl| pl.frame(ui, view_state))
+        st.player
+            .as_mut()
+            .and_then(|pl| pl.frame(ui, view_state, height))
     };
+    let below = ui.cursor().top();
     if let Some((rect, resp)) = frame {
         let st = &mut app.editor;
         if crop_tool {
@@ -837,13 +864,20 @@ pub fn view(app: &mut ScApp, ui: &mut Ui, path: &Path) {
     if let Some((text, ok)) = app.editor.toast.take() {
         app.toast(text, if ok { ToastKind::Ok } else { ToastKind::Error });
     }
-    let path = app.editor.path.clone();
-    ui.horizontal_wrapped(|ui| {
-        ui.spacing_mut().item_spacing = vec2(6.0, 6.0);
-        crate::screens::sheet::bookmark_picker(app, ui, &path);
-    });
     ui.add_space(8.0);
+    tool_tabs(&mut app.editor, ui);
+    let chrome = above + ui.cursor().top() - below;
+    if app.editor.chrome.is_none_or(|c| (c - chrome).abs() > 0.5) {
+        app.editor.chrome = Some(chrome);
+        ctx.request_discard("the preview fits what is around it");
+    }
     tools(&mut app.editor, ui);
+    if short {
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = vec2(6.0, 6.0);
+            crate::screens::sheet::bookmark_picker(app, ui, path);
+        });
+    }
     if result_notice(&mut app.editor, ui) {
         app.gallery.show_trimmed();
         app.goto(Screen::Gallery);
@@ -859,6 +893,12 @@ pub fn view(app: &mut ScApp, ui: &mut Ui, path: &Path) {
     if st.plan != before {
         ctx.request_repaint();
     }
+}
+
+fn name_label(ui: &Ui, name: &str, size: f32) -> egui::Label {
+    let font = egui::FontId::new(size, theme::semibold());
+    let text = RichText::new(name).font(font).color(pal_ui(ui).text);
+    egui::Label::new(text).truncate()
 }
 
 fn keys(app: &mut ScApp, ctx: &egui::Context) {
@@ -989,7 +1029,7 @@ fn transport(st: &mut EditorState, ui: &mut Ui) -> Option<&'static str> {
     let right = egui::Layout::right_to_left(egui::Align::Center);
     let mut more = |ui: &mut Ui| {
         frame_png = widgets::quiet_button(ui, None, "Save frame")
-            .on_hover_text("Save the picture at the playhead as a PNG")
+            .on_hover_text("Save the picture at the playhead as a PNG, without your edits")
             .clicked();
         if zoomed {
             fit = widgets::quiet_button(ui, None, "Fit")
@@ -1069,7 +1109,9 @@ fn transport(st: &mut EditorState, ui: &mut Ui) -> Option<&'static str> {
                 clock(st.duration)
             ));
         }
-        let msg = if parts.is_empty() {
+        let msg = if parts.is_empty() && !one_row {
+            "S splits, Delete removes a piece, [ and ] trim the ends, the wheel zooms.".to_string()
+        } else if parts.is_empty() {
             "Click to move the playhead. S splits, Delete removes the piece, [ and ] trim the ends, comma and period step a frame, the wheel zooms.".to_string()
         } else {
             format!("{}.", parts.join(". "))
@@ -1448,8 +1490,7 @@ impl EditorState {
     }
 }
 
-fn tools(st: &mut EditorState, ui: &mut Ui) {
-    let busy = st.job.is_some();
+fn tool_tabs(st: &mut EditorState, ui: &mut Ui) {
     ui.horizontal(|ui| {
         widgets::segmented(
             ui,
@@ -1465,7 +1506,10 @@ fn tools(st: &mut EditorState, ui: &mut Ui) {
         );
     });
     ui.add_space(10.0);
-    ui.add_enabled_ui(!busy, |ui| match st.tool {
+}
+
+fn tools(st: &mut EditorState, ui: &mut Ui) {
+    ui.add_enabled_ui(st.job.is_none(), |ui| match st.tool {
         Tool::Speed => speed_tool(st, ui),
         Tool::Sound => sound_tool(st, ui),
         Tool::Text => text_tool(st, ui),
@@ -3097,8 +3141,9 @@ mod tests {
     }
 
     fn choose_tool(h: &mut Harness, st: &mut EditorState, tab: &str) {
+        h.frame(Vec::new(), Modifiers::NONE, &mut |ui| tool_tabs(st, ui));
+        h.click_text(tab, &mut |ui| tool_tabs(st, ui));
         run_tools(h, st);
-        h.click_text(tab, &mut |ui| tools(st, ui));
     }
 
     fn slider_centre(label: Rect) -> Pos2 {
@@ -3404,6 +3449,7 @@ mod tests {
                     if tab == "Bar" {
                         transport(&mut st, ui);
                     } else {
+                        tool_tabs(&mut st, ui);
                         tools(&mut st, ui);
                     }
                 });
@@ -3421,6 +3467,47 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn the_chosen_tool_shows_without_scrolling() {
+        let mut w = crate::app::headless::Window::new("editor-room");
+        let path = w.clips().join("A clip with quite a long name.mp4");
+        if !make_clip(&path, 3, 320, 180, true) {
+            return;
+        }
+        w.app.screen = Screen::Edit(path.clone());
+        let mut h = Harness::new();
+        // What the page has beside the sidebar at that window width.
+        let mut draw = |app: &mut ScApp, width: f32, height: f32| {
+            h.size = vec2(width, height);
+            for _ in 0..4 {
+                h.frame(Vec::new(), Modifiers::NONE, &mut |ui| {
+                    let page = Rect::from_min_size(
+                        pos2(224.0, PAGE_TOP),
+                        vec2((width - 196.0).min(980.0) - 56.0, height * 2.0),
+                    );
+                    let page = egui::UiBuilder::new().max_rect(page);
+                    view(app, &mut ui.new_child(page), &path);
+                });
+            }
+            let texts = h.texts.clone();
+            move |text: &str| {
+                let hit = texts.iter().find(|(t, _)| t.starts_with(text));
+                hit.unwrap_or_else(|| panic!("no {text}")).1
+            }
+        };
+        for height in [800.0, 720.0] {
+            let hint = draw(&mut w.app, 1080.0, height)("Split the clip to slow");
+            assert!(hint.bottom() < height - 8.0, "{height}: {hint:?}");
+        }
+        let at = draw(&mut w.app, 820.0, 560.0);
+        assert!(at("Rotate").bottom() < 520.0, "{:?}", at("Rotate"));
+        assert!(at("Undo").left() > at("A clip with").right());
+        let before = draw(&mut w.app, 1080.0, 800.0)("Split here").top();
+        w.app.editor.plan.split(1.5);
+        let after = draw(&mut w.app, 1080.0, 800.0)("Split here").top();
+        assert_eq!(before, after, "an edit moves nothing");
     }
 
     #[test]
