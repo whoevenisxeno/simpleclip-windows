@@ -142,7 +142,7 @@ until you choose it, each download is checked against its checksum, and they upd
     <td width="46%"><img src="docs/screenshots/addons.png" alt="Add-on settings with the key overlay"></td>
     <td valign="top">
       <b>Clip that</b><br>Say "simple clip that", or your own phrase, and it saves. Works offline with Windows speech recognition.<br><br>
-      <b>Key overlay</b><br>Adds the keys and mouse buttons you press to your clips, without putting anything on your screen. Nothing you type is saved or sent.<br><br>
+      <b>Key overlay</b><br>Adds the keys and mouse buttons you press to your clips, without putting anything on your screen. Keys on the layout you pick show in the clip, passwords included, so choose a small layout. Nothing is sent.<br><br>
       <b>Game events</b> (experimental)<br>Saves a clip on a multi-kill in Rainbow Six Siege, Counter-Strike 2, Dota 2 or League of Legends.<br><br>
       <b>Clip sharing</b><br>Send clips straight to a friend, or keep them in a vault on your own server. It connects your PC to others, so read <a href="addons/share/SECURITY.md">its security notes</a> first.<br><br>
       <b>Meme captions</b><br>Big top and bottom text on a copy of a clip.<br><br>
