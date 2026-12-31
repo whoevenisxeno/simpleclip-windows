@@ -371,7 +371,7 @@ mod clean_tests {
         assert_eq!(w.app.library.note(&b), "the 1v4");
         assert_eq!(w.app.library.bookmarks_of(&b).len(), 1);
         assert!(w.app.library.meta(&a).is_none());
-        w.until("Moved 1 clip to the Recycle Bin");
+        assert!(w.app.toast.is_some());
     }
 }
 

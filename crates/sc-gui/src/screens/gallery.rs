@@ -2185,11 +2185,13 @@ mod tests {
         let mut w = gallery("stuck");
         let path = w.clip("Ace.mp4");
         w.until("Ace");
-        let held = std::fs::OpenOptions::new()
-            .read(true)
-            .share_mode(0)
-            .open(&path)
-            .unwrap();
+        // Its length may still be being read.
+        let held = (0..100).find_map(|_| {
+            std::thread::sleep(Duration::from_millis(20));
+            let mut open = std::fs::OpenOptions::new();
+            open.read(true).share_mode(0).open(&path).ok()
+        });
+        assert!(held.is_some());
         delete_clip(&mut w.app, &path);
         w.until(NOT_DELETED);
         assert!(w.has("Ace"));
