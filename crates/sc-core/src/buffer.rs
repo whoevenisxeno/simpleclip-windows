@@ -153,7 +153,6 @@ mod tests {
     fn pkt(ts_ms: i64, key: bool, size: usize) -> EncodedPacket {
         EncodedPacket {
             timestamp: Timestamp::from_nanos(ts_ms * 1_000_000),
-            duration: 16,
             keyframe: key,
             data: vec![0u8; size].into(),
         }

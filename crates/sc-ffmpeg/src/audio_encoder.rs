@@ -161,7 +161,6 @@ impl AacEncoder {
             let p = &*pkt;
             out.push(EncodedPacket {
                 timestamp: Timestamp::from_nanos(base + frames_to_ns(p.pts, self.rate as u32)),
-                duration: frames_to_ns(p.duration, self.rate as u32),
                 keyframe: true,
                 data: std::slice::from_raw_parts(p.data, p.size as usize).into(),
             });

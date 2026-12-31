@@ -206,22 +206,36 @@ impl Encoder {
                 ffi::av_frame_free(&mut frame);
                 return Ok(Vec::new());
             }
-            let base = *self.base_ns.get_or_insert(pts_nanos);
-            let pts = (pts_nanos - base) / (1_000_000_000 / TIMEBASE_HZ);
-            if self.key_due(pts) {
-                (*frame).pict_type = ffi::AVPictureType::AV_PICTURE_TYPE_I;
-            }
-            (*frame).pts = pts;
-            let rc = ffi::avcodec_send_frame(self.ctx, frame);
-            ffi::av_frame_free(&mut frame);
-            if rc < 0 {
-                return Err(Error::Av {
-                    code: rc,
-                    ctx: "avcodec_send_frame",
-                });
-            }
-            self.drain()
+            self.encode(frame, pts_nanos)
         }
+    }
+
+    /// Sends a filled frame, which is freed, and takes what the encoder has.
+    unsafe fn encode(
+        &mut self,
+        mut frame: *mut ffi::AVFrame,
+        pts_nanos: i64,
+    ) -> Result<Vec<EncodedPacket>> {
+        let base = *self.base_ns.get_or_insert(pts_nanos);
+        let pts = (pts_nanos - base) / (1_000_000_000 / TIMEBASE_HZ);
+        if self.key_due(pts) {
+            (*frame).pict_type = ffi::AVPictureType::AV_PICTURE_TYPE_I;
+        }
+        (*frame).pts = pts;
+        let rc = ffi::avcodec_send_frame(self.ctx, frame);
+        ffi::av_frame_free(&mut frame);
+        if rc < 0 {
+            return Err(Error::Av {
+                code: rc,
+                ctx: "avcodec_send_frame",
+            });
+        }
+        self.drain()
+    }
+
+    /// Makes the next picture a keyframe, playable without what came before.
+    pub fn start_afresh(&mut self) {
+        self.last_key_us = None;
     }
 
     /// Whether the frame at `pts_us` should start afresh. Counted in time, not
@@ -345,7 +359,7 @@ fn encoder_options(kind: EncoderKind, name: &str) -> &'static [(&'static str, &'
             ("rc", "cbr"),
             ("forced_idr", "1"),
         ],
-        EncoderKind::Qsv => &[("preset", "veryfast"), ("look_ahead", "0")],
+        EncoderKind::Qsv => &[("preset", "veryfast"), ("forced_idr", "1")],
         EncoderKind::Software if name == "libx264" => {
             &[("preset", "veryfast"), ("tune", "zerolatency")]
         }
@@ -355,9 +369,7 @@ fn encoder_options(kind: EncoderKind, name: &str) -> &'static [(&'static str, &'
 
 impl Encoder {
     pub fn push_nv12(&mut self, nv12: &[u8], pts_nanos: i64) -> Result<Vec<EncodedPacket>> {
-        let base = *self.base_ns.get_or_insert(pts_nanos);
-        let pts_us = (pts_nanos - base) / (1_000_000_000 / TIMEBASE_HZ);
-        unsafe { self.upload(nv12, pts_us) }
+        unsafe { self.upload(nv12, pts_nanos) }
     }
 
     pub fn push_bgra(
@@ -366,8 +378,6 @@ impl Encoder {
         stride: usize,
         pts_nanos: i64,
     ) -> Result<Vec<EncodedPacket>> {
-        let base = *self.base_ns.get_or_insert(pts_nanos);
-        let pts = (pts_nanos - base) / (1_000_000_000 / TIMEBASE_HZ);
         let (w, h) = (self.width as usize, self.height as usize);
         if !self.bgra || bgra.len() < stride * h || stride < w * 4 {
             return Err(Error::Ffmpeg("bad BGRA frame".into()));
@@ -392,23 +402,11 @@ impl Encoder {
                     w * 4,
                 );
             }
-            if self.key_due(pts) {
-                (*frame).pict_type = ffi::AVPictureType::AV_PICTURE_TYPE_I;
-            }
-            (*frame).pts = pts;
-            let rc = ffi::avcodec_send_frame(self.ctx, frame);
-            ffi::av_frame_free(&mut frame);
-            if rc < 0 {
-                return Err(Error::Av {
-                    code: rc,
-                    ctx: "avcodec_send_frame",
-                });
-            }
-            self.drain()
+            self.encode(frame, pts_nanos)
         }
     }
 
-    unsafe fn upload(&mut self, nv12: &[u8], pts: i64) -> Result<Vec<EncodedPacket>> {
+    unsafe fn upload(&mut self, nv12: &[u8], pts_nanos: i64) -> Result<Vec<EncodedPacket>> {
         let (w, h) = (self.width as usize, self.height as usize);
         if nv12.len() < w * h + w * h / 2 {
             return Err(Error::Ffmpeg("short NV12 frame".into()));
@@ -438,19 +436,7 @@ impl Encoder {
             w,
             h / 2,
         );
-        if self.key_due(pts) {
-            (*frame).pict_type = ffi::AVPictureType::AV_PICTURE_TYPE_I;
-        }
-        (*frame).pts = pts;
-        let rc = ffi::avcodec_send_frame(self.ctx, frame);
-        ffi::av_frame_free(&mut frame);
-        if rc < 0 {
-            return Err(Error::Av {
-                code: rc,
-                ctx: "avcodec_send_frame",
-            });
-        }
-        self.drain()
+        self.encode(frame, pts_nanos)
     }
 
     pub fn flush(&mut self) -> Result<Vec<EncodedPacket>> {
@@ -504,7 +490,6 @@ impl Encoder {
             let data = std::slice::from_raw_parts(p.data, size).into();
             out.push(EncodedPacket {
                 timestamp: Timestamp::from_nanos(base + p.pts * 1000),
-                duration: p.duration * 1000,
                 keyframe: p.flags & ffi::AV_PKT_FLAG_KEY != 0,
                 data,
             });
@@ -595,5 +580,29 @@ mod tests {
         made.extend(enc.flush().unwrap());
         let keys: Vec<bool> = made.iter().map(|p| p.keyframe).collect();
         assert_eq!(keys, [true, false, false, true, false]);
+    }
+
+    /// FFmpeg says nothing about an option it does not know.
+    #[test]
+    fn every_encoder_knows_its_options_and_makes_keyframes_when_told() {
+        for &(kind, name) in crate::H264_ORDER.iter().chain(crate::HEVC_ORDER) {
+            let options = encoder_options(kind, name);
+            let hardware = kind != EncoderKind::Software;
+            assert!(!hardware || options.iter().any(|(k, _)| k.ends_with("idr")));
+            let cname = CString::new(name).unwrap();
+            unsafe {
+                let codec = ffi::avcodec_find_encoder_by_name(cname.as_ptr());
+                if codec.is_null() {
+                    continue;
+                }
+                let mut ctx = ffi::avcodec_alloc_context3(codec);
+                for (k, v) in options {
+                    let (key, value) = (CString::new(*k).unwrap(), CString::new(*v).unwrap());
+                    let rc = ffi::av_opt_set((*ctx).priv_data, key.as_ptr(), value.as_ptr(), 0);
+                    assert!(rc >= 0, "{name} {k}={v}: {rc}");
+                }
+                ffi::avcodec_free_context(&mut ctx);
+            }
+        }
     }
 }
