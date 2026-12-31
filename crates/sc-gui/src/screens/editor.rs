@@ -115,6 +115,7 @@ pub struct EditorState {
     redo: Vec<Plan>,
     hold: Option<Plan>,
     stepped: bool,
+    typing: bool,
     selected: usize,
     tool: Tool,
     shape: Option<Shape>,
@@ -286,28 +287,39 @@ impl EditorState {
         }
     }
 
+    /// One undo step for each thing done: a drag, a key held down, or all that was
+    /// typed into a text.
     fn commit(&mut self, before: &Plan, ctx: &egui::Context) {
+        let typing = ctx.memory(|m| m.has_focus(words_id(self.cap_sel)));
+        let typed = std::mem::replace(&mut self.typing, typing);
         if std::mem::take(&mut self.stepped) {
-            self.hold = None;
             return;
+        }
+        if typed && !typing {
+            self.settle(before);
         }
         if self.plan != *before && self.hold.is_none() {
             self.hold = Some(before.clone());
         }
-        if self.hold.is_some() && !ctx.input(|i| i.pointer.any_down()) {
-            if let Some(h) = self.hold.take() {
-                if h != self.plan {
-                    self.undo.push(h);
-                    self.redo.clear();
-                    if self.undo.len() > 100 {
-                        self.undo.remove(0);
-                    }
-                }
-            }
+        if !typing && !ctx.input(|i| i.pointer.any_down() || !i.keys_down.is_empty()) {
+            self.settle(&self.plan.clone());
+        }
+    }
+
+    /// Ends the change under way, which led to `now`.
+    fn settle(&mut self, now: &Plan) {
+        let Some(h) = self.hold.take().filter(|h| h != now) else {
+            return;
+        };
+        self.undo.push(h);
+        self.redo.clear();
+        if self.undo.len() > 100 {
+            self.undo.remove(0);
         }
     }
 
     fn undo(&mut self) {
+        self.settle(&self.plan.clone());
         if let Some(prev) = self.undo.pop() {
             self.redo.push(std::mem::replace(&mut self.plan, prev));
             self.after_history();
@@ -315,6 +327,7 @@ impl EditorState {
     }
 
     fn redo(&mut self) {
+        self.settle(&self.plan.clone());
         if let Some(next) = self.redo.pop() {
             self.undo.push(std::mem::replace(&mut self.plan, next));
             self.after_history();
@@ -326,7 +339,6 @@ impl EditorState {
             .selected
             .min(self.plan.segments.len().saturating_sub(1));
         self.shape = None;
-        self.hold = None;
         self.stepped = true;
     }
 
@@ -334,12 +346,12 @@ impl EditorState {
         if self.plan == Plan::whole(self.duration) {
             return;
         }
+        self.settle(&self.plan.clone());
         self.undo.push(self.plan.clone());
         self.redo.clear();
         self.plan = Plan::whole(self.duration);
         self.selected = 0;
         self.shape = None;
-        self.hold = None;
         self.stepped = true;
     }
 
@@ -595,6 +607,20 @@ fn tick_label(secs: f64, fine: bool) -> String {
     }
 }
 
+fn words_id(caption: usize) -> egui::Id {
+    egui::Id::new(("caption-words", caption))
+}
+
+/// Where a text added at `pos` goes: three seconds, moved earlier when the clip ends too soon.
+fn caption_span(pos: f64, dur: f64) -> (f64, f64) {
+    let start = if dur - pos < 1.0 {
+        (dur - 3.0).max(0.0)
+    } else {
+        pos
+    };
+    (start, (start + 3.0).min(dur))
+}
+
 fn spawn_strip(path: &Path, duration: f64) -> Strip {
     let (tx, rx) = crossbeam_channel::bounded(STRIP_TILES);
     let path = path.to_path_buf();
@@ -748,7 +774,7 @@ pub fn view(app: &mut ScApp, ui: &mut Ui, path: &Path) {
                     })
                     .inner;
                 undo = ui
-                    .add_enabled_ui(!st.undo.is_empty(), |ui| {
+                    .add_enabled_ui(!st.undo.is_empty() || st.hold.is_some(), |ui| {
                         widgets::quiet_button(ui, None, "Undo").clicked()
                     })
                     .inner;
@@ -1992,12 +2018,14 @@ fn text_tool(st: &mut EditorState, ui: &mut Ui) {
         );
         let c = &mut st.plan.captions[sel];
         s.row("Words", Some("Press Enter for a new line."), |ui| {
-            ui.add(
+            let words = ui.add(
                 egui::TextEdit::multiline(&mut c.text)
+                    .id(words_id(sel))
                     .desired_rows(2)
                     .desired_width(300.0)
                     .char_limit(CAPTION_MAX_CHARS),
             );
+            widgets::name(ui, &words, "");
         });
         s.row(
             "Size",
@@ -2803,6 +2831,41 @@ mod tests {
         frame(&mut st, &ctx, |s| s.plan.fade_out = 2.0);
         assert!(st.redo.is_empty());
         assert_eq!(st.undo.len(), 3);
+    }
+
+    #[test]
+    fn a_text_typed_in_one_go_is_one_undo_step() {
+        let mut st = bare(12.0);
+        st.tool = Tool::Text;
+        st.plan.volume = 0.5;
+        let mut h = Harness::new();
+        fn draw(h: &mut Harness, st: &mut EditorState, events: Vec<Event>) {
+            h.frame(events, Modifiers::NONE, &mut |ui| {
+                let before = st.plan.clone();
+                tools(st, ui);
+                st.commit(&before, ui.ctx());
+            });
+        }
+        st.plan.captions.push(Caption::new(0.0, 3.0));
+        st.plan.captions[0].text.clear();
+        draw(&mut h, &mut st, Vec::new());
+        h.ctx.memory_mut(|m| m.request_focus(words_id(0)));
+        for letter in ["a", "c", "e"] {
+            draw(&mut h, &mut st, vec![Event::Text(letter.into())]);
+            draw(&mut h, &mut st, Vec::new());
+        }
+        assert_eq!(st.plan.captions[0].text, "ace");
+        assert!(st.undo.is_empty() && st.hold.is_some());
+        h.ctx.memory_mut(|m| m.surrender_focus(words_id(0)));
+        draw(&mut h, &mut st, Vec::new());
+        assert_eq!(st.undo.len(), 1);
+        let before = st.plan.clone();
+        st.plan.volume = 0.2;
+        st.hold = Some(before);
+        st.undo();
+        assert_eq!(st.plan.volume, 0.5, "a change under way is undone first");
+        st.undo();
+        assert_eq!(st.plan.captions[0].text, "");
     }
 
     #[test]
