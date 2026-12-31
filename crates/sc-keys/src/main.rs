@@ -16,7 +16,7 @@ struct Options {
     dir: Option<PathBuf>,
     clip: Option<PathBuf>,
     start: f64,
-    events: Option<PathBuf>,
+    secs: f64,
 }
 
 fn parse_args(args: &[String]) -> Options {
@@ -26,25 +26,21 @@ fn parse_args(args: &[String]) -> Options {
         dir: value("--dir").map(PathBuf::from),
         clip: value("--burn").map(PathBuf::from),
         start: value("--start").and_then(|v| v.parse().ok()).unwrap_or(0.0),
-        events: value("--events").map(PathBuf::from),
+        secs: value("--secs").and_then(|v| v.parse().ok()).unwrap_or(0.0),
     }
 }
 
 fn burn_one(dir: &Path, clip: &Path, o: &Options) -> Result<burn::Outcome, String> {
     let s = Settings::read(&settings::manifest(), &store::read_settings(dir));
-    let text = o
-        .events
-        .as_ref()
-        .and_then(|p| std::fs::read_to_string(p).ok())
-        .ok_or("the key list is missing")?;
+    let text = std::io::read_to_string(std::io::stdin()).map_err(|e| e.to_string())?;
     let events = tape::decode(&text);
     burn::burn(
         clip,
-        o.start,
+        (o.start, o.secs),
         &events,
         &s,
         draw::font().as_ref(),
-        &burn::work_dir(dir),
+        &burn::work_dir(dir, std::process::id()),
     )
 }
 
@@ -125,12 +121,11 @@ mod tests {
         assert_eq!(o.dir, Some(PathBuf::from("d")));
         let none = parse_args(&[]);
         assert!(none.parent.is_none() && none.dir.is_none() && none.clip.is_none());
-        let args: Vec<String> = ["--burn", "c.mp4", "--start", "12.5", "--events", "e.txt"]
+        let args: Vec<String> = ["--burn", "c.mp4", "--start", "12.5", "--secs", "30"]
             .map(String::from)
             .to_vec();
         let o = parse_args(&args);
         assert_eq!(o.clip, Some(PathBuf::from("c.mp4")));
-        assert_eq!(o.start, 12.5);
-        assert_eq!(o.events, Some(PathBuf::from("e.txt")));
+        assert_eq!((o.start, o.secs), (12.5, 30.0));
     }
 }

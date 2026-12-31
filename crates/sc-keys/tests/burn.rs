@@ -1,8 +1,10 @@
 use sc_ffmpeg::sample::make_clip;
 use sc_keys::burn::{burn, Outcome};
 use sc_keys::settings::{self, Settings};
-use sc_keys::tape::{Event, Input};
+use sc_keys::tape::{encode, Event, Input};
+use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
 
 fn temp(name: &str) -> PathBuf {
     let dir = std::env::temp_dir().join(format!("sc-keys-e2e-{name}-{}", std::process::id()));
@@ -56,7 +58,15 @@ fn keys_pressed_during_a_clip_are_drawn_into_it_and_the_sound_stays() {
             down: false,
         },
     ];
-    let out = burn(&clip, start, &events, &settings(), None, &dir.join("work")).unwrap();
+    let out = burn(
+        &clip,
+        (start, 4.0),
+        &events,
+        &settings(),
+        None,
+        &dir.join("work"),
+    )
+    .unwrap();
     assert_eq!(out, Outcome::Added);
     let before = sc_ffmpeg::media_info(&original).unwrap();
     let after = sc_ffmpeg::media_info(&clip).unwrap();
@@ -89,8 +99,56 @@ fn a_clip_with_no_key_presses_is_left_untouched() {
         input: Input::Key(b'W'),
         down: false,
     }];
-    let out = burn(&clip, 500.0, &events, &settings(), None, &dir.join("work")).unwrap();
+    let out = burn(
+        &clip,
+        (500.0, 2.0),
+        &events,
+        &settings(),
+        None,
+        &dir.join("work"),
+    )
+    .unwrap();
     assert_eq!(out, Outcome::Quiet);
     assert_eq!(std::fs::read(&clip).unwrap(), bytes);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Runs the program the way the add-on runs itself for each clip.
+fn helper(dir: &Path, clip: &Path, secs: &str, events: &[Event]) -> String {
+    let mut child = Command::new(env!("CARGO_BIN_EXE_sc-keys"))
+        .arg("--dir")
+        .arg(dir)
+        .arg("--burn")
+        .arg(clip)
+        .args(["--start", "1000", "--secs", secs])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut pipe = child.stdin.take().unwrap();
+    pipe.write_all(encode(events).as_bytes()).unwrap();
+    drop(pipe);
+    let out = child.wait_with_output().unwrap();
+    String::from_utf8(out.stdout).unwrap().trim().to_string()
+}
+
+#[test]
+fn a_clip_that_was_trimmed_first_does_not_get_keys_at_the_wrong_moment() {
+    let dir = temp("trimmed \u{e0}\u{416}");
+    let clip = dir.join("partita \u{e8} \u{52dd}.mp4");
+    if !make_clip(&clip, 3, 320, 180, true) {
+        return;
+    }
+    let bytes = std::fs::read(&clip).unwrap();
+    let events = [Event {
+        at: 1_001.0,
+        input: Input::Key(b'W'),
+        down: true,
+    }];
+    let answer = helper(&dir, &clip, "30", &events);
+    assert_eq!(answer, "error\tit was edited first");
+    assert_eq!(std::fs::read(&clip).unwrap(), bytes);
+    assert_eq!(helper(&dir, &clip, "3", &events), "added");
+    assert_ne!(std::fs::read(&clip).unwrap(), bytes);
     let _ = std::fs::remove_dir_all(&dir);
 }

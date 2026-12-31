@@ -36,7 +36,7 @@ struct Sprite {
 
 pub fn burn(
     clip: &Path,
-    start: f64,
+    (start, secs): (f64, f64),
     events: &[Event],
     s: &Settings,
     font: Option<&FontVec>,
@@ -44,6 +44,10 @@ pub fn burn(
 ) -> Result<Outcome, String> {
     let before = stamp(clip).map_err(|e| format!("the clip could not be read: {e}"))?;
     let info = sc_ffmpeg::media_info(clip).map_err(plain)?;
+    // Trimmed while an earlier clip got its keys: `start` is no longer where it starts.
+    if info.duration + 1.0 < secs {
+        return Err("it was edited first".into());
+    }
     if !tape::pressed_during(events, start, start + info.duration) {
         return Ok(Outcome::Quiet);
     }
@@ -118,8 +122,8 @@ pub fn read_report(line: &str) -> Result<Outcome, String> {
 }
 
 /// Each process works in a folder named after itself, see `owner`.
-pub fn work_dir(dir: &Path) -> PathBuf {
-    dir.join("work").join(std::process::id().to_string())
+pub fn work_dir(dir: &Path, pid: u32) -> PathBuf {
+    dir.join("work").join(pid.to_string())
 }
 
 fn side_of(clip: &Path) -> PathBuf {
