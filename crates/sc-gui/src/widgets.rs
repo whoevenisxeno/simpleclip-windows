@@ -686,12 +686,19 @@ pub fn funky_button(ui: &mut Ui, glyph: &str, label: &str, busy: bool) -> Respon
         return resp;
     }
     let still = theme::reduced_motion();
-    let t = if still {
-        0.0
-    } else {
-        ui.input(|i| i.time) as f32
-    };
     let hot = resp.hovered() || busy;
+    // Its own clock, stopped while nobody points at it: at rest it costs no redraws.
+    let clock_id = resp.id.with("clock");
+    let (mut t, mut shift) = ui
+        .data(|d| d.get_temp::<(f32, f32)>(clock_id))
+        .unwrap_or_default();
+    if hot && !still {
+        let dt = ui.input(|i| i.stable_dt).min(0.1);
+        t += dt;
+        shift += dt * if busy { 1.6 } else { 0.6 };
+        ui.data_mut(|d| d.insert_temp(clock_id, (t, shift)));
+        ui.ctx().request_repaint();
+    }
     let lift =
         ui.ctx()
             .animate_bool_with_time(resp.id.with("funky-lift"), hot, theme::motion(0.15));
@@ -702,14 +709,6 @@ pub fn funky_button(ui: &mut Ui, glyph: &str, label: &str, busy: bool) -> Respon
     };
     let grow = if still { 1.0 } else { 1.0 + 0.04 * lift };
     let r = Rect::from_center_size(rect.center(), rect.size() * grow * press);
-    let speed = if busy {
-        1.6
-    } else if hot {
-        0.6
-    } else {
-        0.08
-    };
-    let shift = t * speed;
     let painter = ui.painter();
     for k in 1..=5 {
         let g = r.expand(k as f32 * 2.2);
@@ -785,15 +784,6 @@ pub fn funky_button(ui: &mut Ui, glyph: &str, label: &str, busy: bool) -> Respon
             [c - vec2(0.0, s), c + vec2(0.0, s)],
             Stroke::new(1.4_f32, col),
         );
-    }
-    if still {
-        return resp;
-    }
-    if hot {
-        ui.ctx().request_repaint();
-    } else {
-        ui.ctx()
-            .request_repaint_after(std::time::Duration::from_millis(90));
     }
     resp
 }
@@ -1557,9 +1547,12 @@ pub fn monitor_picker(
     selected: &mut String,
 ) -> bool {
     let p = pal_ui(ui);
-    devices.refresh_previews(ui.ctx());
-    ui.ctx()
-        .request_repaint_after(std::time::Duration::from_secs(4));
+    // Nobody is choosing a screen while another window is in front.
+    if ui.input(|i| i.focused) {
+        devices.refresh_previews(ui.ctx());
+        ui.ctx()
+            .request_repaint_after(std::time::Duration::from_secs(4));
+    }
     let monitors = devices.monitors.clone();
     let primary_id = monitors
         .iter()
@@ -2089,18 +2082,32 @@ mod keyboard_tests {
     }
 
     #[test]
-    fn reduced_motion_lands_at_once_and_the_rainbow_stands_still() {
-        theme::REDUCED.set(true);
+    fn the_rainbow_only_turns_under_the_pointer() {
         let mut h = Harness::new();
         let mut on = false;
         let mut draw = |ui: &mut Ui| {
             funky_button(ui, "x", "Clip roulette", false);
             toggle(ui, &mut on);
         };
-        h.frame(Vec::new(), Modifiers::NONE, &mut draw);
-        assert!(!h.ctx.has_requested_repaint());
+        let mut settle = |h: &mut Harness| {
+            for _ in 0..10 {
+                h.frame(Vec::new(), Modifiers::NONE, &mut draw);
+            }
+            h.ctx.has_requested_repaint()
+        };
+        assert!(!settle(&mut h), "it costs nothing at rest");
+        let on_it = h.at("Clip roulette", 0).unwrap().center();
+        let move_to = |h: &mut Harness, at| {
+            let moved = vec![egui::Event::PointerMoved(at)];
+            h.frame(moved, Modifiers::NONE, &mut |_| {});
+        };
+        move_to(&mut h, on_it);
+        assert!(settle(&mut h));
+        move_to(&mut h, pos2(900.0, 900.0));
+        assert!(!settle(&mut h));
+        theme::REDUCED.set(true);
+        move_to(&mut h, on_it);
+        assert!(!settle(&mut h));
         theme::REDUCED.set(false);
-        h.frame(Vec::new(), Modifiers::NONE, &mut draw);
-        assert!(h.ctx.has_requested_repaint());
     }
 }
