@@ -40,7 +40,7 @@ struct Args {
 fn main() -> Result<()> {
     let args = Args::parse();
     let detailed = args.verbose || detailed_logging_wanted(args.config.as_deref());
-    let _log_guard = init_logging(detailed, args.foreground);
+    let log_guard = init_logging(detailed, args.foreground);
 
     win::init_dpi();
     win::keep_runtime_loaded();
@@ -87,7 +87,8 @@ fn main() -> Result<()> {
     win::run_tray(daemon.clone());
     daemon.finish_saves();
     tracing::info!("scd quitting");
-    Ok(())
+    drop(log_guard);
+    win::leave()
 }
 
 /// The log is set up before the settings are read, so they are peeked at.

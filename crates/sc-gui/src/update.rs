@@ -184,6 +184,7 @@ impl Updater {
         let _ = std::process::Command::new("cmd")
             .arg("/C")
             .raw_arg(script)
+            .env("NoDefaultCurrentDirectoryInExePath", "1")
             .creation_flags(0x0800_0000)
             .spawn();
     }
@@ -523,9 +524,12 @@ pub fn clean_old_downloads() {
 
 /// Swaps the files once the app has closed. The paths arrive as variables:
 /// written into the script, a name with an accent, % or & would break it.
-/// Robocopy says 8 or more when a file could not be copied.
+/// Quitting waits for a clip being saved, and a service that doesn't quit in time
+/// is closed by force. Robocopy says 8 or more when a file could not be copied.
 const SWAP: &str = r#"@echo off
+set NoDefaultCurrentDirectoryInExePath=1
 ping -n 2 127.0.0.1 >nul
+"%SCU_APP%\sc.exe" quit >nul 2>&1
 taskkill /f /im "%SCU_SERVICE%" >nul 2>&1
 ping -n 2 127.0.0.1 >nul
 robocopy "%SCU_NEW%" "%SCU_APP%" /E /R:%SCU_TRIES% /W:1 /XF *.ps1 /NP /NDL >"%SCU_LOG%" 2>&1
@@ -943,7 +947,7 @@ mod tests {
 
     fn put(dir: &Path, what: &str, exe: &Path) {
         std::fs::create_dir_all(dir.join("sounds")).unwrap();
-        for name in ["scd.exe", "sc-gui.exe"] {
+        for name in ["scd.exe", "sc.exe", "sc-gui.exe"] {
             std::fs::copy(exe, dir.join(name)).unwrap();
         }
         for name in ["a.txt", "sounds/b.txt", "z.dll"] {
@@ -994,6 +998,7 @@ mod tests {
             }
             assert_eq!(swap.failed.exists(), broken);
             assert!(!stage.exists());
+            assert!(app.join("sc.ran").exists(), "asked to quit first");
             for name in ["scd.ran", "sc-gui.ran"] {
                 let ran = (0..100).any(|_| {
                     std::thread::sleep(Duration::from_millis(50));

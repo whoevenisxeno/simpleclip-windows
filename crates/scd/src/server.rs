@@ -140,7 +140,7 @@ fn dispatch(req: Request, daemon: &Daemon) -> Response {
                 // An open tray menu keeps the main thread from noticing.
                 std::thread::sleep(Duration::from_secs(3));
                 daemon.finish_saves();
-                std::process::exit(0);
+                crate::win::leave();
             });
             Response::Ok
         }

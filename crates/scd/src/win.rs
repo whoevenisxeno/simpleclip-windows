@@ -15,8 +15,8 @@ use windows::Win32::Media::Audio::{
 use windows::Win32::System::Console::{AttachConsole, ATTACH_PARENT_PROCESS};
 use windows::Win32::System::SystemInformation::GetLocalTime;
 use windows::Win32::System::Threading::{
-    CreateMutexW, OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32,
-    PROCESS_QUERY_LIMITED_INFORMATION,
+    CreateMutexW, GetCurrentProcess, OpenProcess, QueryFullProcessImageNameW, TerminateProcess,
+    PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetAsyncKeyState, RegisterHotKey, SendInput, UnregisterHotKey, HOT_KEY_MODIFIERS, INPUT,
@@ -648,6 +648,15 @@ static QUIT: AtomicBool = AtomicBool::new(false);
 /// Ends the program from any thread, by way of `run_tray`.
 pub fn quit() {
     QUIT.store(true, Ordering::Release);
+}
+
+/// Ends the process at once. A normal exit, with the recorder still running,
+/// was seen to hang for half a minute.
+pub fn leave() -> ! {
+    unsafe {
+        let _ = TerminateProcess(GetCurrentProcess(), 0);
+    }
+    std::process::abort()
 }
 
 /// How long the icon may lag behind. A click is acted on at once.
