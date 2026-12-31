@@ -669,10 +669,10 @@ It is not end-to-end encrypted."
 pub fn upload_name(file: &Path, chosen: Option<&str>) -> Option<String> {
     match chosen {
         Some(stem) => match file.extension().and_then(|e| e.to_str()) {
-            Some(ext) => safe::clean_upload_name(&format!("{stem}.{ext}")),
-            None => safe::clean_upload_name(stem),
+            Some(ext) => safe::clean_any_name(&format!("{stem}.{ext}")),
+            None => safe::clean_any_name(stem),
         },
-        None => safe::clean_upload_name(file.file_name()?.to_str()?),
+        None => safe::clean_any_name(file.file_name()?.to_str()?),
     }
 }
 

@@ -903,7 +903,7 @@ impl Client {
         stop: &AtomicBool,
         step: &mut dyn FnMut(u64, u64),
     ) -> Result<String, String> {
-        let name = safe::clean_upload_name(name).ok_or("that file name cannot be used")?;
+        let name = safe::clean_any_name(name).ok_or("that file name cannot be used")?;
         let read = |e: std::io::Error| format!("couldn't read the file: {e}");
         let mut source = std::fs::File::open(file).map_err(read)?;
         let mut buf = vec![0u8; CHUNK];
@@ -1044,7 +1044,7 @@ impl Client {
         let name = path
             .rsplit('/')
             .next()
-            .and_then(safe::clean_upload_name)
+            .and_then(safe::clean_any_name)
             .ok_or("that file name cannot be used")?;
         let url = format!("/v1/file?path={}", encode(path));
         // Ask for the first part only. A vault that takes parts and names the

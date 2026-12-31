@@ -14,7 +14,7 @@ pub fn clean_text(s: &str, max: usize) -> String {
     s.chars()
         .filter(|c| {
             !c.is_control()
-                && !matches!(*c, '\u{200B}'..='\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}' | '\u{FEFF}')
+                && !matches!(*c, '\u{61C}' | '\u{200B}'..='\u{200F}' | '\u{2028}'..='\u{202E}' | '\u{2060}'..='\u{2069}' | '\u{FEFF}')
         })
         .take(max)
         .collect::<String>()
@@ -35,18 +35,18 @@ fn reserved(stem: &str) -> bool {
             && base.ends_with(|c: char| c.is_ascii_digit()))
 }
 
-/// A bare media file name that is safe to create on Windows, or None.
-pub fn clean_name(name: &str) -> Option<String> {
+/// The last part of a path, without what Windows can't hold in a name.
+fn bare(name: &str) -> String {
     let last = name.rsplit(['/', '\\']).next().unwrap_or("");
-    let swapped: String = clean_text(last, 400)
+    clean_text(last, 400)
         .chars()
         .map(|c| if "<>:\"|?*".contains(c) { '_' } else { c })
-        .collect();
-    let (stem, ext) = swapped.rsplit_once('.')?;
-    let ext = ext.to_ascii_lowercase();
-    if !MEDIA.contains(&ext.as_str()) {
-        return None;
-    }
+        .collect()
+}
+
+/// The stem cut to size and put back in front of `ending`, or None if nothing
+/// is left of it.
+fn rebuild(stem: &str, ending: &str) -> Option<String> {
     let stem: String = stem
         .trim_start_matches(['.', ' '])
         .chars()
@@ -57,7 +57,12 @@ pub fn clean_name(name: &str) -> Option<String> {
         return None;
     }
     let lead = if reserved(stem) { "_" } else { "" };
-    Some(format!("{lead}{stem}.{ext}"))
+    Some(format!("{lead}{stem}{ending}"))
+}
+
+/// A bare media file name that is safe to create on Windows, or None.
+pub fn clean_name(name: &str) -> Option<String> {
+    clean_any_name(name).filter(|n| is_media_name(n))
 }
 
 /// Whether the name ends like a clip or a picture.
@@ -84,31 +89,15 @@ pub fn is_clip_name(name: &str) -> bool {
 /// A bare file name of any kind that is safe to create on Windows, or None.
 /// The ending is only kept when it looks like one.
 pub fn clean_any_name(name: &str) -> Option<String> {
-    let last = name.rsplit(['/', '\\']).next().unwrap_or("");
-    let swapped: String = clean_text(last, 400)
-        .chars()
-        .map(|c| if "<>:\"|?*".contains(c) { '_' } else { c })
-        .collect();
-    let (stem, ext) = match swapped.rsplit_once('.') {
-        Some((s, e))
-            if (1..=16).contains(&e.len()) && e.chars().all(|c| c.is_ascii_alphanumeric()) =>
+    let name = bare(name);
+    match name.rsplit_once('.') {
+        Some((stem, ext))
+            if (1..=16).contains(&ext.len()) && ext.chars().all(|c| c.is_ascii_alphanumeric()) =>
         {
-            (s.to_string(), e.to_ascii_lowercase())
+            rebuild(stem, &format!(".{}", ext.to_ascii_lowercase()))
         }
-        _ => (swapped.clone(), String::new()),
-    };
-    let stem: String = stem
-        .trim_start_matches(['.', ' '])
-        .chars()
-        .take(MAX_STEM)
-        .collect();
-    let stem = stem.trim_end_matches(['.', ' ']);
-    if stem.is_empty() {
-        return None;
+        _ => rebuild(&name, ""),
     }
-    let lead = if reserved(stem) { "_" } else { "" };
-    let dot = if ext.is_empty() { "" } else { "." };
-    Some(format!("{lead}{stem}{dot}{ext}"))
 }
 
 /// A folder's name for the vault, or None if nothing usable is left.
@@ -124,12 +113,6 @@ pub fn clean_dir_name(name: &str) -> Option<String> {
     }
     let lead = if reserved(swapped) { "_" } else { "" };
     Some(format!("{lead}{swapped}"))
-}
-
-/// A name for the vault: a clip's as before, or any other file's when the
-/// vault allows those.
-pub fn clean_upload_name(name: &str) -> Option<String> {
-    clean_name(name).or_else(|| clean_any_name(name))
 }
 
 /// The longest name someone can type for a clip.
@@ -188,14 +171,14 @@ pub fn head_matches(head: &[u8; 12], ext: &str) -> bool {
 /// Moves a finished file to `dir/name`, or `dir/name (2)` and so on. The name
 /// is claimed first, so two that finish together never share one.
 pub fn settle(part: &Path, dir: &Path, name: &str) -> std::io::Result<PathBuf> {
-    let (stem, ext) = name.rsplit_once('.').unwrap_or((name, ""));
+    let (stem, ending) = name.split_at(name.rfind('.').unwrap_or(name.len()));
     let mut to = dir.join(name);
     let mut n = 2;
     while let Err(e) = std::fs::File::create_new(&to) {
         if e.kind() != std::io::ErrorKind::AlreadyExists {
             return Err(e);
         }
-        to = dir.join(format!("{stem} ({n}).{ext}"));
+        to = dir.join(format!("{stem} ({n}){ending}"));
         n += 1;
     }
     if let Err(e) = std::fs::rename(part, &to) {
@@ -300,9 +283,7 @@ mod tests {
         assert_eq!(clean_any_name("v1.2 final").as_deref(), Some("v1.2 final"));
         assert_eq!(clean_any_name(".hidden"), None);
         assert_eq!(clean_any_name("   "), None);
-        // Clips keep going through the stricter way first.
-        assert_eq!(clean_upload_name("ace.MP4").as_deref(), Some("ace.mp4"));
-        assert_eq!(clean_upload_name("x.zip").as_deref(), Some("x.zip"));
+        assert_eq!(clean_any_name("ace.MP4").as_deref(), Some("ace.mp4"));
         assert!(is_media_name("a.PNG") && !is_media_name("a.txt") && !is_media_name("png"));
     }
 
@@ -358,6 +339,10 @@ mod tests {
             Some("clip4pm.mp4")
         );
         assert_eq!(clean_text("a\nb\u{0}c", 10), "abc");
+        assert_eq!(
+            clean_text("a\u{61C}b\u{2028}c\u{2029}d\u{2060}e", 10),
+            "abcde"
+        );
     }
 
     #[test]
@@ -381,6 +366,11 @@ mod tests {
         });
         for n in 2..18 {
             assert!(dir.join(format!("a ({n}).mp4")).exists(), "{n}");
+        }
+        for name in ["README", "README (2)"] {
+            std::fs::write(dir.join("x.part"), b"x").unwrap();
+            let to = settle(&dir.join("x.part"), &dir, "README").unwrap();
+            assert_eq!(to.file_name().unwrap(), name);
         }
         assert!(looks_like_media(&dir.join("a.mp4"), "a.mp4"));
         std::fs::write(dir.join("b.mp4"), b"MZ this is a program").unwrap();
