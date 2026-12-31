@@ -295,7 +295,7 @@ pub fn show(app: &mut App, ui: &mut egui::Ui, ctx: &egui::Context) {
                     let trusted = app.settings.friends.iter().any(|f| f.key == friend.key);
                     let mut always = trusted;
                     if ui
-                        .checkbox(&mut always, "Let them in without asking")
+                        .checkbox(&mut always, "Always allow")
                         .on_hover_text(notice::ALWAYS)
                         .changed()
                     {

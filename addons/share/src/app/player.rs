@@ -620,7 +620,7 @@ impl Player {
     ) -> Option<(Rect, egui::Response)> {
         let p = pal_ui(ui);
         if let Err(e) = &self.info {
-            widgets::notice(ui, p.red, &format!("Couldn’t open this clip: {e}"));
+            widgets::notice(ui, p.red, &format!("Couldn't open this clip: {e}"));
             return None;
         }
         self.tick(ui.ctx());

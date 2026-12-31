@@ -113,6 +113,13 @@ impl Kind {
                 | "hta"
                 | "cpl"
                 | "reg"
+                | "pif"
+                | "vbe"
+                | "jse"
+                | "wsf"
+                | "msc"
+                | "chm"
+                | "url"
         )
     }
 }
