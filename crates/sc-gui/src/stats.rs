@@ -2,7 +2,7 @@ use crate::library::Library;
 use crate::screens::gallery::Clip;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::time::SystemTime;
-use time::{Date, OffsetDateTime, UtcOffset};
+use time::{Date, OffsetDateTime};
 
 pub const DAYS: usize = 14;
 
@@ -26,13 +26,14 @@ pub struct Stats {
     pub since: Option<Date>,
 }
 
-fn date(t: SystemTime, off: UtcOffset) -> OffsetDateTime {
-    OffsetDateTime::from(t).to_offset(off)
-}
-
 impl Stats {
-    pub fn compute(clips: &[Clip], lib: &Library, now: SystemTime, off: UtcOffset) -> Self {
-        let today = date(now, off).date();
+    pub fn compute(
+        clips: &[Clip],
+        lib: &Library,
+        now: SystemTime,
+        local: impl Fn(SystemTime) -> OffsetDateTime,
+    ) -> Self {
+        let today = local(now).date();
         let mut s = Stats::default();
         let mut per_day: BTreeMap<Date, usize> = BTreeMap::new();
         let mut hours = [0usize; 24];
@@ -43,12 +44,12 @@ impl Stats {
                 s.shots += 1;
                 continue;
             }
-            if lib.is_trimmed(&c.path) {
-                s.edited += 1;
-                continue;
-            }
             if lib.is_compressed(&c.path) {
                 s.compressed += 1;
+                continue;
+            }
+            if lib.is_trimmed(&c.path) {
+                s.edited += 1;
                 continue;
             }
             s.clips += 1;
@@ -56,7 +57,7 @@ impl Stats {
             if !lib.bookmarks_of(&c.path).is_empty() {
                 s.marked += 1;
             }
-            let l = date(c.modified, off);
+            let l = local(c.modified);
             *per_day.entry(l.date()).or_default() += 1;
             hours[l.hour() as usize] += 1;
             *games
@@ -142,45 +143,35 @@ fn best(set: &BTreeSet<Date>) -> u32 {
     top
 }
 
-pub fn hour_label(h: u8) -> String {
+pub fn hour_label(h: u8) -> (&'static str, String) {
     let part = match h {
         5..=11 => "Mornings",
         12..=16 => "Afternoons",
         17..=21 => "Evenings",
         _ => "Late nights",
     };
-    let (n, ap) = match h {
-        0 => (12, "AM"),
-        1..=11 => (h, "AM"),
-        12 => (12, "PM"),
-        _ => (h - 12, "PM"),
-    };
-    format!("{part}, around {n} {ap}")
+    (part, format!("around {h:02}:00"))
 }
 
+const DAY_NAMES: [&str; 7] = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"];
+const MONTHS: [&str; 12] = [
+    "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+];
+
+/// 28 Dec
+fn day_month(d: Date) -> String {
+    format!("{} {}", d.day(), MONTHS[d.month() as usize - 1])
+}
+
+/// 28 Dec 2026
 pub fn date_label(d: Date) -> String {
-    const MONTHS: [&str; 12] = [
-        "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
-    ];
-    format!(
-        "{} {} {}",
-        d.day(),
-        MONTHS[d.month() as usize - 1],
-        d.year()
-    )
+    format!("{} {}", day_month(d), d.year())
 }
 
+/// Mon 28 Dec
 pub fn short_date(d: Date) -> String {
-    const DAYS: [&str; 7] = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"];
-    const MONTHS: [&str; 12] = [
-        "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
-    ];
-    format!(
-        "{} {} {}",
-        DAYS[d.weekday().number_days_from_monday() as usize],
-        d.day(),
-        MONTHS[d.month() as usize - 1]
-    )
+    let day = DAY_NAMES[d.weekday().number_days_from_monday() as usize];
+    format!("{day} {}", day_month(d))
 }
 
 #[cfg(test)]
@@ -219,7 +210,7 @@ mod tests {
             clip("sc-cs2-3-10mb.mp4", "Cs2", now - DAY, 10),
             clip("shot.png", "Desktop", now, 5),
         ];
-        let s = Stats::compute(&clips, &Library::default(), at(now), UtcOffset::UTC);
+        let s = Stats::compute(&clips, &Library::default(), at(now), OffsetDateTime::from);
         assert_eq!(s.clips, 5);
         assert_eq!(s.shots, 1);
         assert_eq!(s.edited, 1);
@@ -246,10 +237,33 @@ mod tests {
                 clip("a.mp4", "A", now - gap * DAY, 1),
                 clip("b.mp4", "A", now - (gap + 1) * DAY, 1),
             ];
-            Stats::compute(&c, &Library::default(), at(now), UtcOffset::UTC).streak
+            Stats::compute(&c, &Library::default(), at(now), OffsetDateTime::from).streak
         };
         assert_eq!(one(1), 2);
         assert_eq!(one(2), 0);
+    }
+
+    #[test]
+    fn a_summer_clip_keeps_its_summer_hour() {
+        let summer = 200 * DAY + 19 * 3600;
+        let now = 350 * DAY;
+        let local = |t: SystemTime| {
+            let hours = if t < at(300 * DAY) { 2 } else { 1 };
+            OffsetDateTime::from(t).to_offset(time::UtcOffset::from_hms(hours, 0, 0).unwrap())
+        };
+        let clips = [clip("a.mp4", "A", summer, 1)];
+        let s = Stats::compute(&clips, &Library::default(), at(now), local);
+        assert_eq!(s.hour, Some(21));
+    }
+
+    #[test]
+    fn a_compressed_edit_counts_as_compressed_like_in_clips() {
+        let c = [clip("a.mp4", "A", 0, 1)];
+        let mut lib = Library::default();
+        lib.set_trimmed(&c[0].path, true);
+        lib.set_compressed(&c[0].path, true);
+        let s = Stats::compute(&c, &lib, at(0), OffsetDateTime::from);
+        assert_eq!((s.edited, s.compressed), (0, 1));
     }
 
     #[test]
@@ -257,14 +271,14 @@ mod tests {
         let clips: Vec<Clip> = (0..7)
             .map(|i| clip(&format!("c{i}.mp4"), &format!("G{i}"), 0, 1))
             .collect();
-        let s = Stats::compute(&clips, &Library::default(), at(0), UtcOffset::UTC);
+        let s = Stats::compute(&clips, &Library::default(), at(0), OffsetDateTime::from);
         assert_eq!(s.games.len(), 5);
         assert_eq!(s.games[4], ("Everything else".to_string(), 3));
     }
 
     #[test]
     fn empty_folder_has_no_highlights() {
-        let s = Stats::compute(&[], &Library::default(), at(0), UtcOffset::UTC);
+        let s = Stats::compute(&[], &Library::default(), at(0), OffsetDateTime::from);
         assert_eq!(s.clips, 0);
         assert!(s.busiest.is_none() && s.hour.is_none() && s.since.is_none());
         assert_eq!(s.streak, 0);
@@ -272,8 +286,10 @@ mod tests {
 
     #[test]
     fn labels_read_naturally() {
-        assert_eq!(hour_label(21), "Evenings, around 9 PM");
-        assert_eq!(hour_label(0), "Late nights, around 12 AM");
-        assert_eq!(hour_label(9), "Mornings, around 9 AM");
+        assert_eq!(hour_label(21), ("Evenings", "around 21:00".to_string()));
+        assert_eq!(hour_label(0), ("Late nights", "around 00:00".to_string()));
+        let day = Date::from_calendar_date(2026, time::Month::December, 28).unwrap();
+        assert_eq!(date_label(day), "28 Dec 2026");
+        assert_eq!(short_date(day), "Mon 28 Dec");
     }
 }

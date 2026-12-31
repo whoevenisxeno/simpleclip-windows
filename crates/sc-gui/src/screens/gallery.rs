@@ -271,7 +271,15 @@ impl Cache {
 pub fn library_dirs(app: &ScApp) -> Vec<PathBuf> {
     let save = &app.cfg.save;
     let extra = save.trim_directory.iter().chain(&save.library_folders);
-    merge_dirs(save.resolve_dir(), extra)
+    // Screenshot mode shows made-up clips only.
+    let usual = (!app.taking_shots()).then(usual_dir);
+    merge_dirs(save.resolve_dir(), extra.chain(&usual))
+}
+
+/// Where clips go when no folder is chosen, and when the chosen one can't be
+/// used.
+fn usual_dir() -> PathBuf {
+    sc_core::config::SaveSettings::default().resolve_dir()
 }
 
 pub fn merge_dirs<'a>(main: PathBuf, extra: impl IntoIterator<Item = &'a PathBuf>) -> Vec<PathBuf> {
@@ -289,13 +297,17 @@ pub fn merge_dirs<'a>(main: PathBuf, extra: impl IntoIterator<Item = &'a PathBuf
     std::iter::once(main).chain(rest).collect()
 }
 
-/// Every video in the library, read from the folders right now.
+/// Every video in the library, as last seen in the folders.
 pub fn video_files(app: &mut ScApp) -> Vec<(PathBuf, u64)> {
-    look(&library_dirs(app))
-        .clips
-        .into_iter()
+    if loading(app) {
+        let found = look(&app.gallery.dirs);
+        app.gallery.take(found);
+    }
+    let clips = &app.gallery.clips;
+    clips
+        .iter()
         .filter(|c| !c.is_image)
-        .map(|c| (c.path, c.bytes))
+        .map(|c| (c.path.clone(), c.bytes))
         .collect()
 }
 
@@ -303,7 +315,9 @@ pub fn video_files(app: &mut ScApp) -> Vec<(PathBuf, u64)> {
 /// the library hold your own things, also when one is inside the other.
 fn is_own(save: &sc_core::config::SaveSettings, path: &Path) -> bool {
     let depth = |d: &Path| path.starts_with(d).then(|| d.components().count());
-    let own = depth(&save.resolve_dir()).max(save.trim_directory.as_deref().and_then(depth));
+    let own = depth(&save.resolve_dir())
+        .max(save.trim_directory.as_deref().and_then(depth))
+        .max(depth(&usual_dir()));
     let other = save.library_folders.iter().filter_map(|d| depth(d)).max();
     own.is_some() && own >= other
 }
@@ -347,14 +361,13 @@ pub fn summary(app: &mut ScApp) -> Rc<Summary> {
         }
     }
     let (clips, lib) = (app.gallery.clips.clone(), &app.library);
-    let offset = time::UtcOffset::current_local_offset().unwrap_or(time::UtcOffset::UTC);
     let mut s = Summary {
         originals: 0,
         edited: 0,
         compressed: 0,
         own_bytes: 0,
         recent: Vec::new(),
-        stats: crate::stats::Stats::compute(&clips, lib, SystemTime::now(), offset),
+        stats: crate::stats::Stats::compute(&clips, lib, SystemTime::now(), local),
     };
     for c in clips.iter() {
         if is_own(&key.save, &c.path) {
@@ -389,7 +402,10 @@ fn kind_of(lib: &crate::library::Library, path: &Path) -> ViewKind {
 
 /// The game a clip belongs to: what is known about it, else its file name.
 pub fn game<'a>(lib: &'a crate::library::Library, c: &'a Clip) -> &'a str {
-    lib.game(&c.path).unwrap_or(&c.game)
+    match lib.game(&c.path) {
+        Some(name) => sc_core::games::known(name).unwrap_or(name),
+        None => &c.game,
+    }
 }
 
 /// Whether clips taking `used` bytes are past a limit of `warn_at_gb`, where
@@ -403,35 +419,25 @@ fn game_of(path: &Path) -> String {
     if !(stem == "sc" || stem.starts_with("sc-")) {
         return "Other".to_string();
     }
-    let mut parts: Vec<&str> = stem.split('-').collect();
-    if parts.first() == Some(&"sc") {
-        parts.remove(0);
-    }
-    while let Some(last) = parts.last() {
-        let digits = !last.is_empty() && last.chars().all(|c| c.is_ascii_digit());
-        let size = last
-            .strip_suffix("mb")
-            .is_some_and(|n| !n.is_empty() && n.chars().all(|c| c.is_ascii_digit()));
-        if digits || size || last.starts_with("trim") {
-            parts.pop();
-        } else {
+    let mut program = crate::dupes::root_of(stem);
+    while let Some((rest, last)) = program.rsplit_once('-') {
+        if !last.bytes().all(|b| b.is_ascii_digit()) {
             break;
         }
+        program = rest;
     }
-    let name = parts.join(" ");
-    if name.is_empty() {
-        "Desktop".to_string()
-    } else {
-        pretty(&name)
+    let program = program.strip_prefix("sc-").unwrap_or("");
+    if program.is_empty() {
+        return "Desktop".to_string();
     }
-}
-
-fn pretty(s: &str) -> String {
-    let mut c = s.chars();
-    match c.next() {
-        Some(f) => f.to_uppercase().collect::<String>() + c.as_str(),
-        None => String::new(),
+    if let Some(name) = sc_core::games::known(program) {
+        return name.to_string();
     }
+    let words = sc_core::games::without_build(program).replace('-', " ");
+    let mut c = words.chars();
+    c.next().map_or_else(String::new, |f| {
+        f.to_uppercase().collect::<String>() + c.as_str()
+    })
 }
 
 fn name_of(path: &Path) -> String {
@@ -490,6 +496,10 @@ fn walk(
     each: &mut dyn FnMut(PathBuf, Option<std::fs::Metadata>),
 ) -> std::io::Result<()> {
     for entry in std::fs::read_dir(dir)?.flatten() {
+        // Deleted clips are kept here, in a library folder that is a whole drive.
+        if entry.file_name().eq_ignore_ascii_case("$RECYCLE.BIN") {
+            continue;
+        }
         let path = entry.path();
         // A link says nothing about what it leads to.
         let meta = match entry.metadata() {
@@ -530,16 +540,12 @@ pub fn folder_label(dir: &Path, root: &Path) -> String {
 
 fn local(t: SystemTime) -> time::OffsetDateTime {
     let utc = time::OffsetDateTime::from(t);
-    time::UtcOffset::current_local_offset()
+    time::UtcOffset::local_offset_at(utc)
         .map(|o| utc.to_offset(o))
         .unwrap_or(utc)
 }
 
 pub fn day_label(t: SystemTime) -> String {
-    const DAYS: [&str; 7] = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"];
-    const MONTHS: [&str; 12] = [
-        "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
-    ];
     let l = local(t);
     let today = local(SystemTime::now());
     if l.date() == today.date() {
@@ -548,13 +554,7 @@ pub fn day_label(t: SystemTime) -> String {
     if Some(l.date()) == today.date().previous_day() {
         return "Yesterday".into();
     }
-    format!(
-        "{} {} {} {}",
-        DAYS[l.weekday().number_days_from_monday() as usize],
-        l.day(),
-        MONTHS[l.month() as usize - 1],
-        l.year(),
-    )
+    format!("{} {}", crate::stats::short_date(l.date()), l.year())
 }
 
 pub fn time_label(t: SystemTime) -> String {
@@ -654,7 +654,11 @@ pub fn play(app: &mut ScApp, path: &Path) {
 }
 
 pub fn open_path(path: &Path) {
-    let _ = std::process::Command::new("explorer").arg(path).spawn();
+    use std::os::windows::process::CommandExt;
+    // Quoted by hand: Explorer takes a comma as the end of the name.
+    let _ = std::process::Command::new("explorer")
+        .raw_arg(format!("\"{}\"", path.display()))
+        .spawn();
 }
 
 pub fn copy_file(path: &Path) -> Result<(), String> {
@@ -792,11 +796,15 @@ pub fn poll_moves(app: &mut ScApp, ctx: &egui::Context) {
         let got = match m.rx.try_recv() {
             Ok(got) => got,
             Err(TryRecvError::Empty) => {
-                if !m.told && m.since.elapsed() > Duration::from_millis(400) {
-                    m.told = true;
-                    app.toast("Moving the clip to another drive…", ToastKind::Warn);
+                if !m.told {
+                    match Duration::from_millis(400).checked_sub(m.since.elapsed()) {
+                        Some(left) => ctx.request_repaint_after(left),
+                        None => {
+                            m.told = true;
+                            app.toast("Moving the clip to another drive…", ToastKind::Warn);
+                        }
+                    }
                 }
-                ctx.request_repaint_after(Duration::from_millis(200));
                 app.gallery.moving.push(m);
                 continue;
             }
@@ -951,6 +959,13 @@ fn matches(c: &Clip, needle: &str, lib: &crate::library::Library) -> bool {
         })
 }
 
+/// A folder made for one day, such as 2026-10-19. A year of those would fill
+/// the page with chips.
+fn is_day(label: &str) -> bool {
+    let shape = |c: char| if c.is_ascii_digit() { '0' } else { c };
+    label.chars().map(shape).eq("0000-00-00".chars())
+}
+
 fn current_view(app: &mut ScApp) -> Rc<View> {
     let g = &app.gallery;
     let key = ViewKey {
@@ -976,6 +991,7 @@ fn current_view(app: &mut ScApp) -> Rc<View> {
     if by != GroupBy::Date {
         chips = build_groups(clips, in_kind.iter().copied(), by, root, lib, &[])
             .into_iter()
+            .filter(|g| by != GroupBy::Folder || !is_day(&g.label))
             .map(|g| Chip {
                 label: g.label,
                 color: g.color,
@@ -996,7 +1012,7 @@ fn current_view(app: &mut ScApp) -> Rc<View> {
     });
     let mut empty = Vec::new();
     if by == GroupBy::Folder && key.search.is_empty() && key.only.is_none() {
-        let used: HashSet<&Path> = clips.iter().filter_map(|c| c.path.parent()).collect();
+        let used: HashSet<&Path> = clips.iter().flat_map(|c| c.path.ancestors()).collect();
         empty = g.folders.clone();
         empty.retain(|f| !used.contains(f.as_path()));
     }
@@ -1174,9 +1190,12 @@ pub fn view(app: &mut ScApp, ui: &mut Ui) {
     if shown.count == 0 {
         ui.add_space(24.0);
         let text = match kind {
-            ViewKind::Edited => "No edited clips yet. Open a clip and choose Edit.".to_string(),
+            ViewKind::Edited => {
+                "No edited clips yet. Right-click a clip and choose Edit.".to_string()
+            }
             ViewKind::Compressed => {
-                "No compressed clips yet. Open a clip and choose Compress for Discord.".to_string()
+                "No compressed clips yet. Right-click a clip and choose Compress for Discord."
+                    .to_string()
             }
             _ => how_to_clip(app, "save a clip."),
         };
@@ -1204,6 +1223,8 @@ pub fn view(app: &mut ScApp, ui: &mut Ui) {
 
 fn toolbar(app: &mut ScApp, ui: &mut Ui, dir: &Path, shown: &View) {
     let p = pal_ui(ui);
+    // The search box gives way so that the buttons fit beside it.
+    let room = (ui.available_width() - 500.0).clamp(60.0, 120.0);
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = 10.0;
         egui::Frame::none()
@@ -1230,7 +1251,7 @@ fn toolbar(app: &mut ScApp, ui: &mut Ui, dir: &Path, shown: &View) {
                                     .color(crate::theme::pal_ui(ui).text_3),
                             )
                             .frame(false)
-                            .desired_width(120.0),
+                            .desired_width(room),
                     );
                 });
             });
@@ -1255,6 +1276,7 @@ fn toolbar(app: &mut ScApp, ui: &mut Ui, dir: &Path, shown: &View) {
             }
             if widgets::icon_button(ui, icon::REFRESH, "Refresh", "Refresh", false).clicked() {
                 app.gallery.rescan();
+                app.thumbs.retry_failed();
             }
             if widgets::icon_button(ui, icon::TAG, "Tags", "Manage bookmarks", false).clicked() {
                 app.sheet.manage = true;
@@ -1273,12 +1295,12 @@ fn toolbar(app: &mut ScApp, ui: &mut Ui, dir: &Path, shown: &View) {
         ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing = vec2(8.0, 8.0);
             let none = app.gallery.only.is_none();
-            if chip(ui, &format!("All  {}", shown.count), none, None) {
+            if chip(ui, "All", shown.count, none, None) {
                 app.gallery.only = None;
             }
             for c in &shown.chips {
                 let on = app.gallery.only.as_deref() == Some(c.label.as_str());
-                if chip(ui, &format!("{}  {}", c.label, c.count), on, c.color) {
+                if chip(ui, &c.label, c.count, on, c.color) {
                     app.gallery.only = if on { None } else { Some(c.label.clone()) };
                 }
             }
@@ -1286,12 +1308,29 @@ fn toolbar(app: &mut ScApp, ui: &mut Ui, dir: &Path, shown: &View) {
     }
 }
 
-fn chip(ui: &mut Ui, label: &str, on: bool, dot: Option<[u8; 3]>) -> bool {
+/// Text on one line, cut with an ellipsis where it would be wider than `most`.
+pub fn elide(
+    ui: &Ui,
+    text: impl ToString,
+    font: FontId,
+    color: Color32,
+    most: f32,
+) -> Arc<egui::Galley> {
+    let mut job = egui::text::LayoutJob::simple_singleline(text.to_string(), font, color);
+    job.wrap = egui::text::TextWrapping::truncate_at_width(most);
+    ui.fonts(|f| f.layout_job(job))
+}
+
+fn chip(ui: &mut Ui, label: &str, count: usize, on: bool, dot: Option<[u8; 3]>) -> bool {
     let p = pal_ui(ui);
     let font = FontId::new(13.0, egui::FontFamily::Proportional);
-    let galley = ui.painter().layout_no_wrap(label.to_string(), font, p.text);
+    let name = elide(ui, label, font.clone(), p.text, 220.0);
+    let count = ui
+        .painter()
+        .layout_no_wrap(format!("  {count}"), font, p.text);
     let lead = if dot.is_some() { 16.0 } else { 0.0 };
-    let size = galley.size() + vec2(24.0 + lead, 12.0);
+    let wide = name.size().x + count.size().x;
+    let size = vec2(wide + 24.0 + lead, name.size().y + 12.0);
     let (rect, resp) = ui.allocate_exact_size(size, Sense::click());
     let (bg, fg) = if on {
         (p.accent, crate::theme::on_accent(&p))
@@ -1316,14 +1355,15 @@ fn chip(ui: &mut Ui, label: &str, on: bool, dot: Option<[u8; 3]>) -> bool {
             Color32::from_rgb(c[0], c[1], c[2]),
         );
     }
-    ui.painter().galley_with_override_text_color(
-        pos2(
-            rect.left() + 12.0 + lead,
-            rect.center().y - galley.size().y / 2.0,
-        ),
-        galley,
-        fg,
+    let mut at = pos2(
+        rect.left() + 12.0 + lead,
+        rect.center().y - name.size().y / 2.0,
     );
+    for part in [name, count] {
+        let wide = part.size().x;
+        ui.painter().galley_with_override_text_color(at, part, fg);
+        at.x += wide;
+    }
     if resp.hovered() {
         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
     }
@@ -1447,11 +1487,9 @@ fn group_header(ui: &mut Ui, g: &Group) {
             ui.painter()
                 .circle_filled(rect.center(), 6.0, Color32::from_rgb(c[0], c[1], c[2]));
         }
-        ui.label(
-            RichText::new(&g.label)
-                .font(FontId::new(HEADER_SIZE, theme::semibold()))
-                .color(p.text),
-        );
+        let font = FontId::new(HEADER_SIZE, theme::semibold());
+        let most = (ui.available_width() - 180.0).max(120.0);
+        ui.label(elide(ui, &g.label, font, p.text, most));
         if !g.items.is_empty() {
             let count = match g.items.len() {
                 1 => "1 item".to_string(),
@@ -1730,10 +1768,27 @@ fn sender(app: &ScApp) -> Option<crate::addon::Home> {
 /// Presses a clip button on the selection if the clip is in it, else on the
 /// clip alone.
 fn send(app: &mut ScApp, h: &crate::addon::Home, clip: &Path, ctx: &egui::Context) {
+    if app.settings.addon.pressing() {
+        app.toast(
+            "An add-on is still working. Try again in a moment",
+            ToastKind::Warn,
+        );
+        return;
+    }
     let picked = if app.gallery.picked.contains(clip) {
-        std::mem::take(&mut app.gallery.picked)
-            .into_iter()
-            .collect()
+        let most = crate::addon::MOST_PICKED;
+        let mut now = std::mem::take(&mut app.gallery.picked);
+        if let Some(next) = now.iter().nth(most).cloned() {
+            app.gallery.picked = now.split_off(&next);
+            app.toast(
+                format!(
+                    "That goes {most} clips at a time. The other {} are still selected",
+                    app.gallery.picked.len()
+                ),
+                ToastKind::Warn,
+            );
+        }
+        now.into_iter().collect()
     } else {
         vec![clip.to_path_buf()]
     };
@@ -1837,11 +1892,8 @@ fn card(app: &mut ScApp, ui: &mut Ui, clip: &Clip, w: f32, by: GroupBy) {
                 .galley(tag.center() - galley.size() / 2.0, galley, Color32::WHITE);
         }
         if let Some(label) = app.library.tag(&clip.path) {
-            let galley = ui.painter().layout_no_wrap(
-                label.to_string(),
-                FontId::new(11.0, theme::semibold()),
-                Color32::WHITE,
-            );
+            let font = FontId::new(11.0, theme::semibold());
+            let galley = elide(ui, label, font, Color32::WHITE, rect.width() * 0.5);
             let size = galley.size() + vec2(14.0, 6.0);
             let tag =
                 Rect::from_min_size(pos2(rect.right() - 8.0 - size.x, rect.top() + 8.0), size);
@@ -2202,35 +2254,141 @@ mod tests {
         assert!(w.has("Edited  40") && w.has("Compressed  40"));
     }
 
+    #[test]
+    fn what_is_in_the_recycle_bin_is_not_a_clip() {
+        let w = gallery("bin");
+        w.clip("Ace.mp4");
+        w.clip("$RECYCLE.BIN/S-1-5-21/$RAB12CD.mp4");
+        let found = look(&[w.clips()]);
+        assert_eq!(found.clips.len(), 1);
+        assert!(found.folders.is_empty());
+    }
+
+    #[test]
+    fn a_folder_with_clips_further_in_is_not_called_empty() {
+        let mut w = gallery("nested");
+        w.clip("Best/Aces/Ace.mp4");
+        std::fs::create_dir_all(w.clips().join("Spare")).unwrap();
+        w.app.gallery.show_by(true);
+        w.until("Best / Aces");
+        assert!(w.has("Spare"));
+        assert_eq!(w.texts.iter().filter(|t| *t == "Remove folder").count(), 1);
+    }
+
+    #[test]
+    fn the_toolbar_fits_a_small_window() {
+        let mut w = gallery("narrow");
+        w.size = vec2(820.0, 560.0);
+        w.clip("Ace.mp4");
+        w.until("Ace");
+        w.frame(Vec::new());
+        let plus = w.spot(icon::ADD).left();
+        assert!(w.spot("Bookmark").right() + 20.0 < plus, "{plus}");
+        let long = "a-very-long-name-".repeat(7);
+        w.clip(&format!("{long}/Ace two.mp4"));
+        w.size.y = 900.0;
+        w.app.gallery.rescan();
+        w.app.gallery.show_by(true);
+        w.until("Ace two");
+        w.frame(Vec::new());
+        for (text, at) in w.texts.iter().zip(&w.spots) {
+            assert!(at.right() <= 800.0, "{text} {at:?}");
+        }
+    }
+
     fn g(p: &str) -> String {
         game_of(Path::new(p))
     }
 
     #[test]
     fn compressed_clips_group_with_their_game() {
-        assert_eq!(g("V/sc-rainbowsix-20261019-171200-10mb.mp4"), "Rainbowsix");
+        assert_eq!(
+            g("V/sc-rainbowsix-20261019-171200-10mb.mp4"),
+            "Rainbow Six Siege"
+        );
         assert_eq!(g("V/sc-apex-20261017-210500-trim-25mb-2.mp4"), "Apex");
         assert_eq!(g("V/sc-20261019-181903-10mb.mp4"), "Desktop");
     }
 
     #[test]
     fn game_comes_from_the_default_file_name() {
-        assert_eq!(g("V/2026-10-19/sc-rainbowsix-20261019.mp4"), "Rainbowsix");
+        assert_eq!(
+            g("V/2026-10-19/sc-rainbowsix-20261019.mp4"),
+            "Rainbow Six Siege"
+        );
         assert_eq!(
             g("V/2026-10-19/sc-rainbowsix-20261019-154732.mp4"),
-            "Rainbowsix"
+            "Rainbow Six Siege"
         );
         assert_eq!(g("V/sc-apex-legends-20261019-trim.mp4"), "Apex legends");
+        assert_eq!(g("V/sc-valorant-win64-shipping-20261019.mp4"), "VALORANT");
+        assert_eq!(
+            g("V/sc-readyornot-win64-shipping-20261019-trim2.mp4"),
+            "Readyornot"
+        );
+        assert_eq!(g("V/sc-cs2-20261019-154732-2.mp4"), "Counter-Strike 2");
+        assert_eq!(g("V/sc-scum-20261019.mp4"), "Scum");
+    }
+
+    #[test]
+    fn a_game_written_down_before_gets_its_proper_name() {
+        let mut lib = crate::library::Library::default();
+        let path = PathBuf::from("V/Triple kill.mp4");
+        let c = Clip {
+            name: name_of(&path),
+            game: game_of(&path),
+            modified: SystemTime::UNIX_EPOCH,
+            bytes: 0,
+            is_image: false,
+            path,
+        };
+        assert_eq!(game(&lib, &c), "Other");
+        lib.set_game_if_unset(&c.path, "Rocketleague");
+        assert_eq!(game(&lib, &c), "Rocket League");
+    }
+
+    #[test]
+    fn clips_saved_to_the_usual_folder_are_shown_too() {
+        let mut w = gallery("usual");
+        let main = w.clips();
+        assert_eq!(library_dirs(&w.app), [main.clone(), usual_dir()]);
+        assert!(is_own(&w.app.cfg.save, &usual_dir().join("a.mp4")));
+        w.app.cfg.save.directory = None;
+        assert_eq!(library_dirs(&w.app), [usual_dir()]);
+    }
+
+    #[test]
+    fn a_large_selection_is_sent_in_parts_and_never_dropped() {
+        let mut w = gallery("many-picked");
+        let h = crate::addon::Home {
+            addon: "x".into(),
+            exe: w.home.join("missing.exe"),
+            button: Default::default(),
+        };
+        let paths: Vec<_> = (0..100).map(|i| w.clips().join(format!("{i}"))).collect();
+        w.app.gallery.picked.extend(paths.iter().cloned());
+        let ctx = w.ctx.clone();
+        send(&mut w.app, &h, &paths[0], &ctx);
+        assert_eq!(w.app.gallery.picked.len(), 20);
+        send(&mut w.app, &h, &paths[99], &ctx);
+        assert_eq!(w.app.gallery.picked.len(), 20);
+    }
+
+    #[test]
+    fn a_folder_for_each_day_is_no_chip() {
+        assert!(is_day("2026-10-19"));
+        assert!(!is_day("2026-10-19 lan") && !is_day("Best of") && !is_day("2026"));
     }
 
     #[test]
     fn no_app_means_desktop() {
         assert_eq!(g("V/2026-10-19/sc-20261019.mp4"), "Desktop");
+        assert_eq!(g("V/sc.mp4"), "Desktop");
     }
 
     #[test]
     fn game_comes_from_the_name_not_the_folder() {
-        assert_eq!(g("V/Best of/sc-valorant-20261019.mp4"), "Valorant");
+        assert_eq!(g("V/Best of/sc-valorant-20261019.mp4"), "VALORANT");
         assert_eq!(g("V/Best of/Triple kill.mp4"), "Other");
     }
 
