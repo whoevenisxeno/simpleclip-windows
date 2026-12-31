@@ -92,6 +92,10 @@ impl ShareState {
         }
     }
 
+    pub fn working(&self) -> bool {
+        matches!(self.stage, Stage::Working(_))
+    }
+
     pub fn demo(path: PathBuf) -> Self {
         Self::choosing(path)
     }

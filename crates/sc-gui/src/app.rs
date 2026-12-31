@@ -221,7 +221,17 @@ impl ScApp {
         if app.shot.is_some() {
             app.settings.addon.demo(true);
         }
-        if updated_from.is_some() {
+        let failed = app.shot.is_none().then(crate::update::take_failed);
+        if let Some(version) = failed.flatten() {
+            app.updater.after_failure();
+            app.toast(
+                format!(
+                    "SimpleClip {version} couldn’t be installed, so you still have {}. Try again, or get it from the release page.",
+                    env!("CARGO_PKG_VERSION")
+                ),
+                ToastKind::Error,
+            );
+        } else if updated_from.is_some() {
             app.toast(
                 format!("SimpleClip updated to {}", env!("CARGO_PKG_VERSION")),
                 ToastKind::Ok,
@@ -299,6 +309,14 @@ impl ScApp {
             self.editor.stop_player();
         }
         self.screen = screen;
+    }
+
+    /// Whether closing the window now would cut something short.
+    fn at_work(&self) -> bool {
+        self.editor.saving()
+            || self.share.as_ref().is_some_and(|s| s.working())
+            || self.gallery.moving()
+            || self.cleaning.is_some()
     }
 
     pub fn settings_dirty(&self) -> bool {
@@ -463,6 +481,7 @@ impl ScApp {
             ctx,
             self.cfg.general.update_check && self.shot.is_none(),
             self.screen == Screen::Wizard,
+            self.at_work(),
         );
         if let Some((text, ok)) = self.updater.take_notice() {
             self.toast(text, if ok { ToastKind::Ok } else { ToastKind::Warn });
