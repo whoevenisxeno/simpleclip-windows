@@ -91,8 +91,10 @@ fn dispatch(req: Request, daemon: &Daemon) -> Response {
         }
         Request::Shutdown => {
             tracing::info!("shutdown requested over IPC");
-            std::thread::spawn(|| {
+            let daemon = daemon.clone();
+            std::thread::spawn(move || {
                 std::thread::sleep(std::time::Duration::from_millis(200));
+                daemon.finish_saves();
                 std::process::exit(0);
             });
             Response::Ok

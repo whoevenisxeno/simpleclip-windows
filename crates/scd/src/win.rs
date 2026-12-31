@@ -49,6 +49,10 @@ pub fn keep_runtime_loaded() {
 }
 
 pub fn acquire_single_instance() -> bool {
+    // A test copy runs beside the real one.
+    if sc_core::paths::sandboxed() {
+        return true;
+    }
     unsafe {
         match CreateMutexW(None, true, w!("Local\\SimpleClipDaemon")) {
             Ok(_) => GetLastError() != ERROR_ALREADY_EXISTS,

@@ -146,6 +146,9 @@ fn print_status(s: &sc_core::ipc::StatusReport) {
     if s.waiting {
         println!("waiting:   for a game");
     }
+    if let Some(problem) = &s.problem {
+        println!("problem:   {problem}");
+    }
     println!(
         "buffer:    {}s ({:.0}% full)",
         s.buffer_secs,

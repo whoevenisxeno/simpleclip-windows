@@ -95,6 +95,9 @@ pub struct StatusReport {
     /// Resting because only games are recorded and none is open.
     #[serde(default)]
     pub waiting: bool,
+    /// Why nothing is being recorded although it should be, for the user.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub problem: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

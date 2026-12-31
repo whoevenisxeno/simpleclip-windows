@@ -11,6 +11,8 @@ pub struct SavedClip<'a> {
     pub height: u32,
     pub fps: u32,
     pub took: std::time::Duration,
+    /// The chosen folder could not be used, so it is in the usual one.
+    pub elsewhere: bool,
 }
 
 fn encoder_label(kind: EncoderKind) -> &'static str {
@@ -47,8 +49,14 @@ pub fn clip_saved(c: &SavedClip, cfg: &Config) {
         crate::popup::show(crate::popup::Popup {
             kind: crate::popup::Kind::Saved,
             compact: minimal,
-            title: "Clip saved".into(),
-            lines: if minimal {
+            title: if c.elsewhere {
+                "Saved in Videos\\SimpleClip".into()
+            } else {
+                "Clip saved".into()
+            },
+            lines: if minimal && c.elsewhere {
+                vec!["Your clip folder can't be used".into()]
+            } else if minimal {
                 vec![format!("{:.0}s", c.secs)]
             } else {
                 vec![
@@ -61,7 +69,11 @@ pub fn clip_saved(c: &SavedClip, cfg: &Config) {
                         c.fps,
                         encoder_label(c.encoder)
                     ),
-                    format!("Saved in {:.1}s  \u{2022}  \\{place}", c.took.as_secs_f64()),
+                    if c.elsewhere {
+                        "Your clip folder can't be used right now".into()
+                    } else {
+                        format!("Saved in {:.1}s  \u{2022}  \\{place}", c.took.as_secs_f64())
+                    },
                 ]
             },
         });

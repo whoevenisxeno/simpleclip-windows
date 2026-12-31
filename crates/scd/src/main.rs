@@ -14,6 +14,7 @@ mod reload;
 mod server;
 mod state;
 mod thumbs;
+mod watchdog;
 mod win;
 
 use anyhow::{Context, Result};
@@ -57,23 +58,16 @@ fn main() -> Result<()> {
     popup::configure(&config.general);
     let daemon = Daemon::new(config);
     reload::spawn_watcher(config_path, daemon.clone());
-    std::thread::spawn(thumbs::prune);
     tracing::info!(version = env!("CARGO_PKG_VERSION"), "scd starting");
     let snapshot = daemon.config.read().unwrap().clone();
     describe_machine(&snapshot);
-
-    {
-        let d = daemon.clone();
-        std::thread::spawn(move || {
-            let mut wait = 5;
-            while !d.start_capture() {
-                std::thread::sleep(std::time::Duration::from_secs(wait));
-                wait = (wait * 2).min(60);
-            }
-        });
-    }
-
-    win::set_autostart(daemon.config.read().unwrap().general.autostart);
+    daemon.keep_recording().context("watchdog thread")?;
+    win::set_autostart(snapshot.general.autostart);
+    std::thread::spawn(move || {
+        thumbs::prune();
+        pipeline::sweep_unfinished(&snapshot.save.resolve_dir());
+        pipeline::sweep_unfinished(&state::usual_folder(&snapshot).save.resolve_dir());
+    });
     win::spawn_hotkey(daemon.clone());
     discord::spawn(daemon.clone());
     idle::spawn(daemon.clone());
@@ -90,7 +84,8 @@ fn main() -> Result<()> {
         .context("ipc thread")?;
     win::announce_startup(daemon.clone());
     win::watch_updates(daemon.clone());
-    win::run_tray(daemon);
+    win::run_tray(daemon.clone());
+    daemon.finish_saves();
     tracing::info!("scd quitting");
     Ok(())
 }
