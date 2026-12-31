@@ -119,9 +119,7 @@ fn compress(
     opts: &CompressOptions,
     progress: &EditProgress,
 ) -> Result<PathBuf, String> {
-    let stem = path.file_stem().and_then(|s| s.to_str());
-    let name = format!("{}-{}mb", stem.unwrap_or("clip"), opts.target_mb);
-    let out = super::editor::unique_output(path.parent().unwrap_or(Path::new("")), &name, "-");
+    let out = sc_ffmpeg::compressed_path(path, opts.target_mb);
     sc_ffmpeg::compress_watched(path, &out, opts, &mut |f| {
         progress.set(f64::from(f));
         !progress.cancelled()

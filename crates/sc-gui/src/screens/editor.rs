@@ -2551,17 +2551,6 @@ fn save_dialog(
     }
 }
 
-/// `name.mp4`, or with `sep` and a number when that is taken.
-pub(crate) fn unique_output(dir: &Path, name: &str, sep: &str) -> PathBuf {
-    let mut out = dir.join(format!("{name}.mp4"));
-    let mut n = 2;
-    while out.exists() {
-        out = dir.join(format!("{name}{sep}{n}.mp4"));
-        n += 1;
-    }
-    out
-}
-
 fn output_path(src: &Path, trim_dir: &Option<PathBuf>, replace: bool) -> Result<PathBuf, String> {
     let stem = src
         .file_stem()
@@ -2576,7 +2565,7 @@ fn output_path(src: &Path, trim_dir: &Option<PathBuf>, replace: bool) -> Result<
         }
         _ => beside,
     };
-    Ok(unique_output(&dir, &format!("{stem}-trim"), ""))
+    Ok(sc_ffmpeg::unique_output(&dir, &format!("{stem}-trim"), ""))
 }
 
 fn start_export(app: &mut ScApp, trim_dir: Option<PathBuf>) {
@@ -2976,19 +2965,6 @@ mod tests {
         ] {
             assert!(notes.contains(part), "{notes} is missing {part}");
         }
-    }
-
-    #[test]
-    fn output_names_never_overwrite_an_existing_clip() {
-        let dir = std::env::temp_dir().join("sc-editor-names");
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        let first = unique_output(&dir, "sc-apex-1-trim", "");
-        assert_eq!(first.file_name().unwrap(), "sc-apex-1-trim.mp4");
-        std::fs::write(&first, b"x").unwrap();
-        let second = unique_output(&dir, "sc-apex-1-trim", "");
-        assert_eq!(second.file_name().unwrap(), "sc-apex-1-trim2.mp4");
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

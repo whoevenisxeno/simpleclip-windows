@@ -20,6 +20,24 @@ pub fn part_path(dst: &Path) -> PathBuf {
     dst.with_file_name(name)
 }
 
+/// `name.mp4`, or with `sep` and a number when that is taken or being written.
+pub fn unique_output(dir: &Path, name: &str, sep: &str) -> PathBuf {
+    let mut out = dir.join(format!("{name}.mp4"));
+    let mut n = 2;
+    while out.exists() || part_path(&out).exists() {
+        out = dir.join(format!("{name}{sep}{n}.mp4"));
+        n += 1;
+    }
+    out
+}
+
+/// Where a copy of `clip` made to fit `target_mb` goes: beside it.
+pub fn compressed_path(clip: &Path, target_mb: u32) -> PathBuf {
+    let stem = clip.file_stem().unwrap_or("clip".as_ref());
+    let name = format!("{}-{target_mb}mb", stem.to_string_lossy());
+    unique_output(clip.parent().unwrap_or(Path::new("")), &name, "-")
+}
+
 /// Gives `write` a temporary path beside `dst`, and the file its real name only
 /// if that worked. After any error nothing is left behind.
 pub fn write_whole<T, E: From<Error>>(
@@ -315,6 +333,21 @@ mod tests {
             .flatten()
             .map(|e| e.file_name().to_string_lossy().into_owned())
             .collect()
+    }
+
+    #[test]
+    fn a_new_name_is_never_one_in_use_or_being_written() {
+        let dir = temp("names");
+        let clip = dir.join("sc-apex-1.mp4");
+        let next = || compressed_path(&clip, 10);
+        assert_eq!(next(), dir.join("sc-apex-1-10mb.mp4"));
+        std::fs::write(next(), b"x").unwrap();
+        assert_eq!(next(), dir.join("sc-apex-1-10mb-2.mp4"));
+        std::fs::write(part_path(&next()), b"x").unwrap();
+        assert_eq!(next(), dir.join("sc-apex-1-10mb-3.mp4"));
+        std::fs::write(dir.join("a.mp4"), b"x").unwrap();
+        assert_eq!(unique_output(&dir, "a", ""), dir.join("a2.mp4"));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
