@@ -52,8 +52,7 @@ Plus:
 - `ask` on a button asks for text first.
 - `--uninstall` is run before your folder is deleted. Remove anything you made
   elsewhere, within 20 seconds.
-- An update replaces your folder and keeps only `settings.json`. Store anything
-  else somewhere else.
+- An update replaces the files it brings and leaves everything else in your folder.
 
 ## Buttons
 
