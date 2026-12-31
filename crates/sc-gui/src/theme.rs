@@ -181,6 +181,7 @@ pub(crate) fn style(s: &mut egui::Style, p: Palette) {
     ]
     .into();
 
+    s.animation_time = motion(s.animation_time);
     s.spacing.item_spacing = egui::vec2(10.0, 10.0);
     s.spacing.button_padding = egui::vec2(14.0, 7.0);
     s.spacing.interact_size.y = 30.0;
@@ -251,6 +252,66 @@ pub fn card_shadow(p: &Palette) -> egui::Shadow {
             spread: 0.0,
             color: Color32::from_black_alpha(15),
         }
+    }
+}
+
+/// `color`, moved towards `text` until small words in it read on all of `on`.
+pub fn readable(color: Color32, text: Color32, on: &[Color32]) -> Color32 {
+    let rgb = |c: Color32| [c.r(), c.g(), c.b()];
+    (0..=20)
+        .map(|n| mix(color, text, n as f32 * 0.05))
+        .find(|c| {
+            on.iter()
+                .all(|bg| sc_core::logo::contrast(rgb(*c), rgb(*bg)) >= 4.5)
+        })
+        .unwrap_or(text)
+}
+
+/// The ring around whatever the keyboard is on. The pale blue is too faint on
+/// light themes.
+pub fn focus(p: &Palette) -> Color32 {
+    if p.dark {
+        Color32::from_rgb(0x6e, 0x9f, 0xff)
+    } else {
+        Color32::from_rgb(0x1f, 0x6b, 0xff)
+    }
+}
+
+/// Whether Windows was told to leave animations out, as it was at startup.
+#[cfg(not(test))]
+pub fn reduced_motion() -> bool {
+    use windows::Win32::UI::WindowsAndMessaging::{
+        SystemParametersInfoW, SPI_GETCLIENTAREAANIMATION,
+    };
+    static REDUCED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *REDUCED.get_or_init(|| {
+        let mut on = windows::core::BOOL(1);
+        let read = unsafe {
+            SystemParametersInfoW(
+                SPI_GETCLIENTAREAANIMATION,
+                0,
+                Some(std::ptr::from_mut(&mut on).cast()),
+                Default::default(),
+            )
+        };
+        read.is_ok() && !on.as_bool()
+    })
+}
+
+#[cfg(test)]
+thread_local!(pub static REDUCED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) });
+
+#[cfg(test)]
+pub fn reduced_motion() -> bool {
+    REDUCED.get()
+}
+
+/// How long an animation of `secs` takes: none at all with reduced motion.
+pub fn motion(secs: f32) -> f32 {
+    if reduced_motion() {
+        0.0
+    } else {
+        secs
     }
 }
 

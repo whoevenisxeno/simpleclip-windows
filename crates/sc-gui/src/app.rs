@@ -445,6 +445,7 @@ impl eframe::App for ScApp {
         }
         self.show_toast(ctx);
         self.drive_shot(ctx);
+        widgets::focus_ring(ctx);
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {

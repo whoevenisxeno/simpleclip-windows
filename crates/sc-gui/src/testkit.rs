@@ -69,6 +69,7 @@ impl Harness {
                 right = ui.available_rect_before_wrap().right();
                 add(ui);
             });
+            crate::widgets::focus_ring(ctx);
         });
         self.right = right;
         self.texts.clear();
