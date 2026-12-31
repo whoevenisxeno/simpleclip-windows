@@ -69,6 +69,7 @@ pub fn show(app: &mut ScApp, ctx: &egui::Context, busy: bool) {
     let p = pal(ctx);
     let (mut star, mut later, mut never) = (false, false, false);
     egui::Area::new(egui::Id::new("star-prompt"))
+        .sense(crate::widgets::pointer_only(egui::Sense::click()))
         .anchor(Align2::RIGHT_BOTTOM, [-20.0, -20.0])
         .order(egui::Order::Foreground)
         .show(ctx, |ui| {

@@ -283,6 +283,7 @@ impl Updater {
         let p = pal(ctx);
 
         egui::Area::new(egui::Id::new("update-pill"))
+            .sense(widgets::pointer_only(egui::Sense::click()))
             .anchor(Align2::RIGHT_TOP, [-18.0, 14.0])
             .order(egui::Order::Foreground)
             .show(ctx, |ui| {
@@ -313,7 +314,7 @@ impl Updater {
         let pkg = self.package_size.load(Ordering::Relaxed);
         let mut close = false;
         let mut install = false;
-        egui::Window::new("update-window")
+        let shown = egui::Window::new("update-window")
             .order(egui::Order::Foreground)
             .title_bar(false)
             .collapsible(false)
@@ -425,6 +426,9 @@ impl Updater {
                     });
                 });
             });
+        if let Some(shown) = shown {
+            widgets::keep_focus(ctx, shown.response.layer_id);
+        }
         if close {
             self.open = false;
         }
@@ -476,11 +480,14 @@ impl Updater {
     fn block_ui(ctx: &egui::Context) {
         let screen = ctx.screen_rect();
         egui::Area::new(egui::Id::new("update-block"))
+            .sense(widgets::pointer_only(egui::Sense::click()))
             .order(egui::Order::Middle)
             .fixed_pos(screen.min)
             .show(ctx, |ui| {
-                let (rect, _) =
-                    ui.allocate_exact_size(screen.size(), egui::Sense::click_and_drag());
+                let (rect, _) = ui.allocate_exact_size(
+                    screen.size(),
+                    widgets::pointer_only(egui::Sense::click_and_drag()),
+                );
                 ui.painter()
                     .rect_filled(rect, Rounding::ZERO, Color32::from_black_alpha(170));
             });

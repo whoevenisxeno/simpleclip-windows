@@ -230,18 +230,6 @@ fn stem_of(path: &std::path::Path) -> Result<&str, String> {
         .ok_or_else(|| "that file name can't be used".into())
 }
 
-/// The first of these names nobody has, or is writing to.
-fn free_name(dir: &std::path::Path, name: impl Fn(u32) -> String) -> std::path::PathBuf {
-    let mut n = 1;
-    loop {
-        let path = dir.join(name(n));
-        if !path.exists() && !sc_ffmpeg::part_path(&path).exists() {
-            return path;
-        }
-        n += 1;
-    }
-}
-
 fn trim(
     path: &std::path::Path,
     start: f64,
@@ -264,10 +252,7 @@ fn trim(
             None => beside(),
         },
     };
-    let out = free_name(&dir, |n| match n {
-        1 => format!("{stem}-trim.mp4"),
-        _ => format!("{stem}-trim{n}.mp4"),
-    });
+    let out = sc_ffmpeg::unique_output(&dir, &format!("{stem}-trim"), "");
     let secs = sc_ffmpeg::trim_copy(path, &out, start, end).map_err(|e| e.to_string())?;
     Ok((out, secs))
 }
@@ -297,13 +282,7 @@ fn compress(
     opts: &sc_core::compress::CompressOptions,
 ) -> Result<(std::path::PathBuf, f64), String> {
     opts.validate()?;
-    let target_mb = opts.target_mb;
-    let stem = stem_of(path)?;
-    let dir = path.parent().map(|p| p.to_path_buf()).unwrap_or_default();
-    let out = free_name(&dir, |n| match n {
-        1 => format!("{stem}-{target_mb}mb.mp4"),
-        _ => format!("{stem}-{target_mb}mb-{n}.mp4"),
-    });
+    let out = sc_ffmpeg::compressed_path(path, opts.target_mb);
     sc_ffmpeg::compress(path, &out, opts).map_err(|e| e.to_string())?;
     let secs = media_duration(&out).unwrap_or(0.0);
     Ok((out, secs))
@@ -346,17 +325,5 @@ mod tests {
             let answer: Envelope<Response> = answer.unwrap().expect(odd);
             assert!(matches!(answer.payload, Response::Error { .. }), "{odd}");
         }
-    }
-
-    #[test]
-    fn a_name_still_being_written_counts_as_taken() {
-        let dir = std::env::temp_dir().join(format!("sc-free-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let next = || free_name(&dir, |n| format!("a{n}.mp4"));
-        assert_eq!(next(), dir.join("a1.mp4"));
-        std::fs::write(dir.join("a1.mp4"), b"x").unwrap();
-        std::fs::write(dir.join("a2.mp4.scpart"), b"x").unwrap();
-        assert_eq!(next(), dir.join("a3.mp4"));
-        let _ = std::fs::remove_dir_all(&dir);
     }
 }

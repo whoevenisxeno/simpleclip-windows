@@ -42,7 +42,11 @@ const TABS: [(Tab, &str, &str); 9] = [
         "Quality",
         "Sharper looks better and takes more space.",
     ),
-    (Tab::Storage, "Storage", "Where clips and trims are kept."),
+    (
+        Tab::Storage,
+        "Storage",
+        "Where clips and edited copies are kept.",
+    ),
     (
         Tab::Hotkeys,
         "Hotkeys",
@@ -110,6 +114,7 @@ pub fn view(app: &mut ScApp, ui: &mut Ui) {
             for (tab, label, _) in TABS {
                 let selected = !searching && app.settings.tab == tab;
                 if tab_chip(ui, label, selected).clicked() {
+                    app.settings.dupes = None;
                     app.settings.tab = tab;
                     app.settings.query.clear();
                 }
@@ -345,7 +350,7 @@ fn search_box(ui: &mut Ui, query: &mut String) {
                             .color(p.text_3),
                     );
                 }
-                ui.add(
+                let words = ui.add(
                     egui::TextEdit::singleline(query)
                         .hint_text(
                             egui::RichText::new("Search settings")
@@ -354,6 +359,7 @@ fn search_box(ui: &mut Ui, query: &mut String) {
                         .frame(false)
                         .desired_width(170.0),
                 );
+                widgets::name(ui, &words, "Search settings");
             });
         });
 }
@@ -451,7 +457,7 @@ fn recording(app: &mut ScApp, ui: &mut Ui) {
                     .find(|m| m.id == current)
                     .map(monitor_label)
                     .unwrap_or_else(|| "Main display".to_string());
-                egui::ComboBox::from_id_salt("monitor")
+                let list = egui::ComboBox::from_id_salt("monitor")
                     .selected_text(label)
                     .width(230.0)
                     .show_ui(ui, |ui| {
@@ -468,6 +474,7 @@ fn recording(app: &mut ScApp, ui: &mut Ui) {
                             );
                         }
                     });
+                widgets::name(ui, &list.response, "");
             });
         }
         s.row(
@@ -672,16 +679,8 @@ fn sync_control(ui: &mut Ui, ms: &mut i32) {
 }
 
 fn volume_slider(ui: &mut Ui, percent: &mut u32) {
-    let p = pal_ui(ui);
+    widgets::value_label(ui, &format!("{percent}%"));
     widgets::percent_slider(ui, percent, MAX_VOLUME_PERCENT);
-    ui.add_sized(
-        [44.0, 20.0],
-        egui::Label::new(
-            RichText::new(format!("{percent}%"))
-                .size(13.0)
-                .color(p.text_2),
-        ),
-    );
 }
 
 fn device_combo(
@@ -701,7 +700,7 @@ fn device_combo(
         .find(|d| d.is_monitor == outputs && d.id == *value)
         .map(|d| d.name.clone())
         .unwrap_or_else(|| default_label.to_string());
-    egui::ComboBox::from_id_salt(id)
+    let list = egui::ComboBox::from_id_salt(id)
         .selected_text(label)
         .width(230.0)
         .show_ui(ui, |ui| {
@@ -710,6 +709,7 @@ fn device_combo(
                 ui.selectable_value(value, d.id.clone(), d.name.clone());
             }
         });
+    widgets::name(ui, &list.response, "");
 }
 
 fn quality(app: &mut ScApp, ui: &mut Ui) {
@@ -751,16 +751,15 @@ fn quality(app: &mut ScApp, ui: &mut Ui) {
             Some("Fine tune it: higher is sharper and bigger"),
             |ui| {
                 let mut mbps = app.cfg.encode.bitrate_kbps as f64 / 1000.0;
-                if ui
-                    .add(
-                        egui::DragValue::new(&mut mbps)
-                            .range(1.0..=100.0)
-                            .speed(0.25)
-                            .max_decimals(1)
-                            .suffix(" Mbps"),
-                    )
-                    .changed()
-                {
+                let value = ui.add(
+                    egui::DragValue::new(&mut mbps)
+                        .range(1.0..=100.0)
+                        .speed(0.25)
+                        .max_decimals(1)
+                        .suffix(" Mbps"),
+                );
+                widgets::name(ui, &value, "");
+                if value.changed() {
                     app.cfg.encode.bitrate_kbps = (mbps * 1000.0).round() as u32;
                 }
             },
@@ -833,7 +832,7 @@ fn saving(app: &mut ScApp, ui: &mut Ui) {
         });
         s.row(
             "Edited clips",
-            Some("Where trimmed copies are saved"),
+            Some("Where edited copies are saved"),
             |ui| {
                 let set = app.cfg.save.trim_directory.clone();
                 if set.is_some() && widgets::quiet_button(ui, None, "Reset").clicked() {
@@ -911,10 +910,8 @@ fn saving(app: &mut ScApp, ui: &mut Ui) {
             );
         });
         s.row("File name", Some("Use {app}, {date} and {time}"), |ui| {
-            ui.add(
-                egui::TextEdit::singleline(&mut app.cfg.save.filename_template)
-                    .desired_width(250.0),
-            );
+            let name = &mut app.cfg.save.filename_template;
+            widgets::text_box(ui, name, "", "sc-{app}-{date}", 250.0, 120);
         });
         s.row(
             "Storage warning",
@@ -1003,7 +1000,7 @@ fn extra_shortcuts(h: &mut HotkeySettings, buffer_secs: u32, ui: &mut Ui) {
                 &keywords,
                 hint,
                 |ui| {
-                    egui::ComboBox::from_id_salt(("hk-action", i))
+                    let list = egui::ComboBox::from_id_salt(("hk-action", i))
                         .selected_text(entry.action.label())
                         .width(210.0)
                         .height(360.0)
@@ -1012,13 +1009,14 @@ fn extra_shortcuts(h: &mut HotkeySettings, buffer_secs: u32, ui: &mut Ui) {
                                 ui.selectable_value(&mut entry.action, action, action.label());
                             }
                         });
+                    widgets::name(ui, &list.response, "");
                     if entry.action == HotkeyAction::SaveLast {
                         let mut options = SAVE_LAST_CHOICES.to_vec();
                         if !options.contains(&entry.secs) {
                             options.push(entry.secs);
                             options.sort_unstable();
                         }
-                        egui::ComboBox::from_id_salt(("hk-secs", i))
+                        let list = egui::ComboBox::from_id_salt(("hk-secs", i))
                             .selected_text(describe_secs(entry.secs))
                             .width(110.0)
                             .height(360.0)
@@ -1027,6 +1025,7 @@ fn extra_shortcuts(h: &mut HotkeySettings, buffer_secs: u32, ui: &mut Ui) {
                                     ui.selectable_value(&mut entry.secs, secs, describe_secs(secs));
                                 }
                             });
+                        widgets::name(ui, &list.response, "Length");
                     }
                 },
                 |ui| {
@@ -1362,16 +1361,18 @@ fn addon_rows(
                             next = options.get(i).map(|o| Value::from(o.as_str()));
                         }
                     } else {
-                        egui::ComboBox::from_id_salt(("addon-choice", &m.name, &set.key))
-                            .selected_text(options.get(i).map(String::as_str).unwrap_or(""))
-                            .width(200.0)
-                            .show_ui(ui, |ui| {
-                                for (j, o) in options.iter().enumerate() {
-                                    if ui.selectable_label(i == j, o).clicked() {
-                                        next = Some(Value::from(o.as_str()));
+                        let list =
+                            egui::ComboBox::from_id_salt(("addon-choice", &m.name, &set.key))
+                                .selected_text(options.get(i).map(String::as_str).unwrap_or(""))
+                                .width(200.0)
+                                .show_ui(ui, |ui| {
+                                    for (j, o) in options.iter().enumerate() {
+                                        if ui.selectable_label(i == j, o).clicked() {
+                                            next = Some(Value::from(o.as_str()));
+                                        }
                                     }
-                                }
-                            });
+                                });
+                        widgets::name(ui, &list.response, "");
                     }
                 }
                 Kind::Place { .. } => {}
@@ -1381,11 +1382,8 @@ fn addon_rows(
                     let mut buf = ui
                         .data_mut(|d| d.get_temp::<String>(id))
                         .unwrap_or_else(|| saved.clone());
-                    let mut edit = egui::TextEdit::singleline(&mut buf).desired_width(220.0);
-                    if *max > 0 {
-                        edit = edit.char_limit(*max);
-                    }
-                    let r = ui.add(edit);
+                    let max = if *max > 0 { *max } else { usize::MAX };
+                    let r = widgets::text_box(ui, &mut buf, "", "", 220.0, max);
                     if r.has_focus() {
                         ui.data_mut(|d| d.insert_temp(id, buf.clone()));
                     } else {
@@ -1544,7 +1542,7 @@ fn general(app: &mut ScApp, ui: &mut Ui) {
             },
         );
         s.row(
-            "Ask about sharing after trimming",
+            "Ask about sharing after editing",
             Some("Offers to copy the clip or compress it for Discord"),
             |ui| {
                 widgets::toggle(ui, &mut app.cfg.general.share_prompt);
@@ -1593,7 +1591,7 @@ fn notifications(app: &mut ScApp, ui: &mut Ui) {
             "Card position",
             Some("Where on the screen it appears"),
             |ui| {
-                egui::ComboBox::from_id_salt("popup-position")
+                let list = egui::ComboBox::from_id_salt("popup-position")
                     .selected_text(position_label(app.cfg.general.popup_position))
                     .width(150.0)
                     .show_ui(ui, |ui| {
@@ -1611,6 +1609,7 @@ fn notifications(app: &mut ScApp, ui: &mut Ui) {
                             );
                         }
                     });
+                widgets::name(ui, &list.response, "");
             },
         );
         s.row("Slide in and out", Some("Turn off to just fade"), |ui| {
@@ -1988,7 +1987,7 @@ fn presets_section(app: &mut ScApp, ui: &mut Ui) {
             "Preset",
             Some("Quick recording setups. Choosing one changes the settings below."),
             |ui| {
-                egui::ComboBox::from_id_salt("preset-choice")
+                let list = egui::ComboBox::from_id_salt("preset-choice")
                     .selected_text("Choose\u{2026}")
                     .width(180.0)
                     .show_ui(ui, |ui| {
@@ -2004,6 +2003,7 @@ fn presets_section(app: &mut ScApp, ui: &mut Ui) {
                             }
                         }
                     });
+                widgets::name(ui, &list.response, "");
             },
         );
         s.row(
@@ -2017,14 +2017,7 @@ fn presets_section(app: &mut ScApp, ui: &mut Ui) {
                         name.clear();
                     }
                 });
-                ui.add(
-                    egui::TextEdit::singleline(&mut name)
-                        .hint_text(
-                            egui::RichText::new("Preset name")
-                                .color(crate::theme::pal_ui(ui).text_3),
-                        )
-                        .desired_width(150.0),
-                );
+                widgets::text_box(ui, &mut name, "Name", "Preset name", 170.0, 40);
                 ui.data_mut(|d| d.insert_temp(name_id, name));
             },
         );
@@ -2220,7 +2213,7 @@ fn cleanup(app: &mut ScApp, ui: &mut Ui) {
     section(ui, Some("Clean up"), |s| {
         s.row(
             "Remove duplicate clips",
-            Some("Keeps the compressed copy, else the trimmed, else the original."),
+            Some("Keeps the compressed copy, else the edited one, else the original."),
             |ui| {
                 if widgets::quiet_button(ui, None, "Remove duplicates\u{2026}").clicked() {
                     scan = true;
@@ -2279,7 +2272,7 @@ fn dupes_body(ui: &mut Ui, plan: &crate::dupes::Plan, row: &mut DupeRow) -> Opti
     ui.add_space(2.0);
     widgets::secondary(
         ui,
-        "These are extra versions of clips you also have. For each clip the best version stays: compressed, then trimmed, then the original.",
+        "These are extra versions of clips you also have. For each clip the best version stays: compressed, then edited, then the original.",
     );
     ui.add_space(14.0);
     ui.horizontal(|ui| {
@@ -2298,7 +2291,7 @@ fn dupes_body(ui: &mut Ui, plan: &crate::dupes::Plan, row: &mut DupeRow) -> Opti
         stat_tile(
             ui,
             w,
-            "Space freed",
+            "Total size",
             &gallery::size_label(plan.bytes()),
             p.green,
         );
@@ -3131,6 +3124,47 @@ mod fit_tests {
                 "the buttons end at {} in a window {height} tall",
                 cancel.bottom()
             );
+        }
+    }
+
+    #[test]
+    fn no_setting_is_drawn_over_another() {
+        let mut w = crate::app::headless::Window::new("settings-fit");
+        w.app.cfg.audio.mic_enabled = true;
+        w.app.cfg.hotkeys.save = "CTRL+ALT+SHIFT+F10".into();
+        w.app.cfg.hotkeys.extra = vec![ExtraHotkey {
+            keys: "CTRL+ALT+SHIFT+F11".into(),
+            ..Default::default()
+        }];
+        let mut h = Harness::new();
+        for (window, inner) in [(1080.0, 828.0), (820.0, 568.0)] {
+            for (tab, title, _) in TABS {
+                if tab == Tab::Addons {
+                    continue;
+                }
+                w.app.settings.tab = tab;
+                h.size = vec2(window, 3000.0);
+                for _ in 0..4 {
+                    h.frame(Vec::new(), egui::Modifiers::NONE, &mut |ui| {
+                        let page =
+                            egui::Rect::from_min_size(egui::pos2(224.0, 20.0), vec2(inner, 2900.0));
+                        let page = egui::UiBuilder::new().max_rect(page);
+                        view(&mut w.app, &mut ui.new_child(page));
+                    });
+                }
+                for (i, (text, a)) in h.texts.iter().enumerate() {
+                    assert!(
+                        a.left() >= 224.0 && a.right() <= 224.0 + inner,
+                        "{title} at {window}: {text} runs off at {a:?}"
+                    );
+                    for (other, b) in &h.texts[i + 1..] {
+                        assert!(
+                            !a.shrink(1.0).intersects(b.shrink(1.0)),
+                            "{title} at {window}: {text} is on top of {other}"
+                        );
+                    }
+                }
+            }
         }
     }
 

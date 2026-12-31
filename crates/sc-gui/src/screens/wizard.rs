@@ -285,9 +285,7 @@ fn ready(app: &mut ScApp, ui: &mut Ui) {
     heading(ui, "You’re all set", state_line(&app.link));
     widgets::section(ui, None, |s| {
         s.row("Save a clip", None, |ui| {
-            ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
-                widgets::keycaps(ui, &app.cfg.hotkeys.save);
-            });
+            widgets::keycaps_rtl(ui, &app.cfg.hotkeys.save);
         });
         s.row(
             "Start with Windows",

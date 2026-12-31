@@ -792,7 +792,9 @@ impl ScApp {
                         }
                     }
                     Ask::Compress { path } => {
-                        if self.screen != Screen::Wizard && !is_picture(&path) {
+                        if self.share.as_ref().is_some_and(|s| s.is_working()) {
+                            self.toast("Another clip is still being compressed", ToastKind::Warn);
+                        } else if self.screen != Screen::Wizard && !is_picture(&path) {
                             self.goto(Screen::Gallery);
                             self.gallery.rescan();
                             self.share = Some(screens::share::ShareState::choosing(path));

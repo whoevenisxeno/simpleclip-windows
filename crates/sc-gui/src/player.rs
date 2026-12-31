@@ -15,7 +15,6 @@ const MAX_WIDTH: u32 = 960;
 const AUDIO_LAG: f64 = 0.04;
 /// No sample asked for in this long means the sound device is gone.
 const DEVICE_GONE: Duration = Duration::from_millis(700);
-const PREVIEW_HEIGHT: f32 = 330.0;
 
 #[derive(Clone, Copy, Default, PartialEq)]
 pub struct View {
@@ -332,9 +331,18 @@ impl Player {
     fn speed_at(&self, t: f64) -> f64 {
         self.segments
             .iter()
-            .find(|s| t >= s.0 && t < s.1 - 0.02)
+            .find(|s| t >= s.0 && t < s.1)
             .map(|s| s.2)
             .unwrap_or(1.0)
+    }
+
+    /// Whether `t` is in a piece that plays on. Before a cut a piece ends a touch
+    /// early, since the sound already queued would run past it.
+    fn plays_at(&self, t: f64) -> bool {
+        let goes_on = |end: f64| self.segments.iter().any(|s| (s.0 - end).abs() < 1e-6);
+        self.segments
+            .iter()
+            .any(|s| t >= s.0 && t < s.1 && (t < s.1 - 0.02 || goes_on(s.1)))
     }
 
     fn set_rate(&mut self, rate: f64) {
@@ -345,7 +353,8 @@ impl Player {
     }
 
     pub fn set_gain(&mut self, gain: f32) {
-        self.gain = gain.clamp(0.0, 2.0);
+        // The clip's volume on top of a piece's: each goes up to the maximum.
+        self.gain = gain.clamp(0.0, sc_core::edit::VOLUME_MAX.powi(2));
         if let Some(s) = self.run.as_ref().and_then(|r| r.sink.as_ref()) {
             s.set_volume(self.gain);
         }
@@ -503,20 +512,14 @@ impl Player {
         let dt = now.duration_since(self.last_tick).as_secs_f64().min(0.25);
         self.last_tick = now;
         let looping = !self.segments.is_empty();
-        if self.playing && looping {
-            let inside = self
+        if self.playing && looping && !self.plays_at(self.pos) {
+            let to = self
                 .segments
                 .iter()
-                .any(|s| self.pos >= s.0 && self.pos < s.1 - 0.02);
-            if !inside {
-                let to = self
-                    .segments
-                    .iter()
-                    .map(|s| s.0)
-                    .find(|s| *s > self.pos)
-                    .unwrap_or(self.segments[0].0);
-                self.start_at(to, true);
-            }
+                .map(|s| s.0)
+                .find(|s| *s > self.pos)
+                .unwrap_or(self.segments[0].0);
+            self.start_at(to, true);
         }
         let want = self.speed_at(self.pos);
         if (want - self.rate).abs() > 1e-6 {
@@ -601,12 +604,29 @@ impl Player {
                 self.pause();
             }
         }
-        if self.playing || self.want_still {
-            ctx.request_repaint();
+        if self.failed.is_some() {
+            return;
+        }
+        match &self.pending {
+            // egui wakes one predicted frame early, so give that back: a clip is
+            // redrawn when it has a new picture, not as fast as the screen can.
+            Some(next) if self.playing => {
+                let due = ((next.pts - self.pos) / self.rate).clamp(0.0, 0.05);
+                let early = ctx.input(|i| i.predicted_dt) as f64;
+                ctx.request_repaint_after(Duration::from_secs_f64(due + early));
+            }
+            _ if self.playing || self.want_still => ctx.request_repaint(),
+            _ => {}
         }
     }
 
-    pub fn frame(&mut self, ui: &mut Ui, view: View) -> Option<(Rect, egui::Response)> {
+    /// The picture, at most `height` tall.
+    pub fn frame(
+        &mut self,
+        ui: &mut Ui,
+        view: View,
+        height: f32,
+    ) -> Option<(Rect, egui::Response)> {
         let p = pal_ui(ui);
         if let Err(e) = &self.info {
             widgets::notice(ui, p.red, &format!("Couldn’t open this clip: {e}"));
@@ -621,7 +641,7 @@ impl Player {
             (iw.max(1) as f32, ih.max(1) as f32)
         };
         let avail = ui.available_width();
-        let w = avail.min(PREVIEW_HEIGHT * iw / ih).min(820.0);
+        let w = avail.min(height * iw / ih).min(820.0);
         let size = vec2(w, (w * ih / iw).round());
         let pad = ((avail - w) / 2.0).max(0.0);
         let mut out = None;
@@ -812,6 +832,26 @@ mod tests {
     }
 
     #[test]
+    fn a_still_picture_or_a_broken_clip_asks_for_no_more_frames() {
+        let Some(path) = clip("still", 2) else {
+            return;
+        };
+        let rests = |mut p: Player| {
+            let ctx = egui::Context::default();
+            (0..200).any(|_| {
+                let _ = ctx.run(Default::default(), |ctx| p.tick(ctx));
+                std::thread::sleep(Duration::from_millis(10));
+                !ctx.has_requested_repaint()
+            })
+        };
+        assert!(rests(Player::open_paused(&path, 0.5)));
+        let info = sc_ffmpeg::media_info(&path).map_err(|e| e.to_string());
+        let broken = path.with_file_name("broken.mp4");
+        std::fs::write(&broken, b"not a clip").unwrap();
+        assert!(rests(Player::with_info(&broken, info, 0.0)));
+    }
+
+    #[test]
     fn it_ends_with_the_clip_and_plays_again_from_the_start() {
         let Some(path) = clip("end", 2) else {
             return;
@@ -900,6 +940,11 @@ mod tests {
         play_for(&mut p, &ctx, 1.2);
         assert_eq!(p.rate(), 4.0);
         assert!(p.position() > 1.5, "{}", p.position());
+        let run = p.run.as_ref().unwrap();
+        assert_eq!(
+            run.from, 0.0,
+            "a split is no reason to start decoding again"
+        );
     }
 
     #[test]

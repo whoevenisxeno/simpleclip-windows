@@ -1037,6 +1037,7 @@ fn addon_buttons(app: &mut ScApp, ui: &mut Ui) {
     let mut hit = None;
     let corner = ui.clip_rect().right_bottom() - vec2(26.0, 22.0);
     egui::Area::new(egui::Id::new("clips-addon-buttons"))
+        .sense(crate::widgets::pointer_only(egui::Sense::click()))
         .order(egui::Order::Middle)
         .pivot(Align2::RIGHT_BOTTOM)
         .fixed_pos(corner)

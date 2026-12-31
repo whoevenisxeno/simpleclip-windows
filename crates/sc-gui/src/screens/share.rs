@@ -4,7 +4,7 @@ use crate::screens::{gallery, sheet};
 use crate::theme::{self, icon, pal};
 use crate::widgets;
 use crossbeam_channel::{Receiver, TryRecvError};
-use egui::{FontId, RichText, Ui};
+use egui::{Align, FontId, Layout, RichText, Ui};
 use sc_core::compress::{CompressOptions, FRAME_RATES, HEIGHTS, MAX_MB, MIN_MB, SIZES_MB};
 use sc_ffmpeg::EditProgress;
 use std::path::{Path, PathBuf};
@@ -75,6 +75,10 @@ impl ShareState {
         }
     }
 
+    pub fn is_working(&self) -> bool {
+        matches!(self.stage, Stage::Working(_))
+    }
+
     pub fn choosing(path: PathBuf) -> Self {
         let facts = read_facts(&path);
         Self {
@@ -119,9 +123,7 @@ fn compress(
     opts: &CompressOptions,
     progress: &EditProgress,
 ) -> Result<PathBuf, String> {
-    let stem = path.file_stem().and_then(|s| s.to_str());
-    let name = format!("{}-{}mb", stem.unwrap_or("clip"), opts.target_mb);
-    let out = super::editor::unique_output(path.parent().unwrap_or(Path::new("")), &name, "-");
+    let out = sc_ffmpeg::compressed_path(path, opts.target_mb);
     sc_ffmpeg::compress_watched(path, &out, opts, &mut |f| {
         progress.set(f64::from(f));
         !progress.cancelled()
@@ -230,12 +232,13 @@ fn options_panel(ui: &mut Ui, st: &mut ShareState) {
     if st.pick == SizePick::Custom {
         option_row(ui, "", |ui| {
             let mut mb = st.opts.target_mb.clamp(MIN_MB, MAX_MB);
-            ui.add(
+            let size = ui.add(
                 egui::DragValue::new(&mut mb)
                     .range(MIN_MB..=MAX_MB)
                     .suffix(" MB")
                     .speed(0.5),
             );
+            widgets::name(ui, &size, "Largest size");
             st.opts.target_mb = mb;
             widgets::secondary(ui, format!("Any size from {MIN_MB} to {MAX_MB} MB."));
         });
@@ -270,6 +273,17 @@ struct Actions {
     scrim: bool,
     /// An add-on's button was pressed for this clip.
     press: Option<Home>,
+}
+
+/// The buttons a dialog ends with, the main one first and on the right, then Close.
+fn last_row(ui: &mut Ui, act: &mut Actions, add: impl FnOnce(&mut Ui, &mut Actions)) {
+    let size = egui::vec2(ui.available_width(), 36.0);
+    let right = Layout::right_to_left(Align::Center);
+    ui.allocate_ui_with_layout(size, right, |ui| {
+        ui.spacing_mut().item_spacing.x = 8.0;
+        add(ui, act);
+        act.want_close = widgets::quiet_button(ui, None, "Close").clicked();
+    });
 }
 
 fn dialog(st: &mut ShareState, ctx: &egui::Context) -> Actions {
@@ -361,8 +375,7 @@ fn dialog(st: &mut ShareState, ctx: &egui::Context) -> Actions {
                         widgets::secondary(ui, n.text.clone());
                     }
                     ui.add_space(12.0);
-                    ui.horizontal(|ui| {
-                        ui.spacing_mut().item_spacing.x = 8.0;
+                    last_row(ui, &mut act, |ui, act| {
                         ui.add_enabled_ui(!fits, |ui| {
                             if widgets::primary_button(ui, Some(icon::SHARE), "Compress").clicked()
                             {
@@ -376,19 +389,13 @@ fn dialog(st: &mut ShareState, ctx: &egui::Context) -> Actions {
                         }
                     });
                 }
-                ui.add_space(14.0);
-                if !choosing
-                    && ui
-                        .add(
-                            egui::Label::new(
-                                RichText::new("Don’t ask again").size(12.0).color(p.text_2),
-                            )
-                            .sense(egui::Sense::click()),
-                        )
-                        .on_hover_cursor(egui::CursorIcon::PointingHand)
-                        .clicked()
-                {
-                    act.turn_off = true;
+                if !choosing {
+                    ui.add_space(14.0);
+                    ui.horizontal(|ui| {
+                        let label = "Don\u{2019}t ask again";
+                        act.turn_off = widgets::quiet_button(ui, None, label).clicked();
+                        last_row(ui, &mut act, |_, _| {});
+                    });
                 }
             }
             Stage::Working(job) => {
@@ -403,11 +410,13 @@ fn dialog(st: &mut ShareState, ctx: &egui::Context) -> Actions {
                         format!("Compressing to fit {}.", st.opts.describe())
                     },
                 );
-                ui.add_space(8.0);
-                ui.add_enabled_ui(!stopping, |ui| {
-                    if widgets::quiet_button(ui, None, "Cancel").clicked() {
-                        job.progress.cancel();
-                    }
+                ui.add_space(12.0);
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    ui.add_enabled_ui(!stopping, |ui| {
+                        if widgets::quiet_button(ui, None, "Cancel").clicked() {
+                            job.progress.cancel();
+                        }
+                    });
                 });
             }
             Stage::Done(out) => {
@@ -419,9 +428,8 @@ fn dialog(st: &mut ShareState, ctx: &egui::Context) -> Actions {
                         gallery::size_label(size)
                     ),
                 );
-                ui.add_space(10.0);
-                ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = 8.0;
+                ui.add_space(12.0);
+                last_row(ui, &mut act, |ui, act| {
                     if widgets::primary_button(ui, Some(icon::COPY), "Copy file").clicked() {
                         act.copy_path = Some(out.clone());
                     }
@@ -432,9 +440,8 @@ fn dialog(st: &mut ShareState, ctx: &egui::Context) -> Actions {
             }
             Stage::Failed(msg) => {
                 widgets::notice(ui, p.orange, &widgets::sentence(msg));
-                ui.add_space(10.0);
-                ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = 8.0;
+                ui.add_space(12.0);
+                last_row(ui, &mut act, |ui, act| {
                     if widgets::primary_button(ui, Some(icon::REFRESH), "Change options").clicked()
                     {
                         act.retry = true;
@@ -444,18 +451,6 @@ fn dialog(st: &mut ShareState, ctx: &egui::Context) -> Actions {
                     }
                 });
             }
-        }
-        ui.add_space(10.0);
-        if !working
-            && ui
-                .add(
-                    egui::Label::new(RichText::new("Close").size(13.0).color(p.text_2))
-                        .sense(egui::Sense::click()),
-                )
-                .on_hover_cursor(egui::CursorIcon::PointingHand)
-                .clicked()
-        {
-            act.want_close = true;
         }
     });
     if working {

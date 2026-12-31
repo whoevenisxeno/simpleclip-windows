@@ -48,8 +48,77 @@ fn named(ui: &Ui, label: &str) -> String {
 fn in_row(ui: &mut Ui, row: &str, add: impl FnOnce(&mut Ui)) {
     let id = Id::new(ROW_ID);
     ui.data_mut(|d| d.insert_temp(id, row.to_string()));
+    ui.spacing_mut().item_spacing.x = 12.0;
     add(ui);
     ui.data_mut(|d| d.remove::<String>(id));
+}
+
+/// Names a stock control for screen readers: the setting it belongs to, then `label`.
+pub fn name(ui: &Ui, resp: &Response, label: &str) {
+    let text = named(ui, label);
+    ui.ctx()
+        .accesskit_node_builder(resp.id, |node| node.set_name(text));
+}
+
+/// The one-line text field used everywhere. At most `max` characters.
+pub fn text_box(
+    ui: &mut Ui,
+    text: &mut String,
+    label: &str,
+    hint: &str,
+    width: f32,
+    max: usize,
+) -> Response {
+    let p = pal_ui(ui);
+    egui::Frame::none()
+        .fill(p.card_hi)
+        .rounding(Rounding::same(9.0))
+        .inner_margin(egui::Margin::symmetric(10.0, 7.0))
+        .show(ui, |ui| {
+            let resp = ui.add(
+                egui::TextEdit::singleline(text)
+                    .hint_text(RichText::new(hint).color(p.text_3))
+                    .char_limit(max)
+                    .frame(false)
+                    .desired_width(width - 20.0),
+            );
+            name(ui, &resp, label);
+            resp
+        })
+        .inner
+}
+
+/// Keeps the keyboard inside an open dialog. Call it after the dialog is drawn.
+pub fn keep_focus(ctx: &egui::Context, dialog: egui::LayerId) {
+    let back_id = Id::new("tab-goes-back");
+    let back = ctx.input(|i| i.key_pressed(Key::Tab).then_some(i.modifiers.shift));
+    if let Some(back) = back {
+        ctx.data_mut(|d| d.insert_temp(back_id, back));
+    }
+    let Some(focused) = ctx.memory(|m| m.focused()) else {
+        return;
+    };
+    let back = ctx.data(|d| d.get_temp(back_id)).unwrap_or(false);
+    let target = ctx.viewport(|v| {
+        let widgets = &v.this_pass.widgets;
+        // Lists and menus opened from the dialog sit on the same level.
+        let (layer, _) = widgets.order(focused)?;
+        if layer.order >= dialog.order {
+            return None;
+        }
+        let mut inside = widgets
+            .get_layer(dialog)
+            .filter(|w| w.enabled && w.sense.focusable)
+            .map(|w| w.id);
+        if back {
+            inside.last()
+        } else {
+            inside.next()
+        }
+    });
+    if let Some(id) = target {
+        ctx.memory_mut(|m| m.request_focus(id));
+    }
 }
 
 /// What every control drawn by hand needs: a name for screen readers, the hand
@@ -69,7 +138,8 @@ pub fn control(ui: &Ui, resp: &Response, round: f32, info: impl FnOnce() -> Widg
     }
 }
 
-/// For parts only a pointer can use, so the Tab key skips them.
+/// For parts only a pointer can use, so the Tab key skips them. An `Area` needs
+/// it too: egui makes the whole of it a stop.
 pub fn pointer_only(sense: Sense) -> Sense {
     Sense {
         focusable: false,
@@ -268,6 +338,9 @@ pub fn section<R>(ui: &mut Ui, header: Option<&str>, add: impl FnOnce(&mut Secti
     out
 }
 
+/// Below this a row gives its controls a line of their own rather than cut its text.
+const NARROW: f32 = 560.0;
+
 impl Section<'_> {
     fn divider(&mut self) {
         let draw = if self.flat {
@@ -293,36 +366,69 @@ impl Section<'_> {
         }
         self.divider();
         let p = pal_ui(self.ui);
-        let h = if hint.is_some() { 60.0 } else { 50.0 };
         let w = self.ui.available_width();
-        if w < 560.0 {
+        let width_of = |ui: &Ui, text: &str, size: f32| {
+            let font = FontId::proportional(size);
+            let galley = ui.painter().layout_no_wrap(text.to_string(), font, p.text);
+            galley.size().x
+        };
+        let label_w = width_of(self.ui, label, 14.0);
+        let hint_in = |ui: &Ui, room: f32| {
+            hint.map(|hint| {
+                let mut job = egui::text::LayoutJob::simple(
+                    hint.to_string(),
+                    FontId::proportional(12.0),
+                    p.text_2,
+                    room,
+                );
+                job.wrap.max_rows = 2;
+                ui.fonts(|f| f.layout_job(job))
+            })
+        };
+        // How many lines the hint takes beside the controls, 0 when they need a line of their own.
+        let lines_id = self.ui.id().with(("row-lines", label));
+        let lines = self.ui.data(|d| d.get_temp(lines_id)).unwrap_or(1usize);
+        let refit = |ui: &Ui, controls: f32| {
+            let room = w - controls - 16.0;
+            let galley = hint_in(ui, room.max(80.0));
+            let cut = room < label_w || galley.as_ref().is_some_and(|g| g.elided);
+            let now = match galley {
+                _ if w < NARROW && cut => 0,
+                Some(g) => g.rows.len(),
+                None => 1,
+            };
+            if now != lines {
+                ui.data_mut(|d| d.insert_temp(lines_id, now));
+                ui.ctx().request_discard("a row changed shape");
+            }
+        };
+        if lines == 0 {
             self.ui.add_space(12.0);
             self.ui.label(RichText::new(label).size(14.0).color(p.text));
             if let Some(h) = hint {
                 self.ui.label(RichText::new(h).size(12.0).color(p.text_2));
             }
             self.ui.add_space(8.0);
-            self.ui.allocate_ui_with_layout(
-                vec2(w, 36.0),
-                Layout::right_to_left(Align::Center),
-                |ui| in_row(ui, label, control),
-            );
+            let used = self
+                .ui
+                .allocate_ui_with_layout(
+                    vec2(w, 36.0),
+                    Layout::right_to_left(Align::Center),
+                    |ui| {
+                        in_row(ui, label, control);
+                        ui.min_rect().width()
+                    },
+                )
+                .inner;
             self.ui.add_space(12.0);
+            refit(self.ui, used);
             return;
         }
-        let tall_id = self.ui.id().with(("two-line-hint", label));
-        let tall = self.ui.data(|d| d.get_temp(tall_id)).unwrap_or(false);
-        let h = if tall { h + 14.0 } else { h };
+        let h = if hint.is_some() { 60.0 } else { 50.0 };
+        let h = if lines > 1 { h + 14.0 } else { h };
         let (row, _) = self.ui.allocate_exact_size(vec2(w, h), Sense::hover());
-        let width_of = |text: &str, size: f32| {
-            self.ui
-                .painter()
-                .layout_no_wrap(text.to_string(), egui::FontId::proportional(size), p.text)
-                .size()
-                .x
-        };
-        let hint_w = hint.map_or(0.0, |t| width_of(t, 12.0));
-        let keep = width_of(label, 14.0).max(hint_w.min(w * 0.4)).min(w * 0.5) + 16.0;
+        let hint_w = hint.map_or(0.0, |t| width_of(self.ui, t, 12.0));
+        let keep = label_w.max(hint_w.min(w * 0.4)).min(w * 0.5) + 16.0;
         let mut controls = self.ui.new_child(
             egui::UiBuilder::new()
                 .max_rect(egui::Rect::from_min_max(
@@ -341,31 +447,18 @@ impl Section<'_> {
                 .layout(Layout::top_down(Align::Min)),
         );
         text.spacing_mut().item_spacing.y = 2.0;
-        let hint_galley = hint.map(|hint| {
-            let mut job = egui::text::LayoutJob::simple(
-                hint.to_string(),
-                FontId::proportional(12.0),
-                p.text_2,
-                text_rect.width(),
-            );
-            job.wrap.max_rows = 2;
-            text.fonts(|f| f.layout_job(job))
-        });
+        let hint_galley = hint_in(self.ui, text_rect.width());
         let text_h = 20.0 + hint_galley.as_ref().map_or(0.0, |g| 2.0 + g.size().y);
         text.add_space(((h - text_h) / 2.0).max(0.0));
         text.add(egui::Label::new(RichText::new(label).size(14.0).color(p.text)).truncate());
         if let (Some(hint), Some(galley)) = (hint, hint_galley) {
-            let two = galley.rows.len() > 1;
-            if two != tall {
-                self.ui.data_mut(|d| d.insert_temp(tall_id, two));
-                self.ui.ctx().request_discard("a hint needs another line");
-            }
             let cut = galley.elided;
             let shown = text.label(galley);
             if cut {
                 shown.on_hover_text(hint);
             }
         }
+        refit(self.ui, used.width());
     }
 
     pub fn pair(
@@ -386,34 +479,43 @@ impl Section<'_> {
                 ui.label(RichText::new(h).size(12.0).color(p.text_2));
             }
         };
-        if w < 640.0 {
-            self.ui.add_space(10.0);
-            self.ui.horizontal(|ui| in_row(ui, keywords, left));
-            hint_text(self.ui);
-            self.ui.add_space(6.0);
-            self.ui.allocate_ui_with_layout(
-                vec2(w, 36.0),
-                Layout::right_to_left(Align::Center),
-                |ui| in_row(ui, keywords, right),
-            );
-            self.ui.add_space(10.0);
-            return;
-        }
-        let h = if hint.is_some() { 66.0 } else { 54.0 };
-        self.ui
-            .allocate_ui_with_layout(vec2(w, h), Layout::left_to_right(Align::Center), |ui| {
-                ui.set_min_height(h);
-                ui.vertical(|ui| {
-                    ui.spacing_mut().item_spacing.y = 4.0;
-                    let content = if hint.is_some() { 52.0 } else { 32.0 };
-                    ui.add_space(((h - content) / 2.0).max(0.0));
-                    ui.horizontal(|ui| in_row(ui, keywords, left));
-                    hint_text(ui);
-                });
+        let need_id = self.ui.next_auto_id().with("pair-width");
+        let need = self.ui.data(|d| d.get_temp(need_id)).unwrap_or(0.0);
+        let stacked = need > w;
+        self.ui.add_space(10.0);
+        let mut left_w = 0.0;
+        let mut right_w = 0.0;
+        let line = Layout::left_to_right(Align::Center);
+        let later = self
+            .ui
+            .allocate_ui_with_layout(vec2(w, 36.0), line, |ui| {
+                let left = ui.horizontal(|ui| in_row(ui, keywords, left));
+                left_w = left.response.rect.width();
+                if stacked {
+                    return Some(right);
+                }
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    in_row(ui, keywords, right)
+                    in_row(ui, keywords, right);
+                    right_w = ui.min_rect().width();
                 });
+                None
+            })
+            .inner;
+        hint_text(self.ui);
+        if let Some(right) = later {
+            self.ui.add_space(6.0);
+            let line = Layout::right_to_left(Align::Center);
+            self.ui.allocate_ui_with_layout(vec2(w, 36.0), line, |ui| {
+                in_row(ui, keywords, right);
+                right_w = ui.min_rect().width();
             });
+        }
+        self.ui.add_space(10.0);
+        let now = left_w + right_w + 16.0;
+        self.ui.data_mut(|d| d.insert_temp(need_id, now));
+        if (now > w) != stacked {
+            self.ui.ctx().request_discard("a row changed shape");
+        }
     }
 
     pub fn full(&mut self, keywords: &str, add: impl FnOnce(&mut Ui)) {
@@ -686,12 +788,19 @@ pub fn funky_button(ui: &mut Ui, glyph: &str, label: &str, busy: bool) -> Respon
         return resp;
     }
     let still = theme::reduced_motion();
-    let t = if still {
-        0.0
-    } else {
-        ui.input(|i| i.time) as f32
-    };
     let hot = resp.hovered() || busy;
+    // Its own clock, stopped while nobody points at it: at rest it costs no redraws.
+    let clock_id = resp.id.with("clock");
+    let (mut t, mut shift) = ui
+        .data(|d| d.get_temp::<(f32, f32)>(clock_id))
+        .unwrap_or_default();
+    if hot && !still {
+        let dt = ui.input(|i| i.stable_dt).min(0.1);
+        t += dt;
+        shift += dt * if busy { 1.6 } else { 0.6 };
+        ui.data_mut(|d| d.insert_temp(clock_id, (t, shift)));
+        ui.ctx().request_repaint();
+    }
     let lift =
         ui.ctx()
             .animate_bool_with_time(resp.id.with("funky-lift"), hot, theme::motion(0.15));
@@ -702,14 +811,6 @@ pub fn funky_button(ui: &mut Ui, glyph: &str, label: &str, busy: bool) -> Respon
     };
     let grow = if still { 1.0 } else { 1.0 + 0.04 * lift };
     let r = Rect::from_center_size(rect.center(), rect.size() * grow * press);
-    let speed = if busy {
-        1.6
-    } else if hot {
-        0.6
-    } else {
-        0.08
-    };
-    let shift = t * speed;
     let painter = ui.painter();
     for k in 1..=5 {
         let g = r.expand(k as f32 * 2.2);
@@ -785,15 +886,6 @@ pub fn funky_button(ui: &mut Ui, glyph: &str, label: &str, busy: bool) -> Respon
             [c - vec2(0.0, s), c + vec2(0.0, s)],
             Stroke::new(1.4_f32, col),
         );
-    }
-    if still {
-        return resp;
-    }
-    if hot {
-        ui.ctx().request_repaint();
-    } else {
-        ui.ctx()
-            .request_repaint_after(std::time::Duration::from_millis(90));
     }
     resp
 }
@@ -914,13 +1006,6 @@ pub fn dot(ui: &mut Ui, color: Color32) {
     ui.painter().circle_filled(rect.center(), 4.5, color);
 }
 
-pub fn keycaps(ui: &mut Ui, combo: &str) {
-    ui.spacing_mut().item_spacing.x = 5.0;
-    for part in combo.split('+').filter(|s| !s.is_empty()) {
-        keycap(ui, part);
-    }
-}
-
 pub fn keycaps_rtl(ui: &mut Ui, combo: &str) {
     ui.spacing_mut().item_spacing.x = 5.0;
     for part in combo.split('+').filter(|s| !s.is_empty()).rev() {
@@ -946,39 +1031,41 @@ fn keycap(ui: &mut Ui, part: &str) {
 
 pub fn hotkey_field(ui: &mut Ui, value: &mut String, id: &str) -> bool {
     let p = pal_ui(ui);
-    let rec_id = ui.make_persistent_id(id);
-    let recording = ui.data(|d| d.get_temp::<bool>(rec_id)).unwrap_or(false);
+    let field = ui.make_persistent_id(id);
+    // One at a time: two fields listening would both take the same keys.
+    let rec_id = Id::new("recording-hotkey");
+    let stop = |ui: &Ui| ui.data_mut(|d| d.remove::<(Id, bool)>(rec_id));
+    let recording = ui
+        .data(|d| d.get_temp::<(Id, bool)>(rec_id))
+        .filter(|(at, _)| *at == field);
     let mut changed = false;
-    if recording {
+    if let Some((_, armed)) = recording {
         if quiet_button(ui, None, "Cancel").clicked() {
-            ui.data_mut(|d| d.insert_temp(rec_id, false));
+            stop(ui);
         }
         let color = theme::readable(p.orange, p.text, &[p.bg, p.card]);
-        ui.label(RichText::new("Press the new shortcut…").color(color));
+        ui.label(RichText::new("Press the new shortcut\u{2026}").color(color));
         if ui.ctx().input(|i| i.focused) {
-            let armed_id = rec_id.with("armed");
-            let armed = ui.data(|d| d.get_temp::<bool>(armed_id)).unwrap_or(false);
             match keypoll::poll(armed) {
                 keypoll::Poll::Waiting => {}
-                keypoll::Poll::Armed => ui.data_mut(|d| d.insert_temp(armed_id, true)),
-                keypoll::Poll::Cancelled => ui.data_mut(|d| d.insert_temp(rec_id, false)),
+                keypoll::Poll::Armed => ui.data_mut(|d| d.insert_temp(rec_id, (field, true))),
+                keypoll::Poll::Cancelled => stop(ui),
                 keypoll::Poll::Combo(text) => {
                     *value = text;
                     changed = true;
-                    ui.data_mut(|d| d.insert_temp(rec_id, false));
+                    stop(ui);
                 }
             }
+            // Keys held before the window heard of them still have to be noticed.
+            ui.ctx()
+                .request_repaint_after(std::time::Duration::from_millis(30));
         }
-        ui.ctx().request_repaint();
     } else {
         let change = quiet_button(ui, None, "Change");
         if change.clicked() {
             // Or Space and Enter, pressed as the new shortcut, would press Cancel too.
             change.surrender_focus();
-            ui.data_mut(|d| {
-                d.insert_temp(rec_id, true);
-                d.insert_temp(rec_id.with("armed"), false);
-            });
+            ui.data_mut(|d| d.insert_temp(rec_id, (field, false)));
         }
         keycaps_rtl(ui, value);
     }
@@ -1415,7 +1502,10 @@ pub fn theme_picker(
 pub fn accent_picker(ui: &mut Ui, current: &mut Option<String>) -> bool {
     let p = pal_ui(ui);
     let mut changed = false;
-    ui.horizontal(|ui| {
+    let size = vec2((crate::themes::ACCENTS.len() + 1) as f32 * 34.0 - 8.0, 26.0);
+    // Always left to right, or a row of settings would show it backwards.
+    let across = Layout::left_to_right(Align::Center);
+    ui.allocate_ui_with_layout(size, across, |ui| {
         ui.spacing_mut().item_spacing.x = 8.0;
         let (rect, resp) = ui.allocate_exact_size(vec2(26.0, 26.0), Sense::click());
         ui.painter()
@@ -1557,9 +1647,12 @@ pub fn monitor_picker(
     selected: &mut String,
 ) -> bool {
     let p = pal_ui(ui);
-    devices.refresh_previews(ui.ctx());
-    ui.ctx()
-        .request_repaint_after(std::time::Duration::from_secs(4));
+    // Nobody is choosing a screen while another window is in front.
+    if ui.input(|i| i.focused) {
+        devices.refresh_previews(ui.ctx());
+        ui.ctx()
+            .request_repaint_after(std::time::Duration::from_secs(4));
+    }
     let monitors = devices.monitors.clone();
     let primary_id = monitors
         .iter()
@@ -1656,6 +1749,10 @@ pub fn monitor_picker(
                     theme::on_accent(&p),
                 );
             }
+            let title = match m.name.trim() {
+                "" => format!("Screen {}", m.id),
+                name => name.to_string(),
+            };
             let hz = (m.refresh_mhz as f32 / 1000.0).round();
             let mut line = format!("{}\u{00D7}{}", m.width, m.height);
             if hz > 0.0 {
@@ -1667,7 +1764,7 @@ pub fn monitor_picker(
             ui.painter().text(
                 pos2(rect.left() + 2.0, frame.bottom() + 8.0),
                 Align2::LEFT_TOP,
-                &m.name,
+                title,
                 FontId::new(13.0, theme::semibold()),
                 p.text,
             );
@@ -1887,6 +1984,64 @@ mod row_tests {
     }
 
     #[test]
+    fn a_control_sits_beside_its_label_as_long_as_it_fits() {
+        let lengths = [
+            (15u32, "15 s"),
+            (30, "30 s"),
+            (45, "45 s"),
+            (60, "1 min"),
+            (120, "2 min"),
+        ];
+        let mut secs = 30;
+        for (width, beside) in [(560.0, true), (330.0, false)] {
+            let mut h = Harness::new().sized(width + 16.0, 400.0);
+            for _ in 0..3 {
+                h.frame(Vec::new(), egui::Modifiers::NONE, &mut |ui| {
+                    section(ui, None, |s| {
+                        s.row("Keep the last", Some("Length of each saved clip"), |ui| {
+                            segmented(ui, &mut secs, &lengths);
+                        });
+                    });
+                });
+            }
+            let label = h.at("Keep the last", 0).unwrap();
+            let first = h.at("15 s", 0).unwrap();
+            let hint = h.at("Length of each saved clip", 0).unwrap();
+            assert_eq!(first.top() < hint.bottom(), beside, "at {width}");
+            assert!(first.left() > label.right() || !beside);
+            assert!(first.left() > 0.0 && h.at("2 min", 0).unwrap().right() < width);
+        }
+    }
+
+    #[test]
+    fn a_pair_shares_one_line_as_long_as_it_fits() {
+        for (width, beside) in [(500.0, true), (300.0, false)] {
+            let mut h = Harness::new().sized(width, 400.0);
+            for _ in 0..3 {
+                h.frame(Vec::new(), egui::Modifiers::NONE, &mut |ui| {
+                    section(ui, None, |s| {
+                        s.pair(
+                            "both",
+                            None,
+                            |ui| {
+                                ui.allocate_space(vec2(180.0, 30.0));
+                                ui.label("Left");
+                            },
+                            |ui| {
+                                ui.allocate_space(vec2(100.0, 30.0));
+                                ui.label("Right");
+                            },
+                        );
+                    });
+                });
+            }
+            let (left, right) = (h.at("Left", 0).unwrap(), h.at("Right", 0).unwrap());
+            assert_eq!(right.top() < left.bottom(), beside, "at {width}");
+            assert!(right.left() > 0.0);
+        }
+    }
+
+    #[test]
     fn a_short_hint_is_shown_in_full() {
         let mut h = Harness::new();
         let mut on = false;
@@ -2041,6 +2196,61 @@ mod keyboard_tests {
     }
 
     #[test]
+    fn tab_stays_inside_an_open_dialog() {
+        let mut h = Harness::new();
+        let mut on = [false; 4];
+        let mut draw = |ui: &mut Ui| {
+            for t in &mut on[..2] {
+                toggle(ui, t);
+            }
+            let shown = egui::Area::new(Id::new("dialog"))
+                .sense(pointer_only(Sense::click()))
+                .order(egui::Order::Foreground)
+                .show(ui.ctx(), |ui| {
+                    for t in &mut on[2..] {
+                        toggle(ui, t);
+                    }
+                });
+            keep_focus(ui.ctx(), shown.response.layer_id);
+        };
+        for _ in 0..3 {
+            h.frame(Vec::new(), Modifiers::NONE, &mut draw);
+        }
+        let mut seen = Vec::new();
+        for back in [false, false, false, false, true, true, true] {
+            let keys = Modifiers {
+                shift: back,
+                ..Default::default()
+            };
+            h.key(Key::Tab, keys, &mut draw);
+            h.frame(Vec::new(), Modifiers::NONE, &mut draw);
+            let at = h.ctx.memory(|m| m.focused()).expect("something has it");
+            let layer = h.ctx.read_response(at).unwrap().layer_id;
+            assert_eq!(layer.order, egui::Order::Foreground);
+            seen.push(at);
+        }
+        let (a, b) = (seen[0], seen[1]);
+        assert_ne!(a, b);
+        assert_eq!(seen, [a, b, a, b, a, b, a]);
+    }
+
+    #[test]
+    fn only_one_shortcut_listens_at_a_time() {
+        let mut h = Harness::new();
+        let (mut a, mut b) = ("F9".to_string(), "F10".to_string());
+        let mut draw = |ui: &mut Ui| {
+            ui.input_mut(|i| i.focused = false);
+            hotkey_field(ui, &mut a, "a");
+            hotkey_field(ui, &mut b, "b");
+        };
+        h.frame(Vec::new(), Modifiers::NONE, &mut draw);
+        h.click_nth("Change", 0, &mut draw);
+        h.click_nth("Change", 0, &mut draw);
+        assert!(h.at("Cancel", 0).is_some() && h.at("Cancel", 1).is_none());
+        assert!(h.has("F9") && !h.has("F10"));
+    }
+
+    #[test]
     fn arrow_keys_move_a_slider() {
         let mut h = Harness::new();
         let mut value = 40;
@@ -2071,6 +2281,9 @@ mod keyboard_tests {
                     s.row("Quality", None, |ui| {
                         segmented(ui, &mut mode, &[(1, "High"), (2, "Low")]);
                     });
+                    s.row("File name", None, |ui| {
+                        text_box(ui, &mut String::new(), "", "e.g. clip", 200.0, 40);
+                    });
                 });
                 swatches(ui, &[[0xff, 0, 0]], Some([0xff, 0, 0]));
             });
@@ -2083,24 +2296,44 @@ mod keyboard_tests {
             .iter()
             .filter_map(|(_, n)| n.name().map(str::to_string))
             .collect();
-        for name in ["Start with Windows", "Quality, High", "Quality, Low", "Red"] {
+        for name in [
+            "Start with Windows",
+            "Quality, High",
+            "Quality, Low",
+            "File name",
+            "Red",
+        ] {
             assert!(said.iter().any(|s| s == name), "{name} is not in {said:?}");
         }
     }
 
     #[test]
-    fn reduced_motion_lands_at_once_and_the_rainbow_stands_still() {
-        theme::REDUCED.set(true);
+    fn the_rainbow_only_turns_under_the_pointer() {
         let mut h = Harness::new();
         let mut on = false;
         let mut draw = |ui: &mut Ui| {
             funky_button(ui, "x", "Clip roulette", false);
             toggle(ui, &mut on);
         };
-        h.frame(Vec::new(), Modifiers::NONE, &mut draw);
-        assert!(!h.ctx.has_requested_repaint());
+        let mut settle = |h: &mut Harness| {
+            for _ in 0..10 {
+                h.frame(Vec::new(), Modifiers::NONE, &mut draw);
+            }
+            h.ctx.has_requested_repaint()
+        };
+        assert!(!settle(&mut h), "it costs nothing at rest");
+        let on_it = h.at("Clip roulette", 0).unwrap().center();
+        let move_to = |h: &mut Harness, at| {
+            let moved = vec![egui::Event::PointerMoved(at)];
+            h.frame(moved, Modifiers::NONE, &mut |_| {});
+        };
+        move_to(&mut h, on_it);
+        assert!(settle(&mut h));
+        move_to(&mut h, pos2(900.0, 900.0));
+        assert!(!settle(&mut h));
+        theme::REDUCED.set(true);
+        move_to(&mut h, on_it);
+        assert!(!settle(&mut h));
         theme::REDUCED.set(false);
-        h.frame(Vec::new(), Modifiers::NONE, &mut draw);
-        assert!(h.ctx.has_requested_repaint());
     }
 }

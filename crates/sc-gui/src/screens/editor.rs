@@ -18,6 +18,9 @@ use std::time::{Duration, Instant};
 const RULER: f32 = 18.0;
 const FRAME: f64 = 1.0 / 30.0;
 const TRACK: f32 = 58.0;
+/// What the page keeps above itself, and the room the preview leaves for the tool below it.
+const PAGE_TOP: f32 = 20.0;
+const TOOL_ROOM: f32 = 135.0;
 const STRIP_TILES: usize = 14;
 const SEEK_EVERY: Duration = Duration::from_millis(110);
 const SPEEDS: [(f64, &str); 7] = [
@@ -112,6 +115,7 @@ pub struct EditorState {
     redo: Vec<Plan>,
     hold: Option<Plan>,
     stepped: bool,
+    typing: bool,
     selected: usize,
     tool: Tool,
     shape: Option<Shape>,
@@ -136,6 +140,8 @@ pub struct EditorState {
     peaks: Vec<f32>,
     peaks_rx: Option<Receiver<Vec<f32>>>,
     cap_tex: std::collections::HashMap<usize, (u64, egui::TextureHandle)>,
+    /// How tall everything above the tool is, without the preview.
+    chrome: Option<f32>,
 }
 
 impl EditorState {
@@ -281,28 +287,39 @@ impl EditorState {
         }
     }
 
+    /// One undo step for each thing done: a drag, a key held down, or all that was
+    /// typed into a text.
     fn commit(&mut self, before: &Plan, ctx: &egui::Context) {
+        let typing = ctx.memory(|m| m.has_focus(words_id(self.cap_sel)));
+        let typed = std::mem::replace(&mut self.typing, typing);
         if std::mem::take(&mut self.stepped) {
-            self.hold = None;
             return;
+        }
+        if typed && !typing {
+            self.settle(before);
         }
         if self.plan != *before && self.hold.is_none() {
             self.hold = Some(before.clone());
         }
-        if self.hold.is_some() && !ctx.input(|i| i.pointer.any_down()) {
-            if let Some(h) = self.hold.take() {
-                if h != self.plan {
-                    self.undo.push(h);
-                    self.redo.clear();
-                    if self.undo.len() > 100 {
-                        self.undo.remove(0);
-                    }
-                }
-            }
+        if !typing && !ctx.input(|i| i.pointer.any_down() || !i.keys_down.is_empty()) {
+            self.settle(&self.plan.clone());
+        }
+    }
+
+    /// Ends the change under way, which led to `now`.
+    fn settle(&mut self, now: &Plan) {
+        let Some(h) = self.hold.take().filter(|h| h != now) else {
+            return;
+        };
+        self.undo.push(h);
+        self.redo.clear();
+        if self.undo.len() > 100 {
+            self.undo.remove(0);
         }
     }
 
     fn undo(&mut self) {
+        self.settle(&self.plan.clone());
         if let Some(prev) = self.undo.pop() {
             self.redo.push(std::mem::replace(&mut self.plan, prev));
             self.after_history();
@@ -310,6 +327,7 @@ impl EditorState {
     }
 
     fn redo(&mut self) {
+        self.settle(&self.plan.clone());
         if let Some(next) = self.redo.pop() {
             self.undo.push(std::mem::replace(&mut self.plan, next));
             self.after_history();
@@ -321,7 +339,6 @@ impl EditorState {
             .selected
             .min(self.plan.segments.len().saturating_sub(1));
         self.shape = None;
-        self.hold = None;
         self.stepped = true;
     }
 
@@ -329,12 +346,12 @@ impl EditorState {
         if self.plan == Plan::whole(self.duration) {
             return;
         }
+        self.settle(&self.plan.clone());
         self.undo.push(self.plan.clone());
         self.redo.clear();
         self.plan = Plan::whole(self.duration);
         self.selected = 0;
         self.shape = None;
-        self.hold = None;
         self.stepped = true;
     }
 
@@ -519,10 +536,12 @@ impl EditorState {
         if self.plan.turn != 0 {
             out.push(format!("turned {}\u{b0}", self.plan.turn));
         }
-        if self.plan.flip_h {
+        let mut plan = self.plan.clone();
+        let [sideways, upside_down] = flips(&mut plan).map(|on| *on);
+        if sideways {
             out.push("flipped sideways".into());
         }
-        if self.plan.flip_v {
+        if upside_down {
             out.push("flipped upside down".into());
         }
         out
@@ -552,15 +571,24 @@ fn silent_ranges(peaks: &[f32], thr: f32, min: f64, pad: f64) -> Vec<(f64, f64)>
     out
 }
 
-fn kept_peak(st: &EditorState) -> f32 {
+/// `peaks` as they are heard with the sound moved `secs` later.
+fn moved_peaks(peaks: &[f32], secs: f64) -> Vec<f32> {
+    let by = (secs / sc_ffmpeg::PEAK_SECS).round() as isize;
+    (0..peaks.len() as isize)
+        .map(|i| usize::try_from(i - by).ok().and_then(|i| peaks.get(i)))
+        .map(|v| v.copied().unwrap_or(0.0))
+        .collect()
+}
+
+/// The loudest moment of what is kept, before the volume of the whole clip.
+fn kept_peak(plan: &Plan, peaks: &[f32]) -> f32 {
     let per = sc_ffmpeg::PEAK_SECS;
-    st.plan
-        .segments
+    plan.segments
         .iter()
         .flat_map(|s| {
             let a = (s.start / per) as usize;
-            let b = ((s.end / per) as usize + 1).min(st.peaks.len());
-            st.peaks[a.min(b)..b].iter().copied()
+            let b = ((s.end / per) as usize + 1).min(peaks.len());
+            peaks[a.min(b)..b].iter().map(|v| v * s.volume)
         })
         .fold(0.0, f32::max)
 }
@@ -577,17 +605,41 @@ fn trim_num(v: f64) -> String {
 }
 
 fn clock(secs: f64) -> String {
-    let s = secs.max(0.0);
-    format!("{}:{:04.1}", (s / 60.0) as u32, s % 60.0)
+    let t = (secs.max(0.0) * 10.0).round() as u64;
+    format!("{}:{:02}.{}", t / 600, t / 10 % 60, t % 10)
 }
 
 fn tick_label(secs: f64, fine: bool) -> String {
-    let s = secs.max(0.0);
     if fine {
-        format!("{}:{:04.1}", (s / 60.0) as u32, s % 60.0)
-    } else {
-        format!("{}:{:02}", (s / 60.0) as u32, (s % 60.0) as u32)
+        return clock(secs);
     }
+    let s = secs.max(0.0).round() as u64;
+    format!("{}:{:02}", s / 60, s % 60)
+}
+
+/// The flips as they look, sideways then upside down. The picture is flipped
+/// before it is turned, so lying on its side each one mirrors the other way.
+fn flips(plan: &mut Plan) -> [&mut bool; 2] {
+    let Plan { flip_h, flip_v, .. } = plan;
+    if plan.turn % 180 == 90 {
+        [flip_v, flip_h]
+    } else {
+        [flip_h, flip_v]
+    }
+}
+
+fn words_id(caption: usize) -> egui::Id {
+    egui::Id::new(("caption-words", caption))
+}
+
+/// Where a text added at `pos` goes: three seconds, moved earlier when the clip ends too soon.
+fn caption_span(pos: f64, dur: f64) -> (f64, f64) {
+    let start = if dur - pos < 1.0 {
+        (dur - 3.0).max(0.0)
+    } else {
+        pos
+    };
+    (start, (start + 3.0).min(dur))
 }
 
 fn spawn_strip(path: &Path, duration: f64) -> Strip {
@@ -715,11 +767,14 @@ pub fn view(app: &mut ScApp, ui: &mut Ui, path: &Path) {
     poll_strip(&mut app.editor, &ctx);
     poll_peaks(&mut app.editor, &ctx);
 
-    let name = path
-        .file_name()
+    let title = path
+        .file_stem()
         .and_then(|n| n.to_str())
-        .unwrap_or("clip")
+        .unwrap_or("Clip")
         .to_string();
+    let page_top = ui.cursor().top();
+    // A short window has no room for a line with only the name on it.
+    let short = ctx.screen_rect().height() < 640.0;
     let busy = app.editor.job.is_some();
     let mut leave = false;
     let (mut undo, mut redo, mut reset, mut save) = (false, false, false, false);
@@ -728,6 +783,7 @@ pub fn view(app: &mut ScApp, ui: &mut Ui, path: &Path) {
             leave = true;
         }
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            ui.spacing_mut().item_spacing.x = 8.0;
             let st = &app.editor;
             ui.add_enabled_ui(!busy && st.error.is_none(), |ui| {
                 save = widgets::primary_button(ui, Some(icon::SAVE), "Save\u{2026}").clicked();
@@ -739,23 +795,34 @@ pub fn view(app: &mut ScApp, ui: &mut Ui, path: &Path) {
                     })
                     .inner;
                 undo = ui
-                    .add_enabled_ui(!st.undo.is_empty(), |ui| {
+                    .add_enabled_ui(!st.undo.is_empty() || st.hold.is_some(), |ui| {
                         widgets::quiet_button(ui, None, "Undo").clicked()
                     })
                     .inner;
             });
+            if short {
+                ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                    ui.add(name_label(ui, &title, 15.0));
+                });
+            }
         });
     });
     if leave {
         app.goto(Screen::Gallery);
         return;
     }
-    let title = std::path::Path::new(&name)
-        .file_stem()
-        .and_then(|s| s.to_str())
-        .unwrap_or(&name)
-        .to_string();
-    widgets::page_title(ui, &title, None);
+    if short {
+        ui.add_space(6.0);
+    } else {
+        ui.add_space(4.0);
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = vec2(6.0, 6.0);
+            ui.add(name_label(ui, &title, 28.0));
+            ui.add_space(8.0);
+            crate::screens::sheet::bookmark_picker(app, ui, path);
+        });
+        ui.add_space(8.0);
+    }
 
     if let Some(err) = app.editor.error.clone() {
         widgets::notice(ui, p.red, &err);
@@ -807,10 +874,17 @@ pub fn view(app: &mut ScApp, ui: &mut Ui, path: &Path) {
         pl.set_gain(gain);
         pl.set_audio_shift(shift);
     }
+    let above = ui.cursor().top() - page_top;
+    // The preview gives up height so the chosen tool shows below it.
+    let room = ctx.screen_rect().height() - PAGE_TOP - TOOL_ROOM;
+    let height = (room - app.editor.chrome.unwrap_or(400.0)).clamp(130.0, 520.0);
     let frame = {
         let st = &mut app.editor;
-        st.player.as_mut().and_then(|pl| pl.frame(ui, view_state))
+        st.player
+            .as_mut()
+            .and_then(|pl| pl.frame(ui, view_state, height))
     };
+    let below = ui.cursor().top();
     if let Some((rect, resp)) = frame {
         let st = &mut app.editor;
         if crop_tool {
@@ -837,13 +911,20 @@ pub fn view(app: &mut ScApp, ui: &mut Ui, path: &Path) {
     if let Some((text, ok)) = app.editor.toast.take() {
         app.toast(text, if ok { ToastKind::Ok } else { ToastKind::Error });
     }
-    let path = app.editor.path.clone();
-    ui.horizontal_wrapped(|ui| {
-        ui.spacing_mut().item_spacing = vec2(6.0, 6.0);
-        crate::screens::sheet::bookmark_picker(app, ui, &path);
-    });
     ui.add_space(8.0);
+    tool_tabs(&mut app.editor, ui);
+    let chrome = above + ui.cursor().top() - below;
+    if app.editor.chrome.is_none_or(|c| (c - chrome).abs() > 0.5) {
+        app.editor.chrome = Some(chrome);
+        ctx.request_discard("the preview fits what is around it");
+    }
     tools(&mut app.editor, ui);
+    if short {
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = vec2(6.0, 6.0);
+            crate::screens::sheet::bookmark_picker(app, ui, path);
+        });
+    }
     if result_notice(&mut app.editor, ui) {
         app.gallery.show_trimmed();
         app.goto(Screen::Gallery);
@@ -859,6 +940,12 @@ pub fn view(app: &mut ScApp, ui: &mut Ui, path: &Path) {
     if st.plan != before {
         ctx.request_repaint();
     }
+}
+
+fn name_label(ui: &Ui, name: &str, size: f32) -> egui::Label {
+    let font = egui::FontId::new(size, theme::semibold());
+    let text = RichText::new(name).font(font).color(pal_ui(ui).text);
+    egui::Label::new(text).truncate()
 }
 
 fn keys(app: &mut ScApp, ctx: &egui::Context) {
@@ -989,7 +1076,7 @@ fn transport(st: &mut EditorState, ui: &mut Ui) -> Option<&'static str> {
     let right = egui::Layout::right_to_left(egui::Align::Center);
     let mut more = |ui: &mut Ui| {
         frame_png = widgets::quiet_button(ui, None, "Save frame")
-            .on_hover_text("Save the picture at the playhead as a PNG")
+            .on_hover_text("Save the picture at the playhead as a PNG, without your edits")
             .clicked();
         if zoomed {
             fit = widgets::quiet_button(ui, None, "Fit")
@@ -1069,7 +1156,9 @@ fn transport(st: &mut EditorState, ui: &mut Ui) -> Option<&'static str> {
                 clock(st.duration)
             ));
         }
-        let msg = if parts.is_empty() {
+        let msg = if parts.is_empty() && !one_row {
+            "S splits, Delete removes a piece, [ and ] trim the ends, the wheel zooms.".to_string()
+        } else if parts.is_empty() {
             "Click to move the playhead. S splits, Delete removes the piece, [ and ] trim the ends, comma and period step a frame, the wheel zooms.".to_string()
         } else {
             format!("{}.", parts.join(". "))
@@ -1132,8 +1221,13 @@ impl EditorState {
                     .map(|h| ((h.x - track.left()) / track.width().max(1.0)).clamp(0.0, 1.0))
                     .unwrap_or(0.5) as f64;
                 let at = self.view_start + frac * span;
-                self.zoom = (self.zoom * (scroll.y as f64 * 0.006).exp()).clamp(1.0, max_zoom);
+                let was = self.zoom;
+                self.zoom = (was * (scroll.y as f64 * 0.006).exp()).clamp(1.0, max_zoom);
                 self.view_start = at - frac * dur / self.zoom;
+                if self.zoom != was {
+                    // Or the page would scroll away under the pointer as well.
+                    ui.input_mut(|i| i.smooth_scroll_delta = Vec2::ZERO);
+                }
             }
         }
         let span = dur / self.zoom;
@@ -1153,13 +1247,13 @@ impl EditorState {
         let painter = ui.painter().clone();
 
         let steps = [
-            0.1, 0.2, 0.5, 1.0, 2.0, 5.0, 10.0, 15.0, 30.0, 60.0, 120.0, 300.0,
+            0.1, 0.2, 0.5, 1.0, 2.0, 5.0, 10.0, 15.0, 30.0, 60.0, 120.0, 300.0, 600.0, 1800.0,
         ];
         let step = steps
             .iter()
             .copied()
             .find(|s| s / span * track.width() as f64 >= 64.0)
-            .unwrap_or(300.0);
+            .unwrap_or(3600.0);
         let mut k = (v0 / step).floor() * step;
         while k <= v1 + 1e-6 {
             if k < v0 - 1e-6 {
@@ -1219,11 +1313,14 @@ impl EditorState {
                 round,
                 Color32::from_black_alpha(90),
             );
-            let per = sc_ffmpeg::PEAK_SECS;
-            let mut x = track.left();
+            let slice = |x: f32| {
+                ((t_of(x) - self.plan.audio_shift).max(0.0) / sc_ffmpeg::PEAK_SECS) as usize
+            };
+            let silent = track.left().max(x_of(self.plan.audio_shift));
+            let mut x = silent;
             while x < track.right() {
-                let a = (t_of(x) / per) as usize;
-                let b = ((t_of(x + 2.0) / per) as usize + 1).min(self.peaks.len());
+                let a = slice(x);
+                let b = (slice(x + 2.0) + 1).min(self.peaks.len());
                 let peak = self.peaks[a.min(b)..b]
                     .iter()
                     .fold(0.0f32, |m, v| m.max(*v));
@@ -1448,8 +1545,7 @@ impl EditorState {
     }
 }
 
-fn tools(st: &mut EditorState, ui: &mut Ui) {
-    let busy = st.job.is_some();
+fn tool_tabs(st: &mut EditorState, ui: &mut Ui) {
     ui.horizontal(|ui| {
         widgets::segmented(
             ui,
@@ -1465,7 +1561,10 @@ fn tools(st: &mut EditorState, ui: &mut Ui) {
         );
     });
     ui.add_space(10.0);
-    ui.add_enabled_ui(!busy, |ui| match st.tool {
+}
+
+fn tools(st: &mut EditorState, ui: &mut Ui) {
+    ui.add_enabled_ui(st.job.is_none(), |ui| match st.tool {
         Tool::Speed => speed_tool(st, ui),
         Tool::Sound => sound_tool(st, ui),
         Tool::Text => text_tool(st, ui),
@@ -1577,23 +1676,26 @@ fn sound_tool(st: &mut EditorState, ui: &mut Ui) {
             );
         }
         if !st.peaks.is_empty() {
-            let peak = kept_peak(st);
+            let peaks = moved_peaks(&st.peaks, st.plan.audio_shift);
+            let peak = kept_peak(&st.plan, &peaks);
             if peak > 0.01 {
+                let best = (0.95 / peak).clamp(0.05, VOLUME_MAX);
                 s.row(
                     "Loudness",
                     Some(&format!(
-                        "The loudest moment is at {:.0}%. Normalize lifts it to about 95%.",
-                        peak * st.plan.volume * 100.0
+                        "The loudest moment is at {:.0}%. Normalize sets the volume so it is at {:.0}%.",
+                        peak * st.plan.volume * 100.0,
+                        peak * best * 100.0
                     )),
                     |ui| {
                         if widgets::quiet_button(ui, None, "Normalize").clicked() {
-                            st.plan.volume = (0.95 / peak).clamp(0.05, VOLUME_MAX);
+                            st.plan.volume = best;
                             st.saved_volume = st.plan.volume;
                         }
                     },
                 );
             }
-            let quiet: Vec<(f64, f64)> = silent_ranges(&st.peaks, 0.01, 1.0, 0.2)
+            let quiet: Vec<(f64, f64)> = silent_ranges(&peaks, 0.01, 1.0, 0.2)
                 .into_iter()
                 .filter(|(a, b)| st.plan.segments.iter().any(|s| s.start < *b && s.end > *a))
                 .collect();
@@ -1723,11 +1825,11 @@ fn rotate_tool(st: &mut EditorState, ui: &mut Ui) {
         );
         s.row("Flip", Some("Mirrors the picture."), |ui| {
             ui.spacing_mut().item_spacing.x = 8.0;
-            if widgets::choice_button(ui, st.plan.flip_v, "Upside down").clicked() {
-                st.plan.flip_v = !st.plan.flip_v;
-            }
-            if widgets::choice_button(ui, st.plan.flip_h, "Sideways").clicked() {
-                st.plan.flip_h = !st.plan.flip_h;
+            let [sideways, upside_down] = flips(&mut st.plan);
+            for (on, label) in [(upside_down, "Upside down"), (sideways, "Sideways")] {
+                if widgets::choice_button(ui, *on, label).clicked() {
+                    *on = !*on;
+                }
             }
         });
     });
@@ -1878,15 +1980,8 @@ fn text_tool(st: &mut EditorState, ui: &mut Ui) {
             );
         });
         if add {
-            let end = (pos + 3.0).min(dur);
-            let start = if end - pos < 1.0 {
-                (dur - 3.0).max(0.0)
-            } else {
-                pos
-            };
-            st.plan
-                .captions
-                .push(Caption::new(start, (start + 3.0).min(dur)));
+            let (start, end) = caption_span(pos, dur);
+            st.plan.captions.push(Caption::new(start, end));
             st.cap_sel = 0;
         }
         return;
@@ -1948,12 +2043,14 @@ fn text_tool(st: &mut EditorState, ui: &mut Ui) {
         );
         let c = &mut st.plan.captions[sel];
         s.row("Words", Some("Press Enter for a new line."), |ui| {
-            ui.add(
+            let words = ui.add(
                 egui::TextEdit::multiline(&mut c.text)
+                    .id(words_id(sel))
                     .desired_rows(2)
                     .desired_width(300.0)
                     .char_limit(CAPTION_MAX_CHARS),
             );
+            widgets::name(ui, &words, "");
         });
         s.row(
             "Size",
@@ -2013,10 +2110,8 @@ fn text_tool(st: &mut EditorState, ui: &mut Ui) {
         st.cap_sel = pick;
     }
     if add {
-        let start = pos.min((dur - 0.5).max(0.0));
-        st.plan
-            .captions
-            .push(Caption::new(start, (start + 3.0).min(dur)));
+        let (start, end) = caption_span(pos, dur);
+        st.plan.captions.push(Caption::new(start, end));
         st.cap_sel = st.plan.captions.len() - 1;
     }
     if remove {
@@ -2335,7 +2430,7 @@ fn save_dialog(
         let cut = st.duration - st.plan.output_secs() >= 0.05;
         let line = if notes.is_empty() && cut {
             format!(
-                "{length} \u{b7} {ow} \u{d7} {oh} \u{b7} trimmed from {}",
+                "{length} \u{b7} {ow} \u{d7} {oh} \u{b7} cut from {}",
                 clock(st.duration)
             )
         } else if notes.is_empty() {
@@ -2456,17 +2551,6 @@ fn save_dialog(
     }
 }
 
-/// `name.mp4`, or with `sep` and a number when that is taken.
-pub(crate) fn unique_output(dir: &Path, name: &str, sep: &str) -> PathBuf {
-    let mut out = dir.join(format!("{name}.mp4"));
-    let mut n = 2;
-    while out.exists() {
-        out = dir.join(format!("{name}{sep}{n}.mp4"));
-        n += 1;
-    }
-    out
-}
-
 fn output_path(src: &Path, trim_dir: &Option<PathBuf>, replace: bool) -> Result<PathBuf, String> {
     let stem = src
         .file_stem()
@@ -2481,7 +2565,7 @@ fn output_path(src: &Path, trim_dir: &Option<PathBuf>, replace: bool) -> Result<
         }
         _ => beside,
     };
-    Ok(unique_output(&dir, &format!("{stem}-trim"), ""))
+    Ok(sc_ffmpeg::unique_output(&dir, &format!("{stem}-trim"), ""))
 }
 
 fn start_export(app: &mut ScApp, trim_dir: Option<PathBuf>) {
@@ -2557,7 +2641,13 @@ fn poll_job(app: &mut ScApp, ctx: &egui::Context) {
             }
         }
         Err(TryRecvError::Empty) => ctx.request_repaint_after(Duration::from_millis(100)),
-        Err(TryRecvError::Disconnected) => app.editor.job = None,
+        Err(TryRecvError::Disconnected) => {
+            app.editor.job = None;
+            app.toast(
+                "Couldn\u{2019}t save the edit: it stopped before it was done.",
+                ToastKind::Error,
+            );
+        }
     }
 }
 
@@ -2689,6 +2779,35 @@ mod tests {
     }
 
     #[test]
+    fn times_are_rounded_before_they_are_split_into_minutes() {
+        assert_eq!(clock(59.97), "1:00.0");
+        assert_eq!(clock(61.25), "1:01.3");
+        assert_eq!(tick_label(120.0, false), "2:00");
+    }
+
+    #[test]
+    fn a_text_near_the_end_still_gets_time_on_screen() {
+        assert_eq!(caption_span(2.0, 10.0), (2.0, 5.0));
+        assert_eq!(caption_span(9.8, 10.0), (7.0, 10.0));
+        assert_eq!(caption_span(1.0, 1.2), (0.0, 1.2));
+    }
+
+    #[test]
+    fn loudness_follows_the_piece_volume_and_the_moved_sound() {
+        let mut plan = Plan::whole(2.0);
+        plan.split(1.0);
+        plan.set_piece_volume(1, 0.5);
+        let mut peaks = vec![0.2; 100];
+        peaks[60] = 0.8;
+        assert!((kept_peak(&plan, &peaks) - 0.4).abs() < 1e-6);
+        let earlier = moved_peaks(&peaks, -0.4);
+        assert_eq!(earlier.len(), 100);
+        assert_eq!((earlier[40], earlier[99]), (0.8, 0.0));
+        assert!((kept_peak(&plan, &earlier) - 0.8).abs() < 1e-6);
+        assert_eq!(moved_peaks(&peaks, 0.4)[80], 0.8);
+    }
+
+    #[test]
     fn speed_labels_drop_trailing_zeros() {
         assert_eq!(trim_num(1.5), "1.5");
         assert_eq!(trim_num(2.0), "2");
@@ -2762,6 +2881,41 @@ mod tests {
     }
 
     #[test]
+    fn a_text_typed_in_one_go_is_one_undo_step() {
+        let mut st = bare(12.0);
+        st.tool = Tool::Text;
+        st.plan.volume = 0.5;
+        let mut h = Harness::new();
+        fn draw(h: &mut Harness, st: &mut EditorState, events: Vec<Event>) {
+            h.frame(events, Modifiers::NONE, &mut |ui| {
+                let before = st.plan.clone();
+                tools(st, ui);
+                st.commit(&before, ui.ctx());
+            });
+        }
+        st.plan.captions.push(Caption::new(0.0, 3.0));
+        st.plan.captions[0].text.clear();
+        draw(&mut h, &mut st, Vec::new());
+        h.ctx.memory_mut(|m| m.request_focus(words_id(0)));
+        for letter in ["a", "c", "e"] {
+            draw(&mut h, &mut st, vec![Event::Text(letter.into())]);
+            draw(&mut h, &mut st, Vec::new());
+        }
+        assert_eq!(st.plan.captions[0].text, "ace");
+        assert!(st.undo.is_empty() && st.hold.is_some());
+        h.ctx.memory_mut(|m| m.surrender_focus(words_id(0)));
+        draw(&mut h, &mut st, Vec::new());
+        assert_eq!(st.undo.len(), 1);
+        let before = st.plan.clone();
+        st.plan.volume = 0.2;
+        st.hold = Some(before);
+        st.undo();
+        assert_eq!(st.plan.volume, 0.5, "a change under way is undone first");
+        st.undo();
+        assert_eq!(st.plan.captions[0].text, "");
+    }
+
+    #[test]
     fn reset_is_one_undo_step() {
         let mut st = bare(10.0);
         let ctx = egui::Context::default();
@@ -2807,23 +2961,10 @@ mod tests {
             "1.5s fade in",
             "cropped",
             "turned 90",
-            "flipped sideways",
+            "flipped upside down",
         ] {
             assert!(notes.contains(part), "{notes} is missing {part}");
         }
-    }
-
-    #[test]
-    fn output_names_never_overwrite_an_existing_clip() {
-        let dir = std::env::temp_dir().join("sc-editor-names");
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        let first = unique_output(&dir, "sc-apex-1-trim", "");
-        assert_eq!(first.file_name().unwrap(), "sc-apex-1-trim.mp4");
-        std::fs::write(&first, b"x").unwrap();
-        let second = unique_output(&dir, "sc-apex-1-trim", "");
-        assert_eq!(second.file_name().unwrap(), "sc-apex-1-trim2.mp4");
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -3097,8 +3238,9 @@ mod tests {
     }
 
     fn choose_tool(h: &mut Harness, st: &mut EditorState, tab: &str) {
+        h.frame(Vec::new(), Modifiers::NONE, &mut |ui| tool_tabs(st, ui));
+        h.click_text(tab, &mut |ui| tool_tabs(st, ui));
         run_tools(h, st);
-        h.click_text(tab, &mut |ui| tools(st, ui));
     }
 
     fn slider_centre(label: Rect) -> Pos2 {
@@ -3363,14 +3505,17 @@ mod tests {
         h.click_text("Turn left", &mut |ui| tools(&mut st, ui));
         assert_eq!(st.plan.turn, 270);
 
+        // Lying on its side, the picture's own up and down is sideways on screen.
         h.click_text("Sideways", &mut |ui| tools(&mut st, ui));
-        assert!(st.plan.flip_h && !st.plan.flip_v);
+        assert!(st.plan.flip_v && !st.plan.flip_h);
+        assert!(st.summary().contains(&"flipped sideways".to_string()));
         h.click_text("Upside down", &mut |ui| tools(&mut st, ui));
-        assert!(st.plan.flip_v);
+        assert!(st.plan.flip_h);
         h.click_text("Sideways", &mut |ui| tools(&mut st, ui));
-        assert!(!st.plan.flip_h);
-        assert_eq!(st.view().turn, 270);
-        assert!(st.view().flip_v);
+        assert!(!st.plan.flip_v);
+        h.click_text("Turn right", &mut |ui| tools(&mut st, ui));
+        assert_eq!(st.plan.turn, 0);
+        assert!(st.summary().contains(&"flipped sideways".to_string()));
     }
 
     /// What the editor has across in a window 900 wide, beside the sidebar.
@@ -3404,6 +3549,7 @@ mod tests {
                     if tab == "Bar" {
                         transport(&mut st, ui);
                     } else {
+                        tool_tabs(&mut st, ui);
                         tools(&mut st, ui);
                     }
                 });
@@ -3421,6 +3567,47 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn the_chosen_tool_shows_without_scrolling() {
+        let mut w = crate::app::headless::Window::new("editor-room");
+        let path = w.clips().join("A clip with quite a long name.mp4");
+        if !make_clip(&path, 3, 320, 180, true) {
+            return;
+        }
+        w.app.screen = Screen::Edit(path.clone());
+        let mut h = Harness::new();
+        // What the page has beside the sidebar at that window width.
+        let mut draw = |app: &mut ScApp, width: f32, height: f32| {
+            h.size = vec2(width, height);
+            for _ in 0..4 {
+                h.frame(Vec::new(), Modifiers::NONE, &mut |ui| {
+                    let page = Rect::from_min_size(
+                        pos2(224.0, PAGE_TOP),
+                        vec2((width - 196.0).min(980.0) - 56.0, height * 2.0),
+                    );
+                    let page = egui::UiBuilder::new().max_rect(page);
+                    view(app, &mut ui.new_child(page), &path);
+                });
+            }
+            let texts = h.texts.clone();
+            move |text: &str| {
+                let hit = texts.iter().find(|(t, _)| t.starts_with(text));
+                hit.unwrap_or_else(|| panic!("no {text}")).1
+            }
+        };
+        for height in [800.0, 720.0] {
+            let hint = draw(&mut w.app, 1080.0, height)("Split the clip to slow");
+            assert!(hint.bottom() < height - 8.0, "{height}: {hint:?}");
+        }
+        let at = draw(&mut w.app, 820.0, 560.0);
+        assert!(at("Rotate").bottom() < 520.0, "{:?}", at("Rotate"));
+        assert!(at("Undo").left() > at("A clip with").right());
+        let before = draw(&mut w.app, 1080.0, 800.0)("Split here").top();
+        w.app.editor.plan.split(1.5);
+        let after = draw(&mut w.app, 1080.0, 800.0)("Split here").top();
+        assert_eq!(before, after, "an edit moves nothing");
     }
 
     #[test]

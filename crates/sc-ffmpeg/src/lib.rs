@@ -24,7 +24,7 @@ pub use edit::{
     Stamp, CANCELLED,
 };
 pub use encoder::{CodecParams, Encoder};
-pub use mux::{part_path, write_whole, Mp4Muxer};
+pub use mux::{compressed_path, part_path, unique_output, write_whole, Mp4Muxer};
 pub use player::{
     first_pts, media_info, spawn_audio, spawn_video, MediaInfo, VideoFrame, AUDIO_RATE,
 };
