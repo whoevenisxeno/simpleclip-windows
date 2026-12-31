@@ -331,9 +331,18 @@ impl Player {
     fn speed_at(&self, t: f64) -> f64 {
         self.segments
             .iter()
-            .find(|s| t >= s.0 && t < s.1 - 0.02)
+            .find(|s| t >= s.0 && t < s.1)
             .map(|s| s.2)
             .unwrap_or(1.0)
+    }
+
+    /// Whether `t` is in a piece that plays on. Before a cut a piece ends a touch
+    /// early, since the sound already queued would run past it.
+    fn plays_at(&self, t: f64) -> bool {
+        let goes_on = |end: f64| self.segments.iter().any(|s| (s.0 - end).abs() < 1e-6);
+        self.segments
+            .iter()
+            .any(|s| t >= s.0 && t < s.1 && (t < s.1 - 0.02 || goes_on(s.1)))
     }
 
     fn set_rate(&mut self, rate: f64) {
@@ -344,7 +353,8 @@ impl Player {
     }
 
     pub fn set_gain(&mut self, gain: f32) {
-        self.gain = gain.clamp(0.0, 2.0);
+        // The clip's volume on top of a piece's: each goes up to the maximum.
+        self.gain = gain.clamp(0.0, sc_core::edit::VOLUME_MAX.powi(2));
         if let Some(s) = self.run.as_ref().and_then(|r| r.sink.as_ref()) {
             s.set_volume(self.gain);
         }
@@ -502,20 +512,14 @@ impl Player {
         let dt = now.duration_since(self.last_tick).as_secs_f64().min(0.25);
         self.last_tick = now;
         let looping = !self.segments.is_empty();
-        if self.playing && looping {
-            let inside = self
+        if self.playing && looping && !self.plays_at(self.pos) {
+            let to = self
                 .segments
                 .iter()
-                .any(|s| self.pos >= s.0 && self.pos < s.1 - 0.02);
-            if !inside {
-                let to = self
-                    .segments
-                    .iter()
-                    .map(|s| s.0)
-                    .find(|s| *s > self.pos)
-                    .unwrap_or(self.segments[0].0);
-                self.start_at(to, true);
-            }
+                .map(|s| s.0)
+                .find(|s| *s > self.pos)
+                .unwrap_or(self.segments[0].0);
+            self.start_at(to, true);
         }
         let want = self.speed_at(self.pos);
         if (want - self.rate).abs() > 1e-6 {
@@ -916,6 +920,11 @@ mod tests {
         play_for(&mut p, &ctx, 1.2);
         assert_eq!(p.rate(), 4.0);
         assert!(p.position() > 1.5, "{}", p.position());
+        let run = p.run.as_ref().unwrap();
+        assert_eq!(
+            run.from, 0.0,
+            "a split is no reason to start decoding again"
+        );
     }
 
     #[test]
