@@ -1,18 +1,47 @@
 use crate::state::Daemon;
 use anyhow::Result;
 use interprocess::local_socket::traits::ListenerExt;
-use interprocess::local_socket::{prelude::*, GenericNamespaced, ListenerOptions, Stream};
+use interprocess::local_socket::{
+    prelude::*, GenericNamespaced, Listener, ListenerOptions, Stream,
+};
 use sc_core::ipc::{self, Envelope, Request, Response, IPC_VERSION};
 use std::io::BufReader;
+use std::sync::atomic::{AtomicBool, Ordering};
 
-pub fn socket_name() -> String {
-    std::env::var("SC_SOCKET").unwrap_or_else(|_| ipc::DEFAULT_SOCKET_NAME.to_string())
+static LISTENING: AtomicBool = AtomicBool::new(false);
+
+pub fn listening() -> bool {
+    LISTENING.load(Ordering::Acquire)
+}
+
+fn listen(name: &str) -> Result<Listener> {
+    let ns = name.to_ns_name::<GenericNamespaced>()?;
+    Ok(ListenerOptions::new().name(ns).create_sync()?)
+}
+
+fn listen_first(usual: String, own: Option<String>) -> Result<(Listener, String)> {
+    match (listen(&usual), own) {
+        (Err(e), Some(own)) => {
+            tracing::warn!(error = %e, "the usual pipe is taken; using one for this user");
+            Ok((listen(&own)?, own))
+        }
+        (usual_one, _) => Ok((usual_one?, usual)),
+    }
 }
 
 pub fn serve(daemon: Daemon) -> Result<()> {
-    let name = socket_name();
-    let ns = name.clone().to_ns_name::<GenericNamespaced>()?;
-    let listener = ListenerOptions::new().name(ns).create_sync()?;
+    let (listener, name) = match std::env::var("SC_SOCKET") {
+        Ok(name) => listen_first(name, None)?,
+        Err(_) => listen_first(
+            ipc::DEFAULT_SOCKET_NAME.to_string(),
+            Some(ipc::own_socket_name()),
+        )?,
+    };
+    if name != ipc::DEFAULT_SOCKET_NAME {
+        // Add-ons started from here take the name from it.
+        std::env::set_var("SC_SOCKET", &name);
+    }
+    LISTENING.store(true, Ordering::Release);
     tracing::info!(socket = %name, "IPC listening");
 
     for conn in listener.incoming() {
@@ -179,6 +208,24 @@ fn media_duration(path: &std::path::Path) -> Result<f64, String> {
     sc_ffmpeg::probe_duration(path).map_err(|e| e.to_string())
 }
 
+fn stem_of(path: &std::path::Path) -> Result<&str, String> {
+    path.file_stem()
+        .and_then(|s| s.to_str())
+        .ok_or_else(|| "that file name can't be used".into())
+}
+
+/// The first of these names nobody has, or is writing to.
+fn free_name(dir: &std::path::Path, name: impl Fn(u32) -> String) -> std::path::PathBuf {
+    let mut n = 1;
+    loop {
+        let path = dir.join(name(n));
+        if !path.exists() && !sc_ffmpeg::part_path(&path).exists() {
+            return path;
+        }
+        n += 1;
+    }
+}
+
 fn trim(
     path: &std::path::Path,
     start: f64,
@@ -187,10 +234,7 @@ fn trim(
     trim_dir: Option<std::path::PathBuf>,
 ) -> Result<(std::path::PathBuf, f64), String> {
     use sc_core::ipc::TrimDest;
-    let stem = path
-        .file_stem()
-        .and_then(|s| s.to_str())
-        .ok_or("bad file name")?;
+    let stem = stem_of(path)?;
     let beside = || path.parent().map(|p| p.to_path_buf()).unwrap_or_default();
     let dir = match dest {
         TrimDest::Beside => beside(),
@@ -198,25 +242,23 @@ fn trim(
         TrimDest::Default => match trim_dir {
             Some(d) => {
                 std::fs::create_dir_all(&d)
-                    .map_err(|e| format!("can't create trim folder {}: {e}", d.display()))?;
+                    .map_err(|e| format!("{}: {}", d.display(), sc_ffmpeg::io_message(&e)))?;
                 d
             }
             None => beside(),
         },
     };
-    let mut out = dir.join(format!("{stem}-trim.mp4"));
-    let mut n = 2;
-    while out.exists() {
-        out = dir.join(format!("{stem}-trim{n}.mp4"));
-        n += 1;
-    }
+    let out = free_name(&dir, |n| match n {
+        1 => format!("{stem}-trim.mp4"),
+        _ => format!("{stem}-trim{n}.mp4"),
+    });
     let secs = sc_ffmpeg::trim_copy(path, &out, start, end).map_err(|e| e.to_string())?;
     Ok((out, secs))
 }
 
 fn preview_dir() -> Result<std::path::PathBuf, String> {
     let dir = std::env::temp_dir().join("SimpleClip-previews");
-    std::fs::create_dir_all(&dir).map_err(|e| format!("can't create preview folder: {e}"))?;
+    std::fs::create_dir_all(&dir).map_err(|e| sc_ffmpeg::io_message(&e))?;
     if let Ok(entries) = std::fs::read_dir(&dir) {
         let day = std::time::Duration::from_secs(24 * 3600);
         for e in entries.flatten() {
@@ -240,18 +282,41 @@ fn compress(
 ) -> Result<(std::path::PathBuf, f64), String> {
     opts.validate()?;
     let target_mb = opts.target_mb;
-    let stem = path
-        .file_stem()
-        .and_then(|s| s.to_str())
-        .ok_or("bad file name")?;
+    let stem = stem_of(path)?;
     let dir = path.parent().map(|p| p.to_path_buf()).unwrap_or_default();
-    let mut out = dir.join(format!("{stem}-{target_mb}mb.mp4"));
-    let mut n = 2;
-    while out.exists() {
-        out = dir.join(format!("{stem}-{target_mb}mb-{n}.mp4"));
-        n += 1;
-    }
+    let out = free_name(&dir, |n| match n {
+        1 => format!("{stem}-{target_mb}mb.mp4"),
+        _ => format!("{stem}-{target_mb}mb-{n}.mp4"),
+    });
     sc_ffmpeg::compress(path, &out, opts).map_err(|e| e.to_string())?;
     let secs = media_duration(&out).unwrap_or(0.0);
     Ok((out, secs))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_taken_pipe_falls_back_to_this_users_own() {
+        let name = |s: &str| format!("sc-test-{s}-{}", std::process::id());
+        let (first, got) = listen_first(name("usual"), Some(name("own"))).unwrap();
+        assert_eq!(got, name("usual"));
+        let (_second, got) = listen_first(name("usual"), Some(name("own"))).unwrap();
+        assert_eq!(got, name("own"));
+        assert!(listen_first(name("usual"), None).is_err());
+        drop(first);
+    }
+
+    #[test]
+    fn a_name_still_being_written_counts_as_taken() {
+        let dir = std::env::temp_dir().join(format!("sc-free-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let next = || free_name(&dir, |n| format!("a{n}.mp4"));
+        assert_eq!(next(), dir.join("a1.mp4"));
+        std::fs::write(dir.join("a1.mp4"), b"x").unwrap();
+        std::fs::write(dir.join("a2.mp4.scpart"), b"x").unwrap();
+        assert_eq!(next(), dir.join("a3.mp4"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

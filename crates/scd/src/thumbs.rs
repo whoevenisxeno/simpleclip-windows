@@ -1,5 +1,6 @@
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -24,6 +25,17 @@ fn cache_name(path: &Path, width: u32, at_tenths: Option<i64>) -> String {
 
 static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
+fn encode_png(to: impl Write, w: u32, h: u32, rgb: &[u8]) -> Result<(), png::EncodingError> {
+    let mut enc = png::Encoder::new(std::io::BufWriter::new(to), w, h);
+    enc.set_color(png::ColorType::Rgb);
+    enc.set_depth(png::BitDepth::Eight);
+    enc.set_compression(png::Compression::Fast);
+    let mut image = enc.write_header()?;
+    image.write_image_data(rgb)?;
+    // Without this, a disk that is full by now goes unnoticed.
+    image.finish()
+}
+
 fn write_png(out: &Path, w: u32, h: u32, rgb: &[u8]) -> Result<(), String> {
     if let Some(dir) = out.parent() {
         std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
@@ -33,15 +45,15 @@ fn write_png(out: &Path, w: u32, h: u32, rgb: &[u8]) -> Result<(), String> {
         std::process::id(),
         TMP_COUNTER.fetch_add(1, Ordering::Relaxed)
     ));
-    {
-        let file = std::io::BufWriter::new(std::fs::File::create(&tmp).map_err(|e| e.to_string())?);
-        let mut enc = png::Encoder::new(file, w, h);
-        enc.set_color(png::ColorType::Rgb);
-        enc.set_depth(png::BitDepth::Eight);
-        enc.set_compression(png::Compression::Fast);
-        enc.write_header()
-            .and_then(|mut wr| wr.write_image_data(rgb))
-            .map_err(|e| e.to_string())?;
+    let written = std::fs::File::create(&tmp)
+        .map_err(png::EncodingError::IoError)
+        .and_then(|file| encode_png(file, w, h, rgb));
+    if let Err(e) = written {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(match e {
+            png::EncodingError::IoError(e) => sc_ffmpeg::io_message(&e),
+            e => e.to_string(),
+        });
     }
     match std::fs::rename(&tmp, out) {
         Ok(()) => Ok(()),
@@ -123,6 +135,32 @@ mod tests {
         assert_ne!(cache_name(p, 320, Some(10)), cache_name(p, 320, Some(11)));
         assert_ne!(cache_name(p, 320, None), cache_name(p, 320, Some(0)));
         assert_eq!(cache_name(p, 320, None), cache_name(p, 320, None));
+    }
+
+    /// Takes `room` bytes, then has no more space.
+    struct Disk {
+        room: usize,
+    }
+
+    impl Write for Disk {
+        fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+            if data.len() > self.room {
+                return Err(std::io::ErrorKind::StorageFull.into());
+            }
+            self.room -= data.len();
+            Ok(data.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn a_disk_that_fills_up_at_the_very_end_is_an_error() {
+        let rgb = vec![200u8; 8 * 8 * 3];
+        assert!(encode_png(Disk { room: 10 }, 8, 8, &rgb).is_err());
+        assert!(encode_png(Disk { room: 10_000 }, 8, 8, &rgb).is_ok());
     }
 
     #[test]

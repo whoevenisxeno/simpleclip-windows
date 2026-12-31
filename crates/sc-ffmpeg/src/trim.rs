@@ -62,7 +62,7 @@ pub fn probe_duration(path: &Path) -> Result<f64> {
     let input = Input::open(path)?;
     let d = unsafe { (*input.0).duration };
     if d <= 0 {
-        return Err(Error::Ffmpeg("file has no duration".into()));
+        return Err(Error::Ffmpeg("that video could not be read".into()));
     }
     Ok(d as f64 / ffi::AV_TIME_BASE as f64)
 }
@@ -73,7 +73,7 @@ pub fn trim_copy(src: &Path, dst: &Path, start_secs: f64, end_secs: f64) -> Resu
 
 fn copy_range(src: &Path, dst: &Path, start_secs: f64, end_secs: f64) -> Result<f64> {
     if end_secs <= start_secs {
-        return Err(Error::Ffmpeg("trim end must be after start".into()));
+        return Err(Error::Ffmpeg("the end has to come after the start".into()));
     }
     let input = Input::open(src)?;
     let dst_c = cpath(dst)?;
@@ -125,7 +125,8 @@ fn copy_range(src: &Path, dst: &Path, start_secs: f64, end_secs: f64) -> Result<
                 video_in = Some(i);
             }
         }
-        let video_in = video_in.ok_or_else(|| Error::Ffmpeg("no video stream".into()))?;
+        let video_in =
+            video_in.ok_or_else(|| Error::Ffmpeg("there is no video in that file".into()))?;
 
         start_file(oc, &dst_c)?;
 
@@ -357,7 +358,7 @@ fn join(video: &Path, sound: &Path, dst: &Path) -> Result<()> {
 
         let v = *streams_of(pic.0, ffi::AVMediaType::AVMEDIA_TYPE_VIDEO)
             .first()
-            .ok_or_else(|| Error::Ffmpeg("no video stream".into()))?;
+            .ok_or_else(|| Error::Ffmpeg("there is no video in that file".into()))?;
         let mut vmap = vec![-1i32; (*pic.0).nb_streams as usize];
         vmap[v] = copy_stream(oc, *(*pic.0).streams.add(v))?;
         let mut amap = vec![-1i32; (*snd.0).nb_streams as usize];

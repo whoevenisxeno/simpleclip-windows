@@ -1,7 +1,9 @@
 use crate::encode::Codec;
 use crate::{Error, Result};
 use serde::{Deserialize, Serialize};
-use std::path::PathBuf;
+use std::io::ErrorKind;
+use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 
 /// The built-in sounds for a saved clip.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -451,6 +453,15 @@ impl Default for GeneralSettings {
 }
 
 const MAX_REPLAY_SECS: u32 = 300;
+const READ_TRIES: u32 = 20;
+
+/// Settings that exist but couldn't be read. Saving would replace them with
+/// the defaults this program is running on.
+static UNREAD: Mutex<Option<PathBuf>> = Mutex::new(None);
+
+fn notice_path(config: &Path) -> PathBuf {
+    config.with_extension("toml.notice")
+}
 
 impl Config {
     pub fn default_path() -> Result<PathBuf> {
@@ -459,45 +470,138 @@ impl Config {
         Ok(dirs.config_dir().join("config.toml"))
     }
 
-    pub fn load(path: &std::path::Path) -> Result<Self> {
-        if !path.exists() {
-            return Err(Error::ConfigMissing(path.to_path_buf()));
-        }
-        let text = std::fs::read_to_string(path)?;
+    pub fn load(path: &Path) -> Result<Self> {
+        let text = std::fs::read_to_string(path).map_err(|e| match e.kind() {
+            ErrorKind::NotFound => Error::ConfigMissing(path.to_path_buf()),
+            _ => e.into(),
+        })?;
         // Nothing at all is a file caught half written, or lost. Reading it as
         // a very old config would save the defaults over your settings.
         if text.trim().is_empty() {
-            return Err(Error::Config("the settings file is empty".into()));
+            return Err(std::io::Error::new(ErrorKind::UnexpectedEof, "it is empty").into());
         }
         let mut cfg: Config = toml::from_str(&text).map_err(|e| Error::Config(e.to_string()))?;
-        if cfg.general.settings_version.is_none() {
-            cfg.encode.gpu_convert = true;
-            cfg.general.settings_version = Some(1);
+        if cfg.update_from_old() {
             let _ = cfg.save(path);
         }
         cfg.validate()?;
+        UNREAD.lock().unwrap().take_if(|p| p == path);
         Ok(cfg)
     }
 
-    pub fn load_or_recover(path: &std::path::Path) -> Self {
-        match Self::load(path) {
-            Ok(cfg) => cfg,
-            Err(Error::ConfigMissing(_)) => {
-                let cfg = Self::default();
-                let _ = cfg.save(path);
-                cfg
-            }
-            Err(e) => {
-                tracing::warn!(error = %e, "config unusable, starting from defaults");
-                let _ = std::fs::rename(path, path.with_extension("toml.bad"));
-                let cfg = Self::default();
-                let _ = cfg.save(path);
-                cfg
-            }
+    fn update_from_old(&mut self) -> bool {
+        let old = self.general.settings_version.is_none();
+        if old {
+            self.encode.gpu_convert = true;
+            self.general.settings_version = Some(1);
         }
+        old
     }
 
-    pub fn save(&self, path: &std::path::Path) -> Result<()> {
+    pub fn load_or_recover(path: &Path) -> Self {
+        let mut tries = 0;
+        let error = loop {
+            match Self::load(path) {
+                Ok(cfg) => return cfg,
+                Err(Error::ConfigMissing(_)) => {
+                    let cfg = Self::default();
+                    let _ = cfg.save(path);
+                    return cfg;
+                }
+                Err(Error::Io(_)) if tries < READ_TRIES => {
+                    tries += 1;
+                    std::thread::sleep(std::time::Duration::from_millis(100));
+                }
+                Err(e) => break e,
+            }
+        };
+        tracing::warn!(%error, "the settings can't be used as they are");
+        let Ok(text) = std::fs::read_to_string(path) else {
+            *UNREAD.lock().unwrap() = Some(path.to_path_buf());
+            return Self::default();
+        };
+        let (cfg, lost) = Self::salvage(&text);
+        if std::fs::write(path.with_extension("toml.bad"), &text).is_ok() {
+            let _ = cfg.save(path);
+            let what = if lost.is_empty() {
+                "Your settings couldn't be read, so they were reset".to_string()
+            } else {
+                format!(
+                    "Some settings weren't valid and were reset: {}",
+                    lost.join(", ")
+                )
+            };
+            let _ = std::fs::write(
+                notice_path(path),
+                format!("{what}. The old file is kept as config.toml.bad."),
+            );
+        }
+        cfg
+    }
+
+    /// Keeps every setting that is still valid and names the others. No names
+    /// means nothing could be read at all.
+    fn salvage(text: &str) -> (Self, Vec<String>) {
+        let mut kept = toml::Table::new();
+        let mut lost = Vec::new();
+        for (section, fields) in text.parse::<toml::Table>().unwrap_or_default() {
+            let toml::Value::Table(fields) = fields else {
+                lost.push(section.replace('-', " "));
+                continue;
+            };
+            for (name, value) in fields {
+                let try_with = |kept: &toml::Table, value: toml::Value| {
+                    let mut next = kept.clone();
+                    next.entry(section.clone())
+                        .or_insert_with(|| toml::Value::Table(toml::Table::new()))
+                        .as_table_mut()?
+                        .insert(name.clone(), value);
+                    let cfg = next.clone().try_into::<Config>().ok()?;
+                    cfg.validate_values().ok().map(|_| next)
+                };
+                if let Some(next) = try_with(&kept, value.clone()) {
+                    kept = next;
+                    continue;
+                }
+                lost.push(name.replace('-', " "));
+                let mut good = Vec::new();
+                for item in value.as_array().into_iter().flatten() {
+                    good.push(item.clone());
+                    match try_with(&kept, toml::Value::Array(good.clone())) {
+                        Some(next) => kept = next,
+                        None => {
+                            good.pop();
+                        }
+                    }
+                }
+            }
+        }
+        let mut cfg: Config = kept.try_into().unwrap_or_default();
+        cfg.update_from_old();
+        if cfg.validate().is_err() {
+            lost.push("memory limit".into());
+            cfg.buffer.ram_cap_mb = BufferSettings::default()
+                .ram_cap_mb
+                .max(cfg.estimated_buffer_mb());
+        }
+        (cfg, lost)
+    }
+
+    /// What `load_or_recover` had to reset, to be told once.
+    pub fn take_notice(path: &Path) -> Option<String> {
+        let notice = notice_path(path);
+        let text = std::fs::read_to_string(&notice).ok()?;
+        let _ = std::fs::remove_file(notice);
+        Some(text)
+    }
+
+    pub fn save(&self, path: &Path) -> Result<()> {
+        if UNREAD.lock().unwrap().as_deref() == Some(path) {
+            return Err(Error::Config(
+                "Your settings file couldn't be read, so changes aren't saved. Restart SimpleClip."
+                    .into(),
+            ));
+        }
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent)?;
         }
@@ -529,6 +633,16 @@ impl Config {
     }
 
     pub fn validate(&self) -> Result<()> {
+        self.validate_values()?;
+        if self.estimated_buffer_mb() > self.buffer.ram_cap_mb {
+            return Err(Error::Config(
+                "This length and quality need more memory. Raise Memory limit in System.".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    fn validate_values(&self) -> Result<()> {
         if self.buffer.replay_duration_secs == 0 {
             return Err(Error::Config(
                 "buffer.replay-duration-secs must be > 0".into(),
@@ -574,15 +688,7 @@ impl Config {
                 "hotkeys.extra secs must be 1..={MAX_REPLAY_SECS}"
             )));
         }
-        self.events.validate()?;
-        let est = self.estimated_buffer_mb();
-        if est > self.buffer.ram_cap_mb {
-            return Err(Error::Config(format!(
-                "estimated buffer {est} MB exceeds ram-cap-mb {}",
-                self.buffer.ram_cap_mb
-            )));
-        }
-        Ok(())
+        self.events.validate()
     }
 }
 
@@ -712,6 +818,87 @@ mod recovery_tests {
         assert_eq!(cfg.buffer.replay_duration_secs, 30);
         assert!(dir.join("config.toml.bad").exists());
         assert!(Config::load(&path).is_ok(), "defaults were written back");
+        assert!(Config::take_notice(&path).unwrap().contains("were reset"));
+        assert_eq!(Config::take_notice(&path), None, "told once");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn one_bad_value_costs_only_itself() {
+        let dir = std::env::temp_dir().join(format!("sc-cfg-one-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("config.toml");
+        let text = "[audio]\nmic-volume = 900\ndesktop-volume = 40\n\
+                    [buffer]\nreplay-duration-secs = 120\nram-cap-mb = 1\n\
+                    [capture]\ntarget-fps = \"fast\"\nshow-cursor = false\n\
+                    [general]\nsettings-version = 1\ntheme = \"ember\"\n\
+                    [hotkeys]\nsave = \"CTRL+G\"\n\
+                    [[hotkeys.extra]]\nkeys = \"F5\"\naction = \"dance\"\n\
+                    [[hotkeys.extra]]\nkeys = \"F6\"\naction = \"screenshot\"\n";
+        std::fs::write(&path, text).unwrap();
+        let cfg = Config::load_or_recover(&path);
+        assert_eq!((cfg.audio.desktop_volume, cfg.audio.mic_volume), (40, 100));
+        assert_eq!(cfg.buffer.replay_duration_secs, 120);
+        assert_eq!(
+            (cfg.capture.target_fps, cfg.capture.show_cursor),
+            (60, false)
+        );
+        assert_eq!(
+            (&cfg.general.theme[..], &cfg.hotkeys.save[..]),
+            ("ember", "CTRL+G")
+        );
+        assert_eq!(cfg.hotkeys.extra.len(), 1);
+        assert_eq!(cfg.hotkeys.extra[0].keys, "F6");
+        assert_eq!(Config::load(&path).unwrap(), cfg);
+        assert_eq!(
+            std::fs::read_to_string(dir.join("config.toml.bad")).unwrap(),
+            text
+        );
+        let notice = Config::take_notice(&path).unwrap();
+        assert!(
+            notice.contains("mic volume, target fps, extra, memory limit"),
+            "{notice}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_locked_file_is_waited_for_and_never_replaced() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let dir = std::env::temp_dir().join(format!("sc-cfg-lock-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let lock = |path: &Path| {
+            std::fs::OpenOptions::new()
+                .read(true)
+                .share_mode(0)
+                .open(path)
+                .unwrap()
+        };
+        let mut mine = Config::default();
+        mine.buffer.replay_duration_secs = 77;
+
+        let brief = dir.join("brief.toml");
+        mine.save(&brief).unwrap();
+        let held = lock(&brief);
+        let release = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(300));
+            drop(held);
+        });
+        let cfg = Config::load_or_recover(&brief);
+        assert_eq!(cfg.buffer.replay_duration_secs, 77);
+        release.join().unwrap();
+
+        let long = dir.join("long.toml");
+        mine.save(&long).unwrap();
+        let held = lock(&long);
+        let cfg = Config::load_or_recover(&long);
+        assert_eq!(cfg.buffer.replay_duration_secs, 30);
+        drop(held);
+        assert!(cfg.save(&long).is_err(), "the defaults must not be saved");
+        assert_eq!(Config::load(&long).unwrap().buffer.replay_duration_secs, 77);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

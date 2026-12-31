@@ -6,12 +6,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 static NEXT_ID: AtomicU64 = AtomicU64::new(1);
 
-fn socket_name() -> String {
-    std::env::var("SC_SOCKET").unwrap_or_else(|_| ipc::DEFAULT_SOCKET_NAME.to_string())
-}
-
 pub fn request(req: Request) -> Result<Response> {
-    let ns = socket_name().to_ns_name::<GenericNamespaced>()?;
+    let ns = ipc::socket_name().to_ns_name::<GenericNamespaced>()?;
     let stream = Stream::connect(ns).context("daemon not reachable")?;
     let mut writer = &stream;
     let mut reader = BufReader::new(&stream);

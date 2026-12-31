@@ -102,7 +102,9 @@ fn main() -> Result<()> {
         Command::TestNotification => (Request::TestNotification, false),
     };
 
-    let resp = client::request(req)?;
+    let resp = client::request(req).unwrap_or_else(|e| Response::Error {
+        message: format!("{e:#}"),
+    });
     match resp {
         Response::Status(s) if json => println!("{}", serde_json::to_string_pretty(&s)?),
         Response::Status(s) => print_status(&s),

@@ -41,7 +41,7 @@ pub fn media_info(path: &Path) -> Result<MediaInfo> {
     let v = ictx
         .streams()
         .best(ff::media::Type::Video)
-        .ok_or_else(|| Error::Ffmpeg("no video stream".into()))?;
+        .ok_or_else(|| Error::Ffmpeg("there is no video in that file".into()))?;
     let dec = ff::codec::context::Context::from_parameters(v.parameters())
         .map_err(err)?
         .decoder()
@@ -87,7 +87,7 @@ fn run_video(
         let s = ictx
             .streams()
             .best(ff::media::Type::Video)
-            .ok_or_else(|| Error::Ffmpeg("no video stream".into()))?;
+            .ok_or_else(|| Error::Ffmpeg("there is no video in that file".into()))?;
         let r = s.time_base();
         let tb = r.numerator() as f64 / r.denominator().max(1) as f64;
         let off = if s.start_time() > 0 {
@@ -116,15 +116,14 @@ fn run_video(
 
     let mut frame = ff::frame::Video::empty();
     let mut rgba = ff::frame::Video::empty();
-    let mut emit = |frame: &ff::frame::Video| -> Result<bool> {
-        let pts = frame
+    let time_of = |frame: &ff::frame::Video| {
+        frame
             .pts()
             .map(|p| p as f64 * tb - offset)
             .unwrap_or(start)
-            .max(0.0);
-        if pts + 0.001 < start {
-            return Ok(true);
-        }
+            .max(0.0)
+    };
+    let mut emit = |frame: &ff::frame::Video, pts: f64| -> Result<bool> {
         if scaler.is_none() {
             scaler = Some(
                 ff::software::scaling::Context::get(
@@ -162,6 +161,18 @@ fn run_video(
         ))
     };
 
+    let mut earlier = ff::frame::Video::empty();
+    let (mut sent, mut passed) = (false, false);
+    let mut take = |frame: &mut ff::frame::Video| -> Result<bool> {
+        let pts = time_of(frame);
+        if pts + 0.001 < start {
+            std::mem::swap(frame, &mut earlier);
+            passed = true;
+            return Ok(true);
+        }
+        sent = true;
+        emit(frame, pts)
+    };
     for (stream, packet) in ictx.packets() {
         if stop.load(Ordering::Relaxed) {
             return Ok(());
@@ -170,16 +181,20 @@ fn run_video(
             continue;
         }
         while decoder.receive_frame(&mut frame).is_ok() {
-            if !emit(&frame)? {
+            if !take(&mut frame)? {
                 return Ok(());
             }
         }
     }
     let _ = decoder.send_eof();
     while decoder.receive_frame(&mut frame).is_ok() {
-        if !emit(&frame)? {
+        if !take(&mut frame)? {
             return Ok(());
         }
+    }
+    // The last frame of a still scene is shown long after it was recorded.
+    if passed && !sent {
+        emit(&earlier, start)?;
     }
     Ok(())
 }
@@ -332,4 +347,31 @@ pub fn first_pts(path: &Path) -> Result<(Option<f64>, Option<f64>)> {
         }
     }
     Ok((v, a))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::sample::make_clip;
+
+    #[test]
+    fn seeking_past_the_last_frame_still_shows_it() {
+        let dir = std::env::temp_dir().join(format!("sc-player-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let clip = dir.join("clip.mp4");
+        if !make_clip(&clip, 2, 320, 180, false) {
+            return;
+        }
+        let frames = |start| -> Vec<VideoFrame> {
+            spawn_video(&clip, start, 320, Arc::new(AtomicBool::new(false)))
+                .iter()
+                .collect()
+        };
+        let last = frames(1.99);
+        assert_eq!(last.len(), 1);
+        assert_eq!((last[0].pts, last[0].width), (1.99, 320));
+        assert!(last[0].rgba[0] > 180, "{}", last[0].rgba[0]);
+        assert_eq!(frames(1.9).len(), 3);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
