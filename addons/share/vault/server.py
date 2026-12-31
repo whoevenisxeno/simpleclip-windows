@@ -35,7 +35,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, quote, urlsplit
 
-VERSION = "1.9.0"
+VERSION = "1.9.1"
 # The shape of the data on disk. Raise it when a change needs the database
 # altered, and add the step to MIGRATIONS.
 FORMAT = 1

@@ -14,7 +14,7 @@ use std::time::{Duration, Instant};
 
 const PREFIX: &str = "SCV1-";
 /// The vault server released with this version of the add-on.
-pub const SERVER_VERSION: &str = "1.9.0";
+pub const SERVER_VERSION: &str = "1.9.1";
 /// The first server that can update itself.
 const FIRST_SELF_UPDATING: (u32, u32, u32) = (1, 6, 0);
 /// Small enough to pass through proxies with request size limits.

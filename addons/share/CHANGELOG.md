@@ -1,10 +1,12 @@
 # Clip sharing changelog
 
-## Unreleased
+## 2.14.0 (2026-12-31)
 
 ### Changed
 - Joining someone new from your vault's "sharing now" list waits for you to confirm the safety code before anything is shared. People you already know reconnect as before.
 - The tunnel and the clip player wait for data instead of looking for it hundreds of times a second, so they use less processor.
+- Your vault key goes to the vault's home network address only after that machine has just proved it is your vault, also after your PC moved to another network.
+- "Always allow" is called the same everywhere, and more kinds of files that run code are marked.
 - Damaged settings or a damaged sharing key are kept next to the new file as `NAME.bad`, and the page says so. If the file can't be read for the moment, sharing doesn't start, instead of replacing it.
 
 ### Fixed
@@ -15,8 +17,22 @@
 - A file preview that failed to load is tried again when you open it again.
 - An encrypted PDF is no longer always called password protected. Many open without one.
 - Small grey text, coloured labels and file tiles can be read in every theme.
+- Sharing through your router keeps working after the PC sleeps, and the invite code follows when the PC gets another network address.
+- Turning sharing off no longer closes a router port that another PC on your network has taken. If the port is taken, the page says so.
+- A router rule without an end is made only when the router refuses a time limit, not when it is slow to answer.
+- Removing the add-on deletes its data even when the router doesn't answer.
+- Someone who knows your tunnel's address can no longer make SimpleClip hold large messages in memory before you let them in.
+- More invisible characters are removed from the names other people send.
 
-### Vault server
+## Vault server 1.9.1
+
+### Fixed
+- A sign-in made with a password could count as one made with the key for a moment after it ended, and so change settings.
+- Requests that a proxy could read differently are refused.
+- A broken mp4 no longer stops previews and clip lengths for everyone.
+- An error halfway through sending a clip ends the connection instead of adding text to the clip.
+- A settings file that can't be written, such as on a full disk, leaves nothing behind, and the server and an owner command can save at the same time.
+- The nightly update no longer writes through a link left in the vault's folder.
 - `new-key` also takes away the web page password and ends every sign-in. Before, someone with a leaked key could keep a way in through the web page.
 - The proof that a machine is your vault is given only on the home network, never through a tunnel or proxy, so another machine can't pass it on to get your key.
 - A piece of an upload that is sent again after a lost connection is recognised instead of refused.
