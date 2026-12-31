@@ -90,8 +90,8 @@ pub const THEMES: &[ThemeDef] = &[
             c(0x22, 0x30, 0x50),
             c(0x2a, 0x3a, 0x5c),
             c(0xea, 0xf0, 0xff),
-            c(0x93, 0xa0, 0xbf),
-            c(0x62, 0x70, 0x8f),
+            c(0xa9, 0xb4, 0xcf),
+            c(0x92, 0x9d, 0xb6),
             c(0x4c, 0x8d, 0xff),
         )),
     },
@@ -105,8 +105,8 @@ pub const THEMES: &[ThemeDef] = &[
             c(0x2e, 0x2e, 0x2e),
             c(0x34, 0x34, 0x34),
             c(0xf0, 0xf0, 0xf0),
-            c(0x9a, 0x9a, 0x9a),
-            c(0x6a, 0x6a, 0x6a),
+            c(0xb0, 0xb0, 0xb0),
+            c(0x99, 0x99, 0x99),
             c(0x26, 0xa6, 0x9a),
         )),
     },
@@ -120,8 +120,8 @@ pub const THEMES: &[ThemeDef] = &[
             c(0x3a, 0x2a, 0x24),
             c(0x4a, 0x35, 0x2d),
             c(0xfb, 0xf1, 0xec),
-            c(0xb3, 0x9a, 0x8f),
-            c(0x7d, 0x66, 0x5c),
+            c(0xc3, 0xad, 0xa3),
+            c(0xa9, 0x97, 0x8e),
             c(0xf2, 0x6a, 0x1f),
         )),
     },
@@ -135,8 +135,8 @@ pub const THEMES: &[ThemeDef] = &[
             c(0x24, 0x3a, 0x2f),
             c(0x2f, 0x4a, 0x3c),
             c(0xea, 0xf5, 0xee),
-            c(0x8f, 0xb0, 0x9b),
-            c(0x5f, 0x80, 0x70),
+            c(0xa5, 0xc1, 0xaf),
+            c(0x90, 0xa9, 0x9c),
             c(0x24, 0xa8, 0x62),
         )),
     },
@@ -150,8 +150,8 @@ pub const THEMES: &[ThemeDef] = &[
             c(0x2e, 0x25, 0x48),
             c(0x3b, 0x30, 0x59),
             c(0xf1, 0xec, 0xff),
-            c(0xa5, 0x97, 0xc9),
-            c(0x74, 0x68, 0x9a),
+            c(0xb1, 0xa5, 0xd2),
+            c(0x9a, 0x90, 0xb8),
             c(0x8b, 0x5c, 0xf6),
         )),
     },
@@ -165,8 +165,8 @@ pub const THEMES: &[ThemeDef] = &[
             c(0x3d, 0x26, 0x30),
             c(0x4f, 0x31, 0x3d),
             c(0xff, 0xee, 0xf3),
-            c(0xc2, 0x9a, 0xa8),
-            c(0x8a, 0x65, 0x73),
+            c(0xc8, 0xa2, 0xb0),
+            c(0xad, 0x8e, 0x99),
             c(0xe8, 0x45, 0x76),
         )),
     },
@@ -180,8 +180,8 @@ pub const THEMES: &[ThemeDef] = &[
             c(0x1e, 0x41, 0x4b),
             c(0x27, 0x52, 0x60),
             c(0xe6, 0xfa, 0xff),
-            c(0x8c, 0xb8, 0xc4),
-            c(0x5b, 0x87, 0x94),
+            c(0xa2, 0xc8, 0xd2),
+            c(0x8c, 0xaf, 0xb9),
             c(0x0b, 0x9c, 0xbd),
         )),
     },
@@ -200,8 +200,8 @@ pub const THEMES: &[ThemeDef] = &[
             c(0xf1, 0xe9, 0xdc),
             c(0xdd, 0xd1, 0xbf),
             c(0x2b, 0x25, 0x1d),
-            c(0x7a, 0x6e, 0x5e),
-            c(0xaa, 0x9e, 0x8d),
+            c(0x5a, 0x50, 0x43),
+            c(0x6b, 0x62, 0x55),
             c(0xd9, 0x73, 0x1a),
         )),
     },
@@ -215,8 +215,8 @@ pub const THEMES: &[ThemeDef] = &[
             c(0xe8, 0xf2, 0xec),
             c(0xcf, 0xe0, 0xd6),
             c(0x14, 0x26, 0x1c),
-            c(0x54, 0x70, 0x5f),
-            c(0x93, 0xab, 0x9d),
+            c(0x45, 0x5e, 0x4f),
+            c(0x5a, 0x6f, 0x63),
             c(0x1f, 0x9d, 0x5c),
         )),
     },
@@ -360,25 +360,19 @@ mod tests {
 
     #[test]
     fn text_stays_readable_on_every_theme() {
-        fn lum(c: Color32) -> f32 {
-            let f = |v: u8| {
-                let v = v as f32 / 255.0;
-                if v <= 0.03928 {
-                    v / 12.92
-                } else {
-                    ((v + 0.055) / 1.055).powf(2.4)
-                }
-            };
-            0.2126 * f(c.r()) + 0.7152 * f(c.g()) + 0.0722 * f(c.b())
-        }
+        let ratio = |a: Color32, b: Color32| {
+            sc_core::logo::contrast([a.r(), a.g(), a.b()], [b.r(), b.g(), b.b()])
+        };
         for t in THEMES {
-            let p = t.pal.unwrap_or(DARK);
-            let (a, b) = (lum(p.text), lum(p.bg));
-            let ratio = (a.max(b) + 0.05) / (a.min(b) + 0.05);
-            assert!(ratio > 7.0, "{} text contrast {ratio:.1}", t.name);
-            let (a, b) = (lum(p.text_2), lum(p.card));
-            let ratio = (a.max(b) + 0.05) / (a.min(b) + 0.05);
-            assert!(ratio > 3.0, "{} secondary text contrast {ratio:.1}", t.name);
+            for p in t.pal.map_or(vec![DARK, LIGHT], |p| vec![p]) {
+                for bg in [p.bg, p.sidebar, p.card, p.card_hi] {
+                    assert!(ratio(p.text, bg) > 7.0, "{} text", t.name);
+                    assert!(ratio(p.text_2, bg) > 4.5, "{} text_2", t.name);
+                    assert!(ratio(p.text_3, bg) > 4.5, "{} text_3", t.name);
+                }
+                let apart = ratio(p.text_2, p.text_3);
+                assert!(apart > 1.2, "{} greys look alike, {apart:.2}", t.name);
+            }
         }
     }
 }
