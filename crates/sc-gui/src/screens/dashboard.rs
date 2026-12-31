@@ -82,20 +82,11 @@ pub enum Standing {
 }
 
 pub fn standing(s: &StatusReport) -> Standing {
-    // shortcut: read by name because older services do not send it, use the
-    // field itself once StatusReport has one.
-    let problem = serde_json::to_value(s)
-        .ok()
-        .and_then(|v| Some(v.get("problem")?.as_str()?.to_string()));
-    standing_of(s.state, s.waiting, problem)
-}
-
-fn standing_of(state: CaptureState, waiting: bool, problem: Option<String>) -> Standing {
-    match state {
+    match s.state {
         CaptureState::Paused => Standing::Paused,
-        _ if problem.is_some() => Standing::NotRecording(problem),
+        _ if s.problem.is_some() => Standing::NotRecording(s.problem.clone()),
         CaptureState::Stopped => Standing::NotRecording(None),
-        CaptureState::Active if waiting => Standing::Waiting,
+        CaptureState::Active if s.waiting => Standing::Waiting,
         CaptureState::Active => Standing::Covered,
     }
 }
@@ -945,6 +936,20 @@ mod tests {
     fn home_only_says_covered_while_something_is_recorded() {
         use CaptureState::*;
         let why = || Some("no video arrives".to_string());
+        let standing_of = |state, waiting, problem| {
+            standing(&StatusReport {
+                state,
+                waiting,
+                problem,
+                recording: false,
+                buffer_secs: 30,
+                buffer_fill: 0.0,
+                monitor: None,
+                encoder: None,
+                drift_ms: 0.0,
+                daemon_version: String::new(),
+            })
+        };
         assert_eq!(standing_of(Active, false, None), Standing::Covered);
         assert_eq!(standing_of(Active, true, None), Standing::Waiting);
         assert_eq!(standing_of(Paused, false, why()), Standing::Paused);

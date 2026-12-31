@@ -3,7 +3,6 @@ use crate::daemon::Link;
 use crate::theme::{self, pal_ui};
 use crate::{config_io, widgets};
 use egui::{vec2, Align, Color32, FontId, Layout, RichText, Sense, Ui};
-use sc_core::capture::CaptureState;
 
 const STEPS: usize = 5;
 
@@ -269,17 +268,15 @@ fn shortcut(app: &mut ScApp, ui: &mut Ui) {
 }
 
 fn state_line(link: &Link) -> &'static str {
-    match link {
-        Link::Connected(s) if s.waiting => {
-            "SimpleClip starts recording by itself when you open a game."
-        }
-        Link::Connected(s) if s.state == CaptureState::Active => {
-            "SimpleClip is recording in the background."
-        }
-        Link::Connected(s) if s.state == CaptureState::Paused => {
-            "Recording is paused. Press Resume on Home when you want it back."
-        }
-        _ => "Recording hasn\u{2019}t started yet. Home shows when it does.",
+    use crate::screens::dashboard::{standing, Standing};
+    let Link::Connected(s) = link else {
+        return "Recording hasn\u{2019}t started yet. Home shows when it does.";
+    };
+    match standing(s) {
+        Standing::Covered => "SimpleClip is recording in the background.",
+        Standing::Waiting => "SimpleClip starts recording by itself when you open a game.",
+        Standing::Paused => "Recording is paused. Press Resume on Home when you want it back.",
+        Standing::NotRecording(_) => "SimpleClip isn\u{2019}t recording yet. Home says why.",
     }
 }
 
@@ -293,7 +290,7 @@ fn ready(app: &mut ScApp, ui: &mut Ui) {
             });
         });
         s.row(
-            "Open at login",
+            "Start with Windows",
             Some("So it is ready after a restart"),
             |ui| {
                 widgets::toggle(ui, &mut app.cfg.general.autostart);
@@ -411,6 +408,7 @@ mod frame_tests {
     fn the_last_page_only_claims_to_record_when_it_does() {
         let link = |state, waiting| {
             Link::Connected(sc_core::ipc::StatusReport {
+                problem: None,
                 state,
                 recording: false,
                 buffer_secs: 30,

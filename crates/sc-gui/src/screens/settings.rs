@@ -832,7 +832,7 @@ fn saving(app: &mut ScApp, ui: &mut Ui) {
             );
         });
         s.row(
-            "Trimmed clips",
+            "Edited clips",
             Some("Where trimmed copies are saved"),
             |ui| {
                 let set = app.cfg.save.trim_directory.clone();
@@ -1537,7 +1537,7 @@ fn events_dialog(ui: &mut Ui) -> Option<bool> {
 fn general(app: &mut ScApp, ui: &mut Ui) {
     section(ui, None, |s| {
         s.row(
-            "Open at login",
+            "Start with Windows",
             Some("Runs quietly in the background, so it is always ready to save"),
             |ui| {
                 widgets::toggle(ui, &mut app.cfg.general.autostart);
@@ -1841,7 +1841,7 @@ fn uninstall_section(app: &mut ScApp, ui: &mut Ui) {
         match uninstall_dialog(ui.ctx(), clips.len(), &mut leaving) {
             Some(true) => {
                 let moved = if leaving.wipe {
-                    bin_all(&clips, |p| trash::delete(p).is_ok())
+                    bin_all(&clips, crate::screens::gallery::delete)
                 } else {
                     Ok(())
                 };

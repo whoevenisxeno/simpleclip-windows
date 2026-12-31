@@ -395,18 +395,6 @@ impl Library {
         }
     }
 
-    /// A clip made from `from` starts with its note, bookmarks and game.
-    pub fn inherit(&mut self, from: &Path, to: &Path) {
-        let Some(old) = self.meta(from).cloned() else {
-            return;
-        };
-        let new = self.meta_mut(to);
-        new.note = old.note;
-        new.bookmarks = old.bookmarks;
-        new.game = new.game.take().or(old.game);
-        self.prune(to);
-    }
-
     /// Gives a copy made from a clip what you wrote on the clip. What the copy
     /// already has stays.
     pub fn inherit(&mut self, from: &Path, to: &Path) {
