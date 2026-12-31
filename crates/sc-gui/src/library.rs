@@ -281,10 +281,16 @@ impl Library {
         }
     }
 
-    pub fn rekey_if_missing(&mut self, old: &Path, new: &Path) {
-        if old != new {
-            self.rekey(old, new);
-        }
+    /// A clip made from `from` starts with its note, bookmarks and game.
+    pub fn inherit(&mut self, from: &Path, to: &Path) {
+        let Some(old) = self.meta(from).cloned() else {
+            return;
+        };
+        let new = self.meta_mut(to);
+        new.note = old.note;
+        new.bookmarks = old.bookmarks;
+        new.game = new.game.take().or(old.game);
+        self.prune(to);
     }
 
     pub fn forget(&mut self, path: &Path) {
@@ -394,6 +400,26 @@ pub fn create_folder(root: &Path, name: &str) -> Result<PathBuf, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_copy_starts_with_the_note_bookmarks_and_game() {
+        let mut lib = Library::default();
+        let (a, b, c) = (Path::new("a.mp4"), Path::new("b.mp4"), Path::new("c.mp4"));
+        lib.inherit(a, b);
+        assert!(lib.meta(b).is_none());
+        let id = lib.add_bookmark("Clutch", COLORS[0]);
+        lib.toggle_bookmark(a, id);
+        lib.set_note(a, "the 1v4");
+        lib.set_game_if_unset(a, "Apex");
+        lib.set_trimmed(a, true);
+        lib.inherit(a, b);
+        assert_eq!((lib.note(b), lib.game(b)), ("the 1v4", Some("Apex")));
+        assert_eq!(lib.bookmarks_of(b).len(), 1);
+        assert!(!lib.is_trimmed(b));
+        lib.set_game_if_unset(c, "Siege");
+        lib.inherit(a, c);
+        assert_eq!(lib.game(c), Some("Siege"));
+    }
 
     fn tmp(name: &str) -> PathBuf {
         let d = std::env::temp_dir().join(format!("sc-lib-test-{name}-{}", std::process::id()));

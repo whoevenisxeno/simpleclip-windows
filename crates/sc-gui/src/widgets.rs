@@ -634,6 +634,15 @@ pub fn quiet_button(ui: &mut Ui, glyph: Option<&str>, label: &str) -> Response {
     button(ui, Tone::Quiet, glyph, label)
 }
 
+/// A button that stays on: filled with the accent while it is.
+pub fn choice_button(ui: &mut Ui, on: bool, label: &str) -> Response {
+    let tone = if on { Tone::Primary } else { Tone::Quiet };
+    let resp = button(ui, tone, None, label);
+    let (enabled, name) = (ui.is_enabled(), named(ui, label));
+    resp.widget_info(|| WidgetInfo::selected(WidgetType::Checkbox, enabled, on, &name));
+    resp
+}
+
 fn funky_hue(u: f32) -> Color32 {
     let h = (0.78 + 0.32 * (0.5 + 0.5 * (u * std::f32::consts::TAU).sin())).fract();
     egui::ecolor::Hsva::new(h, 0.86, 0.84, 1.0).into()

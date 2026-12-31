@@ -280,7 +280,8 @@ pub(crate) fn modal(ctx: &egui::Context, id: &str, width: f32, add: impl FnOnce(
         .order(Order::Middle)
         .fixed_pos(screen.min)
         .show(ctx, |ui| {
-            let (rect, resp) = ui.allocate_exact_size(screen.size(), Sense::click());
+            let (rect, resp) =
+                ui.allocate_exact_size(screen.size(), widgets::pointer_only(Sense::click()));
             ui.painter().rect_filled(
                 rect,
                 0.0,
@@ -311,6 +312,31 @@ pub(crate) fn modal(ctx: &egui::Context, id: &str, width: f32, add: impl FnOnce(
     close
 }
 
+/// Asks before something is lost: true to go on, false to stay.
+pub(crate) fn confirm(
+    ctx: &egui::Context,
+    heading: &str,
+    body: &str,
+    go: &str,
+    stay: &str,
+) -> Option<bool> {
+    let mut answer = None;
+    let away = modal(ctx, "confirm", 420.0, |ui| {
+        title(ui, heading);
+        widgets::secondary(ui, body);
+        ui.add_space(14.0);
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            if widgets::primary_button(ui, None, stay).clicked() {
+                answer = Some(false);
+            }
+            if widgets::quiet_button(ui, None, go).clicked() {
+                answer = Some(true);
+            }
+        });
+    });
+    answer.or(away.then_some(false))
+}
+
 /// A panel down the right edge, so the clips stay in view beside it.
 fn drawer(ctx: &egui::Context, id: &str, width: f32, add: impl FnOnce(&mut Ui)) -> bool {
     let p = pal(ctx);
@@ -320,7 +346,8 @@ fn drawer(ctx: &egui::Context, id: &str, width: f32, add: impl FnOnce(&mut Ui)) 
         .order(Order::Middle)
         .fixed_pos(screen.min)
         .show(ctx, |ui| {
-            let (rect, resp) = ui.allocate_exact_size(screen.size(), Sense::click());
+            let (rect, resp) =
+                ui.allocate_exact_size(screen.size(), widgets::pointer_only(Sense::click()));
             ui.painter().rect_filled(
                 rect,
                 0.0,
@@ -680,6 +707,7 @@ fn rename_dialog(app: &mut ScApp, ctx: &egui::Context) {
 
 fn after_file_change(app: &mut ScApp, old: &std::path::Path, new: &std::path::Path) {
     app.library.rekey(old, new);
+    app.editor.renamed(old, new);
     if app.gallery.opened.as_deref() == Some(old) {
         app.gallery.opened = Some(new.to_path_buf());
     }

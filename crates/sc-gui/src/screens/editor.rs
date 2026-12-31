@@ -130,6 +130,9 @@ pub struct EditorState {
     toast: Option<(String, bool)>,
     view_start: f64,
     seen_pos: f64,
+    resume: f64,
+    saved: Option<Plan>,
+    closing: bool,
     peaks: Vec<f32>,
     peaks_rx: Option<Receiver<Vec<f32>>>,
     cap_tex: std::collections::HashMap<usize, (u64, egui::TextureHandle)>,
@@ -137,7 +140,40 @@ pub struct EditorState {
 
 impl EditorState {
     pub fn stop_player(&mut self) {
-        self.player = None;
+        if let Some(p) = self.player.take() {
+            self.resume = p.position();
+        }
+    }
+
+    pub fn renamed(&mut self, old: &Path, new: &Path) {
+        if self.path == old {
+            self.path = new.to_path_buf();
+        }
+    }
+
+    fn unsaved(&self) -> bool {
+        self.job.is_some()
+            || (self.duration > 0.0
+                && self.plan != Plan::whole(self.duration)
+                && self.saved.as_ref() != Some(&self.plan))
+    }
+
+    /// Shows `path`, with its edits still there if it was already open. False
+    /// when that would throw away an edit of another clip.
+    fn open(&mut self, path: &Path) -> bool {
+        if self.path != path {
+            if self.unsaved() {
+                return false;
+            }
+            self.load(path);
+        } else if self.player.is_none() && self.error.is_none() {
+            if path.exists() {
+                self.player = Some(Player::open_paused(path, self.resume));
+            } else {
+                self.error = Some("This clip isn\u{2019}t in its folder any more.".into());
+            }
+        }
+        true
     }
 
     pub fn demo(&mut self, name: &str) {
@@ -201,6 +237,9 @@ impl EditorState {
     }
 
     fn load(&mut self, path: &Path) {
+        if let Some(job) = &self.job {
+            job.progress.cancel();
+        }
         *self = Self {
             path: path.to_path_buf(),
             precise: true,
@@ -228,7 +267,12 @@ impl EditorState {
                 self.player = Some(player);
             }
             Ok(_) => self.error = Some("This clip has no length to edit.".into()),
-            Err(e) => self.error = Some(e.to_string()),
+            Err(_) => {
+                self.error = Some(
+                    "SimpleClip couldn\u{2019}t read this clip. It may be damaged, or still being saved."
+                        .into(),
+                )
+            }
         }
     }
 
@@ -340,15 +384,7 @@ impl EditorState {
             .as_ref()
             .map(Player::size)
             .unwrap_or((1920, 1080));
-        let stem = self
-            .path
-            .file_stem()
-            .and_then(|n| n.to_str())
-            .unwrap_or("clip")
-            .to_string();
-        let dst = self
-            .path
-            .with_file_name(format!("{stem} frame {at:.1}s.png"));
+        let dst = frame_path(&self.path, at);
         let result = sc_ffmpeg::frame_at(&self.path, at, w.max(16))
             .map_err(|e| e.to_string())
             .and_then(|(fw, fh, rgb)| {
@@ -524,6 +560,12 @@ fn kept_peak(st: &EditorState) -> f32 {
         .fold(0.0, f32::max)
 }
 
+/// Named to the millisecond, so the next frame along never replaces this one.
+fn frame_path(clip: &Path, at: f64) -> PathBuf {
+    let stem = clip.file_stem().and_then(|n| n.to_str()).unwrap_or("clip");
+    clip.with_file_name(format!("{stem} frame {at:.3}s.png"))
+}
+
 fn trim_num(v: f64) -> String {
     let s = format!("{v:.2}");
     s.trim_end_matches('0').trim_end_matches('.').to_string()
@@ -602,13 +644,60 @@ fn poll_strip(st: &mut EditorState, ctx: &egui::Context) {
     }
 }
 
+fn ask_to_leave(ctx: &egui::Context, clip: &Path) -> Option<bool> {
+    let name = clip.file_stem().and_then(|n| n.to_str()).unwrap_or("clip");
+    crate::screens::sheet::confirm(
+        ctx,
+        "Leave without saving?",
+        &format!("Your changes to {name} will be lost."),
+        "Leave",
+        "Keep editing",
+    )
+}
+
+/// Keeps the window open while there is an edit to ask about. An update or
+/// uninstall that closes the app has already been agreed to.
+pub fn hold_close(app: &mut ScApp, ctx: &egui::Context) -> bool {
+    if app.updater.open || !app.editor.unsaved() {
+        return false;
+    }
+    app.editor.closing = true;
+    ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+    true
+}
+
+pub fn ask_before_closing(app: &mut ScApp, ctx: &egui::Context) {
+    if !app.editor.closing {
+        return;
+    }
+    match ask_to_leave(ctx, &app.editor.path) {
+        Some(true) => {
+            app.editor = EditorState::default();
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+        }
+        Some(false) => {
+            app.editor.closing = false;
+            app.goto(Screen::Edit(app.editor.path.clone()));
+        }
+        None => {}
+    }
+}
+
 pub fn view(app: &mut ScApp, ui: &mut Ui, path: &Path) {
     let p = pal_ui(ui);
-    if app.editor.path != path {
-        app.editor.load(path);
-    }
     let ctx = ui.ctx().clone();
     poll_job(app, &ctx);
+    if app.screen != Screen::Edit(path.to_path_buf()) {
+        return;
+    }
+    if !app.editor.open(path) {
+        match ask_to_leave(&ctx, &app.editor.path) {
+            Some(true) => app.editor.load(path),
+            Some(false) => app.goto(Screen::Edit(app.editor.path.clone())),
+            None => {}
+        }
+        return;
+    }
     poll_strip(&mut app.editor, &ctx);
     poll_peaks(&mut app.editor, &ctx);
 
@@ -658,7 +747,7 @@ pub fn view(app: &mut ScApp, ui: &mut Ui, path: &Path) {
         widgets::notice(ui, p.red, &err);
         ui.add_space(8.0);
         if widgets::quiet_button(ui, Some(icon::REFRESH), "Try again").clicked() {
-            app.editor.path = PathBuf::new();
+            app.editor = EditorState::default();
         }
         return;
     }
@@ -1159,7 +1248,7 @@ impl EditorState {
         let base = ui.interact(
             Rect::from_min_max(outer.min, outer.max),
             ui.id().with("timeline"),
-            Sense::click_and_drag(),
+            widgets::pointer_only(Sense::click_and_drag()),
         );
         let mut seek = None;
         let throttled = self.last_seek.is_none_or(|t| t.elapsed() >= SEEK_EVERY);
@@ -1199,7 +1288,11 @@ impl EditorState {
                 continue;
             }
             let hit = Rect::from_center_size(pos2(x, track.center().y), vec2(18.0, TRACK + 8.0));
-            let resp = ui.interact(hit, ui.id().with(("edge", sel, is_start)), Sense::drag());
+            let resp = ui.interact(
+                hit,
+                ui.id().with(("edge", sel, is_start)),
+                widgets::pointer_only(Sense::drag()),
+            );
             if resp.dragged() {
                 if let Some(pt) = resp.interact_pointer_pos() {
                     self.plan
@@ -1234,7 +1327,7 @@ impl EditorState {
                 pos2(x_of(seg.end), track.bottom()),
             );
             let stroke = if i == sel {
-                Stroke::new(2.5_f32, Color32::WHITE)
+                Stroke::new(2.5_f32, p.accent)
             } else {
                 Stroke::new(1.5_f32, Color32::from_white_alpha(120))
             };
@@ -1267,11 +1360,11 @@ impl EditorState {
                     Rounding::same(4.0),
                     Color32::from_black_alpha(60),
                 );
-                painter.rect_filled(bar, Rounding::same(4.0), Color32::WHITE);
+                painter.rect_filled(bar, Rounding::same(4.0), p.accent);
                 painter.rect_filled(
                     Rect::from_center_size(bar.center(), vec2(2.0, 18.0)),
                     Rounding::same(1.0),
-                    Color32::from_rgb(0xc7, 0xc7, 0xcc),
+                    theme::on_accent(&p),
                 );
             }
         }
@@ -1602,20 +1695,10 @@ fn rotate_tool(st: &mut EditorState, ui: &mut Ui) {
         );
         s.row("Flip", Some("Mirrors the picture."), |ui| {
             ui.spacing_mut().item_spacing.x = 8.0;
-            let v = if st.plan.flip_v {
-                "Upside down: on"
-            } else {
-                "Upside down"
-            };
-            if widgets::quiet_button(ui, None, v).clicked() {
+            if widgets::choice_button(ui, st.plan.flip_v, "Upside down").clicked() {
                 st.plan.flip_v = !st.plan.flip_v;
             }
-            let h = if st.plan.flip_h {
-                "Sideways: on"
-            } else {
-                "Sideways"
-            };
-            if widgets::quiet_button(ui, None, h).clicked() {
+            if widgets::choice_button(ui, st.plan.flip_h, "Sideways").clicked() {
                 st.plan.flip_h = !st.plan.flip_h;
             }
         });
@@ -1710,7 +1793,11 @@ fn caption_layer(st: &mut EditorState, ui: &mut Ui, rect: Rect) {
             },
         );
         if editing {
-            let resp = ui.interact(shown, ui.id().with(("caption", i)), Sense::click_and_drag());
+            let resp = ui.interact(
+                shown,
+                ui.id().with(("caption", i)),
+                widgets::pointer_only(Sense::click_and_drag()),
+            );
             if selected {
                 painter.rect_stroke(
                     shown.expand(2.0),
@@ -2006,7 +2093,11 @@ fn crop_overlay(ui: &mut Ui, st: &mut EditorState, rect: Rect) {
     let ratio = st.shape.and_then(Shape::ratio);
     let locked = ratio.map(|r| r * fh / fw);
 
-    let body = ui.interact(area.shrink(10.0), ui.id().with("crop-body"), Sense::drag());
+    let body = ui.interact(
+        area.shrink(10.0),
+        ui.id().with("crop-body"),
+        widgets::pointer_only(Sense::drag()),
+    );
     if body.dragged() {
         let d = body.drag_delta();
         let mut c = crop;
@@ -2049,7 +2140,11 @@ fn crop_overlay(ui: &mut Ui, st: &mut EditorState, rect: Rect) {
             Grip::Right => area.right_center(),
         };
         let hit = Rect::from_center_size(at, vec2(22.0, 22.0));
-        let resp = ui.interact(hit, ui.id().with(("crop-grip", grip as u8)), Sense::drag());
+        let resp = ui.interact(
+            hit,
+            ui.id().with(("crop-grip", grip as u8)),
+            widgets::pointer_only(Sense::drag()),
+        );
         if resp.dragged() {
             if let Some(pt) = resp.interact_pointer_pos() {
                 let nx = ((pt.x - rect.left()) / rect.width()) as f64;
@@ -2432,7 +2527,10 @@ fn poll_job(app: &mut ScApp, ctx: &egui::Context) {
             if message.contains(sc_ffmpeg::CANCELLED) {
                 app.editor.save_open = false;
             } else {
-                app.toast(message, ToastKind::Warn);
+                app.toast(
+                    format!("Couldn\u{2019}t save the edit: {message}"),
+                    ToastKind::Warn,
+                );
             }
         }
         Err(TryRecvError::Empty) => ctx.request_repaint_after(Duration::from_millis(100)),
@@ -2440,73 +2538,76 @@ fn poll_job(app: &mut ScApp, ctx: &egui::Context) {
     }
 }
 
+/// Moves the original to the Recycle Bin and puts the edit in its place. None
+/// when the original is held by something: both files are then left as they are.
+fn swap(original: &Path, edited: &Path, bin: impl Fn(&Path) -> bool) -> Option<PathBuf> {
+    for tries in 0..8 {
+        if tries > 0 {
+            std::thread::sleep(Duration::from_millis(150));
+        }
+        if bin(original) {
+            return Some(match std::fs::rename(edited, original) {
+                Ok(()) => original.to_path_buf(),
+                Err(_) => edited.to_path_buf(),
+            });
+        }
+    }
+    None
+}
+
 fn finish(app: &mut ScApp, original: &Path, done: Done, replace: bool) {
-    let Done {
-        path: new_path,
-        secs,
-    } = done;
+    let Done { path: edited, secs } = done;
     app.editor.save_open = false;
     // An edit keeps the bitrate of its source, so it stays compressed.
     let compressed = app.library.is_compressed(original);
-    if !replace {
-        app.library.set_trimmed(&new_path, true);
-        if compressed {
-            app.library.set_compressed(&new_path, true);
-        }
-        if app.cfg.general.share_prompt {
-            app.share = Some(crate::screens::share::ShareState::edited(
-                new_path.clone(),
-                compressed,
-            ));
-        }
-        app.editor.result = Some(new_path);
-        app.gallery.rescan();
-        app.toast(format!("Saved a {secs:.1} s clip"), ToastKind::Ok);
-        return;
-    }
-
-    app.editor.stop_player();
-    let mut moved = false;
-    for _ in 0..8 {
-        if crate::screens::gallery::delete(original) {
-            moved = true;
-            break;
-        }
-        std::thread::sleep(Duration::from_millis(150));
-    }
-    if !moved {
-        let _ = std::fs::remove_file(&new_path);
-        app.toast(
-            "Couldn’t move the original to the Recycle Bin, so nothing was changed",
-            ToastKind::Error,
-        );
-        app.editor.path = PathBuf::new();
-        return;
-    }
-    let final_path = match std::fs::rename(&new_path, original) {
-        Ok(()) => original.to_path_buf(),
-        Err(_) => new_path,
+    let swapped = if replace {
+        app.editor.stop_player();
+        swap(original, &edited, |p| trash::delete(p).is_ok())
+    } else {
+        None
     };
-    app.library.rekey_if_missing(original, &final_path);
-    app.library.set_trimmed(&final_path, true);
+    let path = swapped.clone().unwrap_or(edited);
+    let name = path.file_name().unwrap_or_default().to_string_lossy();
+    let (text, kind) = match (replace, &swapped) {
+        (true, None) => (
+            format!(
+                "Couldn\u{2019}t move the original to the Recycle Bin, so your edit is saved beside it as {name}"
+            ),
+            ToastKind::Warn,
+        ),
+        (true, _) => (
+            format!("Saved a {secs:.1} s clip. The original is in the Recycle Bin"),
+            ToastKind::Ok,
+        ),
+        _ => (format!("Saved a {secs:.1} s clip"), ToastKind::Ok),
+    };
+    app.toast(text, kind);
+    if path != original {
+        app.library.inherit(original, &path);
+    }
+    app.library.set_trimmed(&path, true);
     if compressed {
-        app.library.set_compressed(&final_path, true);
+        app.library.set_compressed(&path, true);
     }
     if app.cfg.general.share_prompt {
         app.share = Some(crate::screens::share::ShareState::edited(
-            final_path.clone(),
+            path.clone(),
             compressed,
         ));
     }
-    app.thumbs.forget(original);
-    app.thumbs.forget(&final_path);
+    app.thumbs.forget(&path);
     app.gallery.rescan();
-    app.editor.path = PathBuf::new();
-    app.toast(
-        format!("Saved a {secs:.1} s clip. The original is in the Recycle Bin"),
-        ToastKind::Ok,
-    );
-    app.goto(Screen::Gallery);
+    if swapped.is_some() {
+        if path != original {
+            app.library.forget(original);
+        }
+        app.thumbs.forget(original);
+        app.editor = EditorState::default();
+        app.goto(Screen::Gallery);
+    } else {
+        app.editor.saved = Some(app.editor.plan.clone());
+        app.editor.result = Some(path);
+    }
 }
 
 #[cfg(test)]
@@ -3242,10 +3343,9 @@ mod tests {
 
         h.click_text("Sideways", &mut |ui| tools(&mut st, ui));
         assert!(st.plan.flip_h && !st.plan.flip_v);
-        assert!(h.has("Sideways: on"));
         h.click_text("Upside down", &mut |ui| tools(&mut st, ui));
         assert!(st.plan.flip_v);
-        h.click_text("Sideways: on", &mut |ui| tools(&mut st, ui));
+        h.click_text("Sideways", &mut |ui| tools(&mut st, ui));
         assert!(!st.plan.flip_h);
         assert_eq!(st.view().turn, 270);
         assert!(st.view().flip_v);
@@ -3470,6 +3570,56 @@ mod tests {
         st.load(&path);
         assert!(st.error.is_some());
         assert!(st.player.is_none() || st.error.is_some());
+    }
+
+    #[test]
+    fn a_clip_opened_again_keeps_its_edits_and_shows_its_picture() {
+        let Some(mut st) = loaded("again", 6) else {
+            return;
+        };
+        let path = st.path.clone();
+        st.plan.volume = 0.5;
+        st.seek(2.0);
+        st.stop_player();
+        assert!(st.open(&path));
+        assert_eq!(st.plan.volume, 0.5);
+        assert!(st.player.is_some());
+        assert!((st.position() - 2.0).abs() < 0.05, "{}", st.position());
+
+        let other = path.with_file_name("other.mp4");
+        std::fs::copy(&path, &other).unwrap();
+        assert!(!st.open(&other), "an edit is not dropped without asking");
+        assert_eq!((&st.path, st.plan.volume), (&path, 0.5));
+        st.saved = Some(st.plan.clone());
+        assert!(st.open(&other), "a saved one can go");
+        assert_eq!(st.plan, Plan::whole(st.duration));
+        assert!(st.open(&path), "so can one that was never changed");
+    }
+
+    #[test]
+    fn frames_next_to_each_other_get_their_own_files() {
+        let clip = Path::new("C:/clips/apex.mp4");
+        let one = frame_path(clip, 4.0);
+        assert_eq!(one.file_name().unwrap(), "apex frame 4.000s.png");
+        assert_ne!(one, frame_path(clip, 4.0 + 1.0 / 144.0));
+    }
+
+    #[test]
+    fn an_original_that_cannot_be_moved_does_not_cost_the_edit() {
+        let dir = std::env::temp_dir().join("sc-editor-swap");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let (old, new) = (dir.join("clip.mp4"), dir.join("clip-trim.mp4"));
+        std::fs::write(&old, b"old").unwrap();
+        std::fs::write(&new, b"new").unwrap();
+        assert_eq!(swap(&old, &new, |_| false), None);
+        assert_eq!(std::fs::read(&old).unwrap(), b"old");
+        assert_eq!(std::fs::read(&new).unwrap(), b"new");
+        let bin = |p: &Path| std::fs::remove_file(p).is_ok();
+        assert_eq!(swap(&old, &new, bin), Some(old.clone()));
+        assert_eq!(std::fs::read(&old).unwrap(), b"new");
+        assert!(!new.exists());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
