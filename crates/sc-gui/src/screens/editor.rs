@@ -980,7 +980,26 @@ fn transport(st: &mut EditorState, ui: &mut Ui) -> Option<&'static str> {
     let playing = st.player.as_ref().is_some_and(Player::is_playing);
     let can_delete = st.plan.segments.len() > 1;
     let busy = st.job.is_some();
+    let zoomed = st.zoom > 1.01;
+    let right = egui::Layout::right_to_left(egui::Align::Center);
+    let mut more = |ui: &mut Ui| {
+        frame_png = widgets::quiet_button(ui, None, "Save frame")
+            .on_hover_text("Save the picture at the playhead as a PNG")
+            .clicked();
+        if zoomed {
+            fit = widgets::quiet_button(ui, None, "Fit")
+                .on_hover_text("Show the whole clip")
+                .clicked();
+        }
+        until_here = widgets::quiet_button(ui, None, "End here")
+            .on_hover_text("Drop everything after the playhead ( ] )")
+            .clicked();
+        from_here = widgets::quiet_button(ui, None, "Start here")
+            .on_hover_text("Drop everything before the playhead ( [ )")
+            .clicked();
+    };
     widgets::card(ui, |ui| {
+        let one_row = ui.available_width() >= 740.0;
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 10.0;
             let (g, tip) = if playing {
@@ -994,30 +1013,25 @@ fn transport(st: &mut EditorState, ui: &mut Ui) -> Option<&'static str> {
                     .size(13.0)
                     .color(p.text_2),
             );
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            ui.with_layout(right, |ui| {
                 ui.add_enabled_ui(!busy, |ui| {
                     ui.add_enabled_ui(can_delete, |ui| {
                         delete =
                             widgets::quiet_button(ui, Some(icon::DELETE), "Delete piece").clicked();
                     });
                     split = widgets::quiet_button(ui, Some(icon::CUT), "Split here").clicked();
-                    frame_png = widgets::quiet_button(ui, None, "Save frame")
-                        .on_hover_text("Save the picture at the playhead as a PNG")
-                        .clicked();
-                    if st.zoom > 1.01 {
-                        fit = widgets::quiet_button(ui, None, "Fit")
-                            .on_hover_text("Show the whole clip")
-                            .clicked();
+                    if one_row {
+                        more(ui);
                     }
-                    until_here = widgets::quiet_button(ui, None, "End here")
-                        .on_hover_text("Drop everything after the playhead ( ] )")
-                        .clicked();
-                    from_here = widgets::quiet_button(ui, None, "Start here")
-                        .on_hover_text("Drop everything before the playhead ( [ )")
-                        .clicked();
                 });
             });
         });
+        if !one_row {
+            ui.allocate_ui_with_layout(vec2(ui.available_width(), 36.0), right, |ui| {
+                ui.spacing_mut().item_spacing.x = 10.0;
+                ui.add_enabled_ui(!busy, more);
+            });
+        }
         ui.add_space(6.0);
         if let Some(t) = st.timeline(ui, pos) {
             st.seek(t);
@@ -1909,7 +1923,15 @@ fn text_tool(st: &mut EditorState, ui: &mut Ui) {
             |ui| {
                 remove = widgets::quiet_button(ui, Some(icon::DELETE), "Remove").clicked();
                 add = widgets::quiet_button(ui, None, "Add").clicked();
-                if st.plan.captions.len() > 1 {
+                if labels.len() > 3 {
+                    egui::ComboBox::from_id_salt("caption-pick")
+                        .selected_text(&labels[sel])
+                        .show_ui(ui, |ui| {
+                            for (i, l) in labels.iter().enumerate() {
+                                picked |= ui.selectable_value(&mut pick, i, l).changed();
+                            }
+                        });
+                } else if labels.len() > 1 {
                     let opts: Vec<(usize, &str)> = labels
                         .iter()
                         .enumerate()
@@ -3344,6 +3366,56 @@ mod tests {
         assert!(!st.plan.flip_h);
         assert_eq!(st.view().turn, 270);
         assert!(st.view().flip_v);
+    }
+
+    /// What the editor has across in a window 900 wide, beside the sidebar.
+    const NARROW: f32 = 664.0;
+
+    #[test]
+    fn nothing_overlaps_or_runs_off_in_a_small_window() {
+        let mut st = bare(125.0);
+        st.has_audio = true;
+        st.zoom = 2.0;
+        st.plan.split(60.0);
+        st.plan.crop = Some(square());
+        for i in 0..3 {
+            let mut c = Caption::new(0.0, 125.0);
+            c.text = format!("A longer line {i}");
+            st.plan.captions.push(c);
+        }
+        st.peaks = vec![0.5; 100];
+        let mut h = Harness::new().sized(NARROW, 900.0);
+        for tab in [
+            "Bar", "Speed", "Sound", "Text", "Fades", "Crop", "Rotate", "Text",
+        ] {
+            if tab == "Rotate" {
+                st.plan.captions.extend(st.plan.captions.clone());
+            }
+            if tab != "Bar" {
+                choose_tool(&mut h, &mut st, tab);
+            }
+            for _ in 0..3 {
+                h.frame(Vec::new(), Modifiers::NONE, &mut |ui| {
+                    if tab == "Bar" {
+                        transport(&mut st, ui);
+                    } else {
+                        tools(&mut st, ui);
+                    }
+                });
+            }
+            for (i, (text, a)) in h.texts.iter().enumerate() {
+                assert!(
+                    a.left() >= 0.0 && a.right() <= NARROW,
+                    "{tab}: \u{201C}{text}\u{201D} runs off at {a:?}"
+                );
+                for (other, b) in &h.texts[i + 1..] {
+                    assert!(
+                        !a.shrink(1.0).intersects(b.shrink(1.0)),
+                        "{tab}: {text} is on top of {other}"
+                    );
+                }
+            }
+        }
     }
 
     #[test]
