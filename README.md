@@ -151,6 +151,9 @@ until you choose it, each download is checked against its checksum, and they upd
   </tr>
 </table>
 
+Transcripts, which writes down what is said in your clips on your own PC, is not in that list: it is
+only here as source, and you [build it yourself](addons/transcribe/README.md) with a speech model you download.
+
 You can write your own: see [docs/ADDONS.md](docs/ADDONS.md).
 
 ## Install
