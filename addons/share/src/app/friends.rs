@@ -174,7 +174,7 @@ fn connected(app: &mut App, ui: &mut egui::Ui, ctx: &egui::Context) {
                         let key = safe::hex(&peer.key);
                         let mut always = app.settings.friends.iter().any(|f| f.key == key);
                         if ui
-                            .checkbox(&mut always, "Always let them in")
+                            .checkbox(&mut always, "Always allow")
                             .on_hover_text(notice::ALWAYS)
                             .changed()
                         {

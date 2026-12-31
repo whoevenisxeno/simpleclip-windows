@@ -152,6 +152,8 @@ class Service:
 def copy_whole(source, to):
     """Under a passing name first, so `to` is a whole copy or not there at all."""
     temp = to.with_name(f".{to.name}.copying")
+    # The vault can write in its own folder, so this could be a link leading out.
+    temp.unlink(missing_ok=True)
     try:
         shutil.copy2(source, temp)
         os.replace(temp, to)

@@ -379,7 +379,7 @@ pub fn show(app: &mut App, ui: &mut egui::Ui, ctx: &egui::Context) {
                 }
             });
         }
-        if people(s, &mut app.settings.friends, "Always let in", "Remove") {
+        if people(s, &mut app.settings.friends, "Always allow list", "Remove") {
             app.store();
         }
         if people(s, &mut app.settings.blocked, "Blocked", "Unblock") {

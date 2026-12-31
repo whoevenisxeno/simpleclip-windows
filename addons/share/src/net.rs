@@ -1,13 +1,18 @@
 //! Finding this PC's addresses and, only when the user asks, opening a port
 //! on the home router with UPnP. No outside service is contacted.
 
-use igd_next::{search_gateway, PortMappingProtocol, SearchOptions};
+use igd_next::{
+    search_gateway, AddPortError, Gateway, PortMappingProtocol, RemovePortError, RequestError,
+    SearchOptions,
+};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, ToSocketAddrs, UdpSocket};
 use std::time::Duration;
 
 /// How long the router keeps the port if we never get to close it.
 pub const LEASE_SECS: u32 = 2 * 3600;
 const LABEL: &str = "SimpleClip sharing";
+/// How many of the router's rules to look through for ours.
+const MAX_RULES: u32 = 64;
 
 /// Shared address space used by carriers and by Tailscale.
 pub fn is_carrier_nat(ip: Ipv4Addr) -> bool {
@@ -107,18 +112,29 @@ pub fn open_router(port: u16) -> Result<RouterPort, String> {
         Ok(IpAddr::V4(ip)) => ip,
         _ => return Err("the router did not say what your outside address is".into()),
     };
-    let add = |lease| gateway.add_port(PortMappingProtocol::TCP, port, me, lease, LABEL);
-    let permanent = match add(LEASE_SECS) {
-        Ok(()) => false,
-        Err(_) => {
-            add(0).map_err(|e| format!("the router refused to open the port: {e}"))?;
-            true
-        }
-    };
+    let permanent = add_rule(&gateway, port, me)?;
     Ok(RouterPort {
         external,
         permanent,
     })
+}
+
+/// True when the router only takes rules without an end. That is tried only
+/// if it turned the time limit down, not after a line that went dead.
+fn add_rule(gateway: &Gateway, port: u16, me: SocketAddr) -> Result<bool, String> {
+    let add = |lease| gateway.add_port(PortMappingProtocol::TCP, port, me, lease, LABEL);
+    let refused = |e| format!("the router refused to open the port: {e}");
+    match add(LEASE_SECS) {
+        Ok(()) => Ok(false),
+        Err(AddPortError::PortInUse) => Err(format!(
+            "another device on your network already uses port {port} there. Pick another port in Setup"
+        )),
+        Err(
+            AddPortError::OnlyPermanentLeasesSupported
+            | AddPortError::RequestError(RequestError::ErrorCode(..)),
+        ) => add(0).map(|()| true).map_err(refused),
+        Err(e) => Err(refused(e)),
+    }
 }
 
 /// Asks the router for the outside address without opening anything.
@@ -134,9 +150,25 @@ pub fn check_router() -> Result<Ipv4Addr, String> {
 
 pub fn close_router(port: u16) -> Result<(), String> {
     let gateway = search_gateway(options()).map_err(|e| e.to_string())?;
-    gateway
-        .remove_port(PortMappingProtocol::TCP, port)
-        .map_err(|e| e.to_string())
+    remove_rule(&gateway, port)
+}
+
+/// Leaves the rule alone if it leads to another computer, which may have taken
+/// the port since. Not every router can list its rules.
+fn remove_rule(gateway: &Gateway, port: u16) -> Result<(), String> {
+    let rule = (0..MAX_RULES)
+        .map_while(|i| gateway.get_generic_port_mapping_entry(i).ok())
+        .find(|r| r.external_port == port && r.protocol == PortMappingProtocol::TCP);
+    let other = rule
+        .and_then(|r| r.internal_client.parse::<Ipv4Addr>().ok())
+        .is_some_and(|to| !local_addresses().iter().any(|(_, ip)| *ip == to));
+    if other {
+        return Ok(());
+    }
+    match gateway.remove_port(PortMappingProtocol::TCP, port) {
+        Ok(()) | Err(RemovePortError::NoSuchPortMapping) => Ok(()),
+        Err(e) => Err(e.to_string()),
+    }
 }
 
 /// Whether Windows counts a network we are on as Public, such as in a cafe.
@@ -185,6 +217,105 @@ mod tests {
     fn asking_windows_about_the_network_does_not_fail() {
         // The answer depends on where this runs; asking twice must agree.
         assert_eq!(on_public_network(), on_public_network());
+    }
+
+    /// A router on this PC that answers with `reply(action)`: the inside of a
+    /// good answer, or an error code. Also says what it was asked.
+    fn router(
+        reply: impl Fn(&str) -> Result<String, u16> + Send + 'static,
+    ) -> (Gateway, std::sync::mpsc::Receiver<String>) {
+        use std::io::{BufRead, BufReader, Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let gateway = Gateway {
+            addr: listener.local_addr().unwrap(),
+            root_url: "/".into(),
+            control_url: "/control".into(),
+            control_schema_url: "/schema".into(),
+            control_schema: ["AddPortMapping", "DeletePortMapping"]
+                .map(|a| (a.to_string(), Vec::new()))
+                .into(),
+        };
+        let (asked, heard) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            for mut socket in listener.incoming().flatten() {
+                let mut reader = BufReader::new(socket.try_clone().unwrap());
+                let (mut action, mut length, mut line) = (String::new(), 0, String::new());
+                while reader.read_line(&mut line).unwrap_or(0) > 2 {
+                    let (name, value) = line.split_once(':').unwrap_or_default();
+                    match name.to_ascii_lowercase().as_str() {
+                        "soapaction" => {
+                            action = value
+                                .rsplit('#')
+                                .next()
+                                .unwrap()
+                                .trim_matches(['"', '\r', '\n'])
+                                .into();
+                        }
+                        "content-length" => length = value.trim().parse().unwrap(),
+                        _ => {}
+                    }
+                    line.clear();
+                }
+                reader.read_exact(&mut vec![0; length]).unwrap();
+                let body = match reply(&action) {
+                    Ok(inside) => format!("<{action}Response>{inside}</{action}Response>"),
+                    Err(code) => format!(
+                        "<Fault><detail><UPnPError><errorCode>{code}</errorCode>\
+                         <errorDescription>no</errorDescription></UPnPError></detail></Fault>"
+                    ),
+                };
+                let _ = asked.send(action);
+                let text = format!("<Envelope><Body>{body}</Body></Envelope>");
+                let _ = write!(
+                    socket,
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{text}",
+                    text.len()
+                );
+            }
+        });
+        (gateway, heard)
+    }
+
+    #[test]
+    fn a_router_rule_is_only_made_permanent_when_the_time_limit_is_refused() {
+        let me = "192.168.1.5:47813".parse().unwrap();
+        let tries = |code: u16| {
+            let (gateway, heard) = router(move |_| Err(code));
+            let got = add_rule(&gateway, 47813, me);
+            (got, heard.try_iter().count())
+        };
+        assert_eq!(tries(725).1, 2);
+        let (got, asked) = tries(718);
+        assert!(got.unwrap_err().contains("Pick another port"));
+        assert_eq!(asked, 1);
+    }
+
+    #[test]
+    fn a_rule_that_leads_to_another_computer_is_left_alone() {
+        let removed = |to: Option<String>, delete: Result<String, u16>| {
+            let (gateway, heard) = router(move |action| match (action, &to) {
+                ("DeletePortMapping", _) => delete.clone(),
+                (_, Some(to)) => Ok(format!(
+                    "<NewRemoteHost/><NewExternalPort>47813</NewExternalPort>\
+                     <NewProtocol>TCP</NewProtocol><NewInternalPort>47813</NewInternalPort>\
+                     <NewInternalClient>{to}</NewInternalClient><NewEnabled>1</NewEnabled>\
+                     <NewPortMappingDescription>x</NewPortMappingDescription>\
+                     <NewLeaseDuration>9</NewLeaseDuration>"
+                )),
+                (_, None) => Err(713),
+            });
+            let got = remove_rule(&gateway, 47813);
+            (got, heard.try_iter().any(|a| a == "DeletePortMapping"))
+        };
+        let fine = || Ok(String::new());
+        assert_eq!(removed(Some("203.0.113.7".into()), fine()), (Ok(()), false));
+        if let Some((_, mine)) = local_addresses().first() {
+            assert_eq!(removed(Some(mine.to_string()), fine()), (Ok(()), true));
+        }
+        // Routers that can't list their rules, and rules that are gone.
+        assert_eq!(removed(None, fine()), (Ok(()), true));
+        assert_eq!(removed(None, Err(714)), (Ok(()), true));
+        assert!(removed(None, Err(501)).0.is_err());
     }
 
     #[test]

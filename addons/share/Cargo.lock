@@ -2625,7 +2625,7 @@ dependencies = [
 
 [[package]]
 name = "sc-share"
-version = "2.13.0"
+version = "2.14.0"
 dependencies = [
  "base64",
  "clipboard-win",

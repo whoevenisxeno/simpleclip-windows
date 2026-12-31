@@ -14,7 +14,7 @@ use std::time::{Duration, Instant};
 
 const PREFIX: &str = "SCV1-";
 /// The vault server released with this version of the add-on.
-pub const SERVER_VERSION: &str = "1.9.0";
+pub const SERVER_VERSION: &str = "1.9.1";
 /// The first server that can update itself.
 const FIRST_SELF_UPDATING: (u32, u32, u32) = (1, 6, 0);
 /// Small enough to pass through proxies with request size limits.
@@ -25,6 +25,9 @@ const PIECE: usize = 4 * 1024 * 1024;
 const GET_PIECE: u64 = 8 * 1024 * 1024;
 const GET_AT_ONCE: u64 = 4;
 
+/// How long an address on the home network is believed without asking it to
+/// prove itself again. This PC may have moved to another network since.
+const PROOF_LASTS: Duration = Duration::from_secs(if cfg!(test) { 0 } else { 5 });
 /// How long a piece is tried again after the connection is lost.
 const KEEP_TRYING: Duration = Duration::from_secs(90);
 /// Older vaults hold on to a lost connection for a minute.
@@ -329,7 +332,14 @@ pub struct Client {
     agent: ureq::Agent,
     /// An address on the home network that has proved it is this vault. Used
     /// instead of the tunnel while it answers, which is far faster.
-    lan: Arc<Mutex<Option<String>>>,
+    lan: Arc<Mutex<Option<Lan>>>,
+}
+
+#[derive(Clone)]
+struct Lan {
+    base: String,
+    id: String,
+    proved: Instant,
 }
 
 /// An address the vault offers for the home network, if it is one: plain
@@ -443,19 +453,29 @@ impl Client {
         self.lan.lock().is_ok_and(|l| l.is_some())
     }
 
-    fn set_lan(&self, to: Option<String>) {
+    fn set_lan(&self, to: Option<Lan>) {
         if let Ok(mut lan) = self.lan.lock() {
             *lan = to;
         }
     }
 
+    /// Where the next call goes. The key travels readable on a home network, so
+    /// an address there has to have proved itself just now.
+    fn base(&self) -> String {
+        let Some(lan) = self.lan.lock().ok().and_then(|l| l.clone()) else {
+            return self.url.clone();
+        };
+        if lan.proved.elapsed() > PROOF_LASTS {
+            self.try_lan(&lan.id, std::slice::from_ref(&lan.base));
+            if !self.on_lan() {
+                return self.url.clone();
+            }
+        }
+        lan.base
+    }
+
     fn request(&self, method: &str, path: &str) -> ureq::Request {
-        let base = self
-            .lan
-            .lock()
-            .ok()
-            .and_then(|l| l.clone())
-            .unwrap_or_else(|| self.url.clone());
+        let base = self.base();
         self.agent
             .request(method, &format!("{base}{path}"))
             .set("Authorization", &format!("Bearer {}", self.token))
@@ -498,7 +518,11 @@ impl Client {
                     .find(|u| self.vouches(u, id))
             })
             .flatten();
-        self.set_lan(found);
+        self.set_lan(found.map(|base| Lan {
+            base,
+            id: id.to_string(),
+            proved: Instant::now(),
+        }));
     }
 
     fn ok(res: Result<ureq::Response, ureq::Error>) -> Result<ureq::Response, String> {
@@ -879,7 +903,7 @@ impl Client {
         stop: &AtomicBool,
         step: &mut dyn FnMut(u64, u64),
     ) -> Result<String, String> {
-        let name = safe::clean_upload_name(name).ok_or("that file name cannot be used")?;
+        let name = safe::clean_any_name(name).ok_or("that file name cannot be used")?;
         let read = |e: std::io::Error| format!("couldn't read the file: {e}");
         let mut source = std::fs::File::open(file).map_err(read)?;
         let mut buf = vec![0u8; CHUNK];
@@ -1020,7 +1044,7 @@ impl Client {
         let name = path
             .rsplit('/')
             .next()
-            .and_then(safe::clean_upload_name)
+            .and_then(safe::clean_any_name)
             .ok_or("that file name cannot be used")?;
         let url = format!("/v1/file?path={}", encode(path));
         // Ask for the first part only. A vault that takes parts and names the
@@ -1173,6 +1197,54 @@ mod tests {
         assert_eq!(piece_against(there), (Ok(()), 1000));
         // Without a lost connection it is a real refusal.
         assert_eq!(piece_against(&[Some((409, WRONG))]).0, Err(WRONG.into()));
+    }
+
+    /// After a move to another network, any machine may have that address.
+    #[test]
+    fn the_key_only_goes_to_a_home_address_that_still_proves_itself() {
+        let id = "ab".repeat(16);
+        let serve = |proofs: usize| {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let url = format!("http://{}", listener.local_addr().unwrap());
+            let keys = Arc::new(AtomicUsize::new(0));
+            let (seen, id) = (keys.clone(), id.clone());
+            std::thread::spawn(move || {
+                let mut left = proofs;
+                for mut socket in listener.incoming().flatten() {
+                    let mut reader = BufReader::new(socket.try_clone().unwrap());
+                    let (mut head, mut line) = (String::new(), String::new());
+                    while reader.read_line(&mut line).unwrap_or(0) > 2 {
+                        head += &std::mem::take(&mut line);
+                    }
+                    if head.contains("Bearer ") {
+                        seen.fetch_add(1, Ordering::SeqCst);
+                    }
+                    let mut body = "{}".to_string();
+                    if let Some(at) = head.find("nonce=").filter(|_| left > 0) {
+                        left -= 1;
+                        let proof = proof_of(&id, &head[at + 6..at + 38]);
+                        body = format!(r#"{{"proof":"{proof}"}}"#);
+                    }
+                    let _ = write!(
+                        socket,
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                }
+            });
+            (url, keys)
+        };
+        let (tunnel, through_tunnel) = serve(0);
+        let (home, at_home) = serve(2);
+        let client = Client::new(&tunnel, "token-token-token-token").unwrap();
+        client.try_lan(&id, &[home]);
+        assert!(client.on_lan());
+        client.stop_sharing().unwrap();
+        assert_eq!(at_home.load(Ordering::SeqCst), 1);
+        client.stop_sharing().unwrap();
+        assert_eq!(at_home.load(Ordering::SeqCst), 1, "a stranger got the key");
+        assert_eq!(through_tunnel.load(Ordering::SeqCst), 1);
+        assert!(!client.on_lan());
     }
 
     #[test]

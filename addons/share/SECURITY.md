@@ -123,7 +123,9 @@ or for any other damage.
 - A vault may offer an address on your home network. Before the app sends its key
   there, the machine has to prove it is your vault. The vault gives that proof only
   on the home network, not through the tunnel, so another machine with the same
-  address somewhere else can't pass it on. It recognises a tunnel by the headers
+  address somewhere else can't pass it on. While the address is in use the app asks
+  for the proof again every few seconds, so after you move to another network a
+  stranger there does not get your key. It recognises a tunnel by the headers
   Cloudflare and other proxies add. A proxy that adds none is not noticed.
 - If HTTPS is provided by a third party such as Cloudflare, it can see your
   traffic.

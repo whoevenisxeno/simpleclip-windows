@@ -13,15 +13,40 @@ use std::time::{Duration, Instant};
 
 const RENEW_EVERY: Duration = Duration::from_secs((net::LEASE_SECS / 2) as u64);
 
+/// After sleep or a lost connection the router takes a moment to answer.
+const RENEW_AGAIN: Duration = Duration::from_secs(60);
+const RENEW_TRIES: u32 = 5;
+const LOOK_AROUND: Duration = Duration::from_secs(10);
+
 pub use crate::invite::Way;
+
+type Asked = Result<net::RouterPort, String>;
 
 #[derive(Default)]
 pub enum Router {
     #[default]
     Off,
-    Asking(Slot<Result<net::RouterPort, String>>),
-    Open(net::RouterPort, Instant),
+    Asking(Slot<Asked>),
+    Open(net::RouterPort, Renewal),
     Failed(String),
+}
+
+/// Keeps the router rule going while friends can still connect.
+pub struct Renewal {
+    /// None when the rule has no end.
+    due: Option<Instant>,
+    asking: Option<Slot<Asked>>,
+    failed: u32,
+}
+
+impl Renewal {
+    fn after(rule: &net::RouterPort) -> Self {
+        Self {
+            due: (!rule.permanent).then(|| Instant::now() + RENEW_EVERY),
+            asking: None,
+            failed: 0,
+        }
+    }
 }
 
 #[derive(Default)]
@@ -80,12 +105,48 @@ pub struct Hosting {
     pub on_public: bool,
     /// Removing the router rule in the background; true when it worked.
     unmapping: Option<Slot<bool>>,
+    /// When to see whether this PC is still at the same addresses.
+    next_look: Option<Instant>,
+}
+
+impl Hosting {
+    /// Takes the router's answers, and asks it again when that is due.
+    fn poll_router(&mut self, ask: impl FnOnce(&Queue) -> Slot<Asked>) {
+        match &mut self.router {
+            Router::Asking(slot) => match slot.lock().ok().and_then(|mut g| g.take()) {
+                Some(Ok(rule)) => self.router = Router::Open(rule.clone(), Renewal::after(&rule)),
+                Some(Err(e)) => self.router = Router::Failed(e),
+                None => {}
+            },
+            Router::Open(rule, renewal) => match take(&mut renewal.asking) {
+                Some(Ok(new)) => {
+                    *renewal = Renewal::after(&new);
+                    *rule = new;
+                }
+                Some(Err(e)) => {
+                    renewal.failed += 1;
+                    renewal.due = Some(Instant::now() + RENEW_AGAIN);
+                    if renewal.failed >= RENEW_TRIES {
+                        self.router = Router::Failed(e);
+                    }
+                }
+                None if renewal.asking.is_none()
+                    && renewal.due.is_some_and(|at| Instant::now() >= at) =>
+                {
+                    renewal.asking = Some(ask(&self.queue));
+                }
+                None => {}
+            },
+            _ => {}
+        }
+    }
 }
 
 impl App {
     pub fn start_hosting(&mut self, ctx: &egui::Context, way: Way) {
         self.stop_hosting(ctx);
         self.addresses = net::local_addresses();
+        self.hosting.next_look = Some(Instant::now() + LOOK_AROUND);
         // A tunnel only needs this PC to talk to itself, so nothing on the
         // network can knock and Windows Firewall has nothing to ask.
         let bind = if way == Way::Tunnel {
@@ -217,7 +278,30 @@ impl App {
         })
     }
 
+    /// This PC joined another network or got another address: the invite code,
+    /// the warning about Public networks and the router rule go by the new one.
+    fn follow_network(&mut self, ctx: &egui::Context) {
+        let due = self
+            .hosting
+            .next_look
+            .is_some_and(|at| Instant::now() >= at);
+        if !due || self.node.port().is_none() || self.hosting.way == Way::Tunnel {
+            return;
+        }
+        self.hosting.next_look = Some(Instant::now() + LOOK_AROUND);
+        let now = net::local_addresses();
+        if now == self.addresses {
+            return;
+        }
+        self.addresses = now;
+        self.hosting.looking = Some(background(ctx, net::on_public_network));
+        if let Router::Open(_, renewal) = &mut self.hosting.router {
+            renewal.due = Some(Instant::now());
+        }
+    }
+
     pub fn poll_hosting(&mut self, ctx: &egui::Context) {
+        self.follow_network(ctx);
         if let Some(public) = take(&mut self.hosting.looking) {
             self.hosting.on_public = public;
         }
@@ -228,20 +312,9 @@ impl App {
             }
         }
         let port = self.node.port();
-        match &mut self.hosting.router {
-            Router::Asking(slot) => match slot.lock().ok().and_then(|mut g| g.take()) {
-                Some(Ok(r)) => self.hosting.router = Router::Open(r, Instant::now()),
-                Some(Err(e)) => self.hosting.router = Router::Failed(e),
-                None => {}
-            },
-            Router::Open(r, since) if !r.permanent && since.elapsed() >= RENEW_EVERY => {
-                if let Some(port) = port {
-                    let queue = &self.hosting.queue;
-                    self.hosting.router =
-                        Router::Asking(queue.ask(ctx, move || net::open_router(port)));
-                }
-            }
-            _ => {}
+        if let Some(port) = port {
+            self.hosting
+                .poll_router(|queue| queue.ask(ctx, move || net::open_router(port)));
         }
         match &mut self.hosting.cloud {
             Cloud::Starting { done, .. } => {
@@ -282,6 +355,41 @@ impl App {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The PC wakes up and the network is not back yet.
+    #[test]
+    fn a_router_that_does_not_answer_at_first_is_asked_again() {
+        let rule = net::RouterPort {
+            external: Ipv4Addr::new(203, 0, 113, 7),
+            permanent: false,
+        };
+        let answer = |got: Asked| Arc::new(Mutex::new(Some(got)));
+        let mut hosting = Hosting {
+            router: Router::Asking(answer(Ok(rule.clone()))),
+            ..Default::default()
+        };
+        hosting.poll_router(|_| unreachable!());
+        hosting.poll_router(|_| unreachable!("not due yet"));
+        let mut round = |got: Asked| {
+            if let Router::Open(_, renewal) = &mut hosting.router {
+                renewal.due = Some(Instant::now());
+            }
+            hosting.poll_router(|_| answer(got));
+            let kept = matches!(&hosting.router, Router::Open(r, _) if *r == rule);
+            assert!(kept, "the invite code goes on while it asks");
+            hosting.poll_router(|_| unreachable!("it waits before asking again"));
+            matches!(hosting.router, Router::Open(..))
+        };
+        let gone = || Err("no answer".to_string());
+        for _ in 1..RENEW_TRIES {
+            assert!(round(gone()));
+        }
+        assert!(round(Ok(rule.clone())), "an answer starts the count again");
+        for _ in 1..RENEW_TRIES {
+            assert!(round(gone()));
+        }
+        assert!(!round(gone()), "then the user is told");
+    }
 
     /// Sharing turned off and on again while the router is still busy.
     #[test]
