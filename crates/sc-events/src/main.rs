@@ -164,6 +164,7 @@ fn spawn_state_feed(port: u16, tx: mpsc::Sender<Event>, shared: Arc<Shared>) {
 fn spawn_league(tx: mpsc::Sender<Event>, shared: Arc<Shared>) {
     std::thread::spawn(move || {
         let mut tracker = league::Tracker::default();
+        let mut me = Vec::new();
         loop {
             if !shared.league_wanted.load(Ordering::Relaxed) {
                 shared.league_in_game.store(false, Ordering::Relaxed);
@@ -172,10 +173,10 @@ fn spawn_league(tx: mpsc::Sender<Event>, shared: Arc<Shared>) {
                 continue;
             }
             let playing = proc::running(league::PROCESS);
-            match playing.then(league::poll).flatten() {
-                Some(snapshot) => {
+            match playing.then(|| league::poll(&mut me)).flatten() {
+                Some(events) => {
                     shared.league_in_game.store(true, Ordering::Relaxed);
-                    if let Some(kills) = tracker.feed(&snapshot.me, &snapshot.events) {
+                    if let Some(kills) = tracker.feed(&me, &events) {
                         let _ = tx.send(Event::Kill(Game::League, kills));
                     }
                     std::thread::sleep(Duration::from_secs(2));
@@ -183,6 +184,7 @@ fn spawn_league(tx: mpsc::Sender<Event>, shared: Arc<Shared>) {
                 None => {
                     shared.league_in_game.store(false, Ordering::Relaxed);
                     if !playing {
+                        me.clear();
                         tracker.reset();
                     }
                     std::thread::sleep(Duration::from_secs(5));
@@ -446,6 +448,9 @@ mod tests {
             &None,
         );
         assert_eq!(seen(&s), ["off"; 4]);
+        let manifest = include_str!("../manifest.json");
+        let manifest: sc_core::store::Manifest = serde_json::from_str(manifest).unwrap();
+        assert_eq!(manifest.version, s.version);
     }
 
     #[test]
