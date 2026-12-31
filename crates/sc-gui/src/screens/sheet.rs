@@ -23,6 +23,7 @@ pub struct SheetState {
     typing: Option<(u32, String)>,
     removing: Option<u32>,
     pub folder_dialog: Option<FolderDialog>,
+    folder_focused: bool,
     error: Option<String>,
     pub ask: Option<AskDialog>,
     pub renaming: Option<Renaming>,
@@ -40,17 +41,6 @@ pub struct Renaming {
 pub struct FolderDialog {
     pub name: String,
     pub move_clip: Option<PathBuf>,
-    focused: bool,
-}
-
-impl FolderDialog {
-    pub fn new(move_clip: Option<PathBuf>) -> Self {
-        Self {
-            name: String::new(),
-            move_clip,
-            focused: false,
-        }
-    }
 }
 
 pub struct AskDialog {
@@ -748,7 +738,10 @@ pub fn move_clip_to(app: &mut ScApp, clip: &Clip, dest: &std::path::Path) {
 }
 
 pub fn move_clip_to_new_folder(app: &mut ScApp, clip: &Clip) {
-    app.sheet.folder_dialog = Some(FolderDialog::new(Some(clip.path.clone())));
+    app.sheet.folder_dialog = Some(FolderDialog {
+        name: String::new(),
+        move_clip: Some(clip.path.clone()),
+    });
 }
 
 pub(crate) fn delete_clip(app: &mut ScApp, clip: &Clip) {
@@ -806,7 +799,10 @@ fn folder_picker(app: &mut ScApp, ui: &mut Ui, clip: &Clip) {
         }
     }
     if new_folder {
-        app.sheet.folder_dialog = Some(FolderDialog::new(Some(clip.path.clone())));
+        app.sheet.folder_dialog = Some(FolderDialog {
+            name: String::new(),
+            move_clip: Some(clip.path.clone()),
+        });
     }
 }
 
@@ -936,7 +932,12 @@ fn folder_dialog(app: &mut ScApp, ctx: &egui::Context) {
     let Some(d) = app.sheet.folder_dialog.as_mut() else {
         return;
     };
-    match folder_form(d, app.sheet.error.as_deref(), ctx) {
+    let focused = &mut app.sheet.folder_focused;
+    let answer = folder_form(d, focused, app.sheet.error.as_deref(), ctx);
+    if answer.is_some() {
+        app.sheet.folder_focused = false;
+    }
+    match answer {
         Some(true) => make_folder(app),
         Some(false) => {
             app.sheet.folder_dialog = None;
@@ -946,7 +947,12 @@ fn folder_dialog(app: &mut ScApp, ctx: &egui::Context) {
     }
 }
 
-fn folder_form(d: &mut FolderDialog, error: Option<&str>, ctx: &egui::Context) -> Option<bool> {
+fn folder_form(
+    d: &mut FolderDialog,
+    focused: &mut bool,
+    error: Option<&str>,
+    ctx: &egui::Context,
+) -> Option<bool> {
     let mut answer = None;
     let moving = d.move_clip.is_some();
     let close = modal(ctx, "new-folder", 400.0, |ui| {
@@ -962,9 +968,9 @@ fn folder_form(d: &mut FolderDialog, error: Option<&str>, ctx: &egui::Context) -
             },
         );
         let r = text_box(ui, &mut d.name, "Folder name", ui.available_width());
-        if !d.focused {
+        if !*focused {
             r.request_focus();
-            d.focused = true;
+            *focused = true;
         }
         let named = !d.name.trim().is_empty();
         if named && r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
@@ -1013,10 +1019,7 @@ fn make_folder(app: &mut ScApp) {
         }
         Err(e) => {
             app.sheet.error = Some(e);
-            app.sheet.folder_dialog = Some(FolderDialog {
-                focused: false,
-                ..d
-            });
+            app.sheet.folder_dialog = Some(d);
         }
     }
 }
@@ -1091,10 +1094,14 @@ mod tests {
 
     #[test]
     fn enter_creates_the_folder_and_tab_can_leave_the_name() {
-        let mut d = FolderDialog::new(None);
+        let mut d = FolderDialog {
+            name: String::new(),
+            move_clip: None,
+        };
+        let mut focused = false;
         let mut out = None;
         let mut h = Harness::new();
-        let mut f = |ui: &mut Ui| out = out.or(folder_form(&mut d, None, ui.ctx()));
+        let mut f = |ui: &mut Ui| out = out.or(folder_form(&mut d, &mut focused, None, ui.ctx()));
         h.frame(Vec::new(), Modifiers::NONE, &mut f);
         h.frame(Vec::new(), Modifiers::NONE, &mut f);
         h.click_text("Create", &mut f);

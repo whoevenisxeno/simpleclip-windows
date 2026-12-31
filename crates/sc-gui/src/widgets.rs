@@ -626,10 +626,6 @@ pub fn primary_button(ui: &mut Ui, glyph: Option<&str>, label: &str) -> Response
     button(ui, Tone::Primary, glyph, label)
 }
 
-pub fn strong_button(ui: &mut Ui, glyph: Option<&str>, label: &str) -> Response {
-    button(ui, Tone::Strong, glyph, label)
-}
-
 pub fn quiet_button(ui: &mut Ui, glyph: Option<&str>, label: &str) -> Response {
     button(ui, Tone::Quiet, glyph, label)
 }
