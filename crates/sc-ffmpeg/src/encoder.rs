@@ -577,3 +577,23 @@ impl Encoder {
         CodecParams::from_context(self.ctx)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_first_picture_after_a_long_gap_can_be_played_on_its_own() {
+        let Ok(mut enc) = Encoder::new(320, 192, 10, 1000, 300, false) else {
+            return; // no encoder here
+        };
+        let picture = vec![128u8; 320 * 192 * 3 / 2];
+        let mut made = Vec::new();
+        for ms in [0, 100, 200, 8_200, 8_300] {
+            made.extend(enc.push_nv12(&picture, ms * 1_000_000).unwrap());
+        }
+        made.extend(enc.flush().unwrap());
+        let keys: Vec<bool> = made.iter().map(|p| p.keyframe).collect();
+        assert_eq!(keys, [true, false, false, true, false]);
+    }
+}
