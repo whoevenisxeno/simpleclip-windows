@@ -23,7 +23,9 @@ pub struct Thumbs {
     tx: crossbeam_channel::Sender<Done>,
     rx: crossbeam_channel::Receiver<Done>,
     in_flight: usize,
-    ctx: egui::Context,
+    pub ctx: egui::Context,
+    /// Nothing is loaded while the window is minimised.
+    pub asleep: bool,
     frame: u64,
     used: HashMap<PathBuf, u64>,
 }
@@ -42,6 +44,7 @@ impl Thumbs {
             rx,
             in_flight: 0,
             ctx,
+            asleep: false,
             frame: 0,
             used: HashMap::new(),
         }
@@ -77,6 +80,9 @@ impl Thumbs {
     }
 
     pub fn get(&mut self, path: &Path, is_image: bool) -> Option<&egui::TextureHandle> {
+        if self.asleep {
+            return None;
+        }
         self.used.insert(path.to_path_buf(), self.frame);
         let start = match self.map.get(path) {
             None => true,

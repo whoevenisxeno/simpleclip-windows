@@ -63,6 +63,9 @@ pub struct ScApp {
     pub presets: Vec<crate::presets::Preset>,
     pub share: Option<crate::screens::share::ShareState>,
     pub updater: crate::update::Updater,
+    pub start: screens::dashboard::Start,
+    pub asked: Option<screens::dashboard::Asked>,
+    pub cleaning: Option<crossbeam_channel::Receiver<crate::dupes::Outcome>>,
     shot: Option<Shot>,
     tags_read: Option<Instant>,
     pages: crate::page::Pages,
@@ -214,6 +217,7 @@ impl ScApp {
         };
         let mut app = Self::assemble(&cc.egui_ctx, cfg, rx, shot);
         app.screen = screen;
+        app.start = screens::dashboard::Start::Since(Instant::now());
         if app.shot.is_some() {
             app.settings.addon.demo(true);
         }
@@ -259,6 +263,9 @@ impl ScApp {
             presets,
             share: None,
             updater: Default::default(),
+            start: Default::default(),
+            asked: None,
+            cleaning: None,
             shot,
             tags_read: None,
             pages: Default::default(),
@@ -371,13 +378,20 @@ impl ScApp {
         while let Ok(link) = self.link_rx.try_recv() {
             if matches!(self.link, Link::Disconnected) && matches!(link, Link::Connected(_)) {
                 self.thumbs.retry_failed();
+                self.start = Default::default();
             }
             self.link = link;
         }
         self.thumbs.poll();
-        if ctx.input(|i| i.viewport().minimized) == Some(true) {
+        self.thumbs.asleep = ctx.input(|i| i.viewport().minimized) == Some(true);
+        if self.thumbs.asleep {
             self.thumbs.trim_to(0);
         }
+        let dirs = screens::gallery::library_dirs(self);
+        self.gallery.tick(ctx, dirs, self.shot.is_some());
+        screens::gallery::poll_moves(self, ctx);
+        crate::dupes::poll(self);
+        screens::dashboard::take_answer(self);
         self.autosave(ctx);
         if !self.fitted {
             self.fitted = fit_screen(ctx);
@@ -457,6 +471,7 @@ impl ScApp {
         // A button pressed on any screen gets its answer.
         screens::dashboard::addon_replies(self);
         screens::share::show(self, ctx);
+        screens::gallery::ask_no_bin(self, ctx);
         let update_open = self.updater.open;
         let star_busy = self.screen == Screen::Wizard || update_open;
         if self.shot.is_none() || self.star.is_showing() {
@@ -464,6 +479,9 @@ impl ScApp {
         }
         self.take_clip_tags();
         self.library.flush_if_due();
+        if let Some(text) = self.library.problem.take() {
+            self.toast(text, ToastKind::Error);
+        }
         if self.library.is_dirty() {
             ctx.request_repaint_after(Duration::from_millis(600));
         }
@@ -497,7 +515,7 @@ impl ScApp {
             (Screen::Gallery, icon::CLIPS, "Clips"),
             (Screen::Settings, icon::SETTINGS, "Settings"),
         ];
-        let clip_count = self.gallery.originals_count(&self.library);
+        let clip_count = screens::gallery::summary(self).originals;
         for (screen, glyph, label) in items {
             let selected = self.screen == screen
                 || matches!((&self.screen, &screen), (Screen::Edit(_), Screen::Gallery));
@@ -591,6 +609,7 @@ impl ScApp {
             || self.sheet.ask.is_some()
             || self.sheet.folder_dialog.is_some()
             || self.share.is_some()
+            || self.gallery.no_bin.is_some()
             || self.updater.open
             || self.star.is_showing()
     }
@@ -763,23 +782,23 @@ impl ScApp {
         let p = theme::pal_ui(ui);
         let (color, word, sub, fill) = match &self.link {
             Link::Connected(s) => {
-                use sc_core::capture::CaptureState::*;
-                let (c, w) = match s.state {
-                    Active if s.waiting => (p.orange, "Waiting for a game"),
-                    Active => (p.red, "Recording"),
-                    Paused => (p.orange, "Paused"),
-                    Stopped => (p.text_3, "Stopped"),
+                use screens::dashboard::{standing, Standing};
+                let now = standing(s);
+                let (c, w) = match now {
+                    Standing::Covered => (p.red, "Recording"),
+                    Standing::Waiting => (p.orange, "Waiting for a game"),
+                    Standing::Paused => (p.orange, "Paused"),
+                    Standing::NotRecording(_) => (p.orange, "Not recording"),
                 };
                 let fill = s.buffer_fill.clamp(0.0, 1.0);
                 let ready = (fill * s.buffer_secs as f32).round() as u32;
-                let sub = if s.state == Paused {
-                    "Clipping is off".to_string()
-                } else if fill >= 0.995 {
-                    format!("{} s ready", s.buffer_secs)
-                } else {
-                    format!("{ready} of {} s ready", s.buffer_secs)
+                let sub = match now {
+                    Standing::Paused => "Clipping is off".to_string(),
+                    Standing::NotRecording(_) => "See Home for why".to_string(),
+                    _ if fill >= 0.995 => format!("{} s ready", s.buffer_secs),
+                    _ => format!("{ready} of {} s ready", s.buffer_secs),
                 };
-                (c, w, sub, Some((fill, s.state == Active && !s.waiting)))
+                (c, w, sub, Some((fill, now == Standing::Covered)))
             }
             Link::Disconnected => (p.text_3, "Not running", "Start from Home".to_string(), None),
         };
@@ -811,10 +830,11 @@ impl ScApp {
 
     fn show_toast(&mut self, ctx: &egui::Context) {
         let Some(t) = &self.toast else { return };
-        if t.born.elapsed() > Duration::from_secs(4) {
+        let stays = if t.kind == ToastKind::Error { 10 } else { 4 };
+        let Some(left) = Duration::from_secs(stays).checked_sub(t.born.elapsed()) else {
             self.toast = None;
             return;
-        }
+        };
         let p = theme::pal(ctx);
         let kind = t.kind;
         let text = t.text.clone();
@@ -856,7 +876,7 @@ impl ScApp {
                         });
                     });
             });
-        ctx.request_repaint_after(Duration::from_millis(250));
+        ctx.request_repaint_after(left);
     }
 }
 
@@ -1288,6 +1308,7 @@ pub(crate) mod headless {
         pub home: PathBuf,
         pub time: f64,
         pub texts: Vec<String>,
+        spots: Vec<egui::Pos2>,
         /// How soon the last frame asked for the next one.
         pub next: Duration,
         pub commands: Vec<egui::ViewportCommand>,
@@ -1308,9 +1329,12 @@ pub(crate) mod headless {
         base
     }
 
-    fn texts(shape: &egui::Shape, out: &mut Vec<String>) {
+    fn texts(shape: &egui::Shape, out: &mut Vec<(String, egui::Pos2)>) {
         match shape {
-            egui::Shape::Text(t) => out.push(t.galley.text().to_string()),
+            egui::Shape::Text(t) => out.push((
+                t.galley.text().to_string(),
+                t.pos + t.galley.rect.center().to_vec2(),
+            )),
             egui::Shape::Vec(v) => v.iter().for_each(|s| texts(s, out)),
             _ => {}
         }
@@ -1340,6 +1364,7 @@ pub(crate) mod headless {
                 home,
                 time: 0.0,
                 texts: Vec::new(),
+                spots: Vec::new(),
                 next: Duration::ZERO,
                 commands: Vec::new(),
                 minimized: false,
@@ -1387,10 +1412,11 @@ pub(crate) mod headless {
             let app = &mut self.app;
             let mut out = self.ctx.run(input, |ctx| app.draw(ctx));
             let took = since.elapsed();
-            self.texts.clear();
+            let mut seen = Vec::new();
             for s in &out.shapes {
-                texts(&s.shape, &mut self.texts);
+                texts(&s.shape, &mut seen);
             }
+            (self.texts, self.spots) = seen.into_iter().unzip();
             if let Some(v) = out.viewport_output.remove(&egui::ViewportId::ROOT) {
                 self.next = v.repaint_delay;
                 self.commands = v.commands;
@@ -1400,6 +1426,21 @@ pub(crate) mod headless {
 
         pub fn has(&self, text: &str) -> bool {
             self.texts.iter().any(|t| t.contains(text))
+        }
+
+        /// Presses the last thing drawn with exactly this text.
+        pub fn click(&mut self, text: &str) {
+            let i = self.texts.iter().rposition(|t| t == text);
+            let pos = self.spots[i.unwrap_or_else(|| panic!("no \"{text}\": {:?}", self.texts))];
+            let press = |pressed| egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: Default::default(),
+            };
+            self.frame(vec![egui::Event::PointerMoved(pos)]);
+            self.frame(vec![press(true)]);
+            self.frame(vec![press(false)]);
         }
 
         /// Draws until something is on screen, for what arrives from a thread.

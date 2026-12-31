@@ -59,7 +59,9 @@ impl Stats {
             let l = date(c.modified, off);
             *per_day.entry(l.date()).or_default() += 1;
             hours[l.hour() as usize] += 1;
-            *games.entry(c.game.clone()).or_default() += 1;
+            *games
+                .entry(crate::screens::gallery::game(lib, c).to_string())
+                .or_default() += 1;
         }
         s.today = per_day.get(&today).copied().unwrap_or(0);
         s.week = per_day

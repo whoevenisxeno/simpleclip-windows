@@ -501,7 +501,7 @@ fn details(app: &mut ScApp, ctx: &egui::Context) {
             if widgets::icon_button(ui, icon::DELETE, "Delete", "Move to Recycle Bin", true)
                 .clicked()
             {
-                delete_clip(app, &clip);
+                gallery::delete_clip(app, &clip.path);
                 done = true;
             }
         });
@@ -678,30 +678,16 @@ fn rename_dialog(app: &mut ScApp, ctx: &egui::Context) {
     app.sheet.renaming = Some(r);
 }
 
-fn after_file_change(app: &mut ScApp, old: &std::path::Path, new: &std::path::Path) {
+pub(crate) fn after_file_change(app: &mut ScApp, old: &std::path::Path, new: &std::path::Path) {
     app.library.rekey(old, new);
     if app.gallery.opened.as_deref() == Some(old) {
         app.gallery.opened = Some(new.to_path_buf());
     }
     app.thumbs.forget(old);
-    app.gallery.rescan();
+    app.gallery.renamed(old, new);
     if app.sheet.open.as_deref() == Some(old) {
         app.sheet.open = Some(new.to_path_buf());
         app.sheet.loaded_for = Some(new.to_path_buf());
-    }
-}
-
-pub fn move_clip_to(app: &mut ScApp, clip: &Clip, dest: &std::path::Path) {
-    let root = app.cfg.save.resolve_dir();
-    match library::move_clip(&clip.path, dest) {
-        Ok(new) => {
-            after_file_change(app, &clip.path, &new);
-            app.toast(
-                format!("Moved to {}", gallery::folder_label(dest, &root)),
-                ToastKind::Ok,
-            );
-        }
-        Err(e) => app.toast(e, ToastKind::Error),
     }
 }
 
@@ -710,17 +696,6 @@ pub fn move_clip_to_new_folder(app: &mut ScApp, clip: &Clip) {
         name: String::new(),
         move_clip: Some(clip.path.clone()),
     });
-}
-
-pub(crate) fn delete_clip(app: &mut ScApp, clip: &Clip) {
-    if gallery::delete(&clip.path) {
-        app.library.forget(&clip.path);
-        app.toast("Moved to the Recycle Bin", ToastKind::Ok);
-    } else {
-        app.toast("Couldn’t delete that file", ToastKind::Error);
-    }
-    app.thumbs.forget(&clip.path);
-    app.gallery.rescan();
 }
 
 fn folder_picker(app: &mut ScApp, ui: &mut Ui, clip: &Clip) {
@@ -754,17 +729,7 @@ fn folder_picker(app: &mut ScApp, ui: &mut Ui, clip: &Clip) {
             }
         });
     if let Some(dest) = target {
-        match library::move_clip(&clip.path, &dest) {
-            Ok(new) => {
-                after_file_change(app, &clip.path, &new);
-                app.sheet.error = None;
-                app.toast(
-                    format!("Moved to {}", gallery::folder_label(&dest, &root)),
-                    ToastKind::Ok,
-                );
-            }
-            Err(e) => app.sheet.error = Some(e),
-        }
+        gallery::move_to(app, &clip.path, &dest, false);
     }
     if new_folder {
         app.sheet.folder_dialog = Some(FolderDialog {
@@ -943,13 +908,7 @@ fn make_folder(app: &mut ScApp) {
             app.sheet.error = None;
             app.gallery.rescan();
             if let Some(clip) = d.move_clip {
-                match library::move_clip(&clip, &dir) {
-                    Ok(new) => {
-                        after_file_change(app, &clip, &new);
-                        app.toast("Created the folder and moved the clip", ToastKind::Ok);
-                    }
-                    Err(e) => app.sheet.error = Some(e),
-                }
+                gallery::move_to(app, &clip, &dir, true);
             } else {
                 app.toast("Folder created", ToastKind::Ok);
             }

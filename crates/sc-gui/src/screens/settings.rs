@@ -1784,7 +1784,7 @@ fn uninstall_section(app: &mut ScApp, ui: &mut Ui) {
 
     let (mut go, mut cancel) = (false, false);
     if asking && exe.is_some() {
-        let clips = app.gallery.all_paths().len();
+        let clips = gallery::summary(app).own;
         egui::Window::new("uninstall-window")
             .title_bar(false)
             .collapsible(false)
@@ -1871,8 +1871,13 @@ fn uninstall_section(app: &mut ScApp, ui: &mut Ui) {
     });
     if go {
         if wipe {
-            for path in app.gallery.all_paths() {
-                let _ = trash::delete(&path);
+            let (_, left) = gallery::delete_own_clips(app);
+            if left > 0 {
+                app.toast(
+                    format!("{left} of your clips couldn’t be moved to the Recycle Bin, so SimpleClip was not uninstalled."),
+                    ToastKind::Error,
+                );
+                return;
             }
         }
         if let Some(exe) = exe {
@@ -2209,46 +2214,10 @@ fn cleanup(app: &mut ScApp, ui: &mut Ui) {
     }
     if app.settings.dupes.is_some() {
         match dupes_dialog(app, &ui.ctx().clone()) {
-            Some(true) => remove_duplicates(app),
+            Some(true) => crate::dupes::start(app),
             Some(false) => app.settings.dupes = None,
             None => {}
         }
-    }
-}
-
-fn remove_duplicates(app: &mut ScApp) {
-    let Some(found) = app.settings.dupes.take() else {
-        return;
-    };
-    let (mut done, mut freed, mut failed) = (0usize, 0u64, 0usize);
-    for item in &found.remove {
-        if !item.path.exists() {
-            continue;
-        }
-        if gallery::delete(&item.path) {
-            app.library.forget(&item.path);
-            app.thumbs.forget(&item.path);
-            done += 1;
-            freed += item.bytes;
-        } else {
-            failed += 1;
-        }
-    }
-    app.gallery.rescan();
-    if failed > 0 {
-        app.toast(
-            format!("Moved {done} to the Recycle Bin, {failed} could not be moved"),
-            ToastKind::Warn,
-        );
-    } else {
-        app.toast(
-            format!(
-                "Moved {done} {} to the Recycle Bin ({} freed)",
-                if done == 1 { "clip" } else { "clips" },
-                gallery::size_label(freed)
-            ),
-            ToastKind::Ok,
-        );
     }
 }
 
