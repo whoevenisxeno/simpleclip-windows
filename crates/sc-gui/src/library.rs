@@ -1,7 +1,9 @@
+use crate::dupes::{kind_of, Kind};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
 pub const COLORS: [[u8; 3]; 8] = [
     [0xff, 0x45, 0x3a],
@@ -63,7 +65,7 @@ pub struct Library {
     #[serde(skip)]
     path: PathBuf,
     #[serde(skip)]
-    dirty_since: Option<std::time::Instant>,
+    dirty_since: Option<Instant>,
     /// Goes up with every change, so what was worked out from it can be kept.
     #[serde(skip)]
     pub revision: u64,
@@ -103,7 +105,7 @@ pub fn read_file<T: DeserializeOwned>(path: &Path) -> Read<T> {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Read::Missing,
             Err(_) if tries < 5 => {
                 tries += 1;
-                std::thread::sleep(std::time::Duration::from_millis(40));
+                std::thread::sleep(Duration::from_millis(40));
             }
             Err(_) => return Read::Locked,
         }
@@ -123,11 +125,13 @@ pub fn read_file<T: DeserializeOwned>(path: &Path) -> Read<T> {
     if std::fs::rename(path, bad).is_err() {
         return Read::Locked;
     }
-    Read::Damaged(
-        std::fs::read(bak)
-            .ok()
-            .and_then(|b| serde_json::from_slice(&b).ok()),
-    )
+    let last = std::fs::read(&bak)
+        .ok()
+        .and_then(|b| serde_json::from_slice(&b).ok());
+    if last.is_some() {
+        let _ = std::fs::copy(&bak, path);
+    }
+    Read::Damaged(last)
 }
 
 /// Written beside it and moved into place, so it is never left half written.
@@ -208,29 +212,32 @@ impl Library {
 
     fn touch(&mut self) {
         self.revision += 1;
-        self.dirty_since.get_or_insert_with(std::time::Instant::now);
+        self.dirty_since.get_or_insert_with(Instant::now);
+    }
+
+    /// How long until a change is due to be saved. A save that failed is tried
+    /// again less often.
+    pub fn due_in(&self) -> Option<Duration> {
+        let since = self.dirty_since.filter(|_| !self.locked)?;
+        let wait = match self.failed_at == self.revision {
+            true => Duration::from_secs(10),
+            false => Duration::from_millis(500),
+        };
+        Some(wait.saturating_sub(since.elapsed()))
     }
 
     pub fn flush_if_due(&mut self) {
-        if self
-            .dirty_since
-            .is_none_or(|t| t.elapsed() <= std::time::Duration::from_millis(500))
-        {
+        if self.due_in().is_none_or(|left| !left.is_zero()) {
             return;
         }
         if let Err(e) = self.save() {
-            // Tried again in a while, and said once.
             let first = self.revision != self.failed_at;
             self.failed_at = self.revision;
-            self.dirty_since = Some(std::time::Instant::now());
+            self.dirty_since = Some(Instant::now());
             if first {
                 self.problem = Some(format!("Couldn’t save your notes and bookmarks: {e}"));
             }
         }
-    }
-
-    pub fn is_dirty(&self) -> bool {
-        self.dirty_since.is_some() && !self.locked
     }
 
     pub fn bookmark(&self, id: u32) -> Option<&Bookmark> {
@@ -317,11 +324,11 @@ impl Library {
     }
 
     pub fn is_trimmed(&self, path: &Path) -> bool {
-        self.meta(path).is_some_and(|m| m.trimmed) || has_trim_suffix(path)
+        self.meta(path).is_some_and(|m| m.trimmed) || kind_of(path) == Kind::Trimmed
     }
 
     pub fn is_compressed(&self, path: &Path) -> bool {
-        self.meta(path).is_some_and(|m| m.compressed) || has_compress_suffix(path)
+        self.meta(path).is_some_and(|m| m.compressed) || kind_of(path) == Kind::Compressed
     }
 
     pub fn game(&self, path: &Path) -> Option<&str> {
@@ -426,32 +433,6 @@ impl Library {
     }
 }
 
-fn has_trim_suffix(path: &Path) -> bool {
-    let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
-        return false;
-    };
-    let Some(i) = stem.rfind("-trim") else {
-        return false;
-    };
-    stem[i + 5..].chars().all(|c| c.is_ascii_digit())
-}
-
-fn has_compress_suffix(path: &Path) -> bool {
-    let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
-        return false;
-    };
-    let is_size = |p: &str| {
-        p.strip_suffix("mb")
-            .is_some_and(|n| !n.is_empty() && n.chars().all(|c| c.is_ascii_digit()))
-    };
-    let parts: Vec<&str> = stem.split('-').collect();
-    match parts.as_slice() {
-        [.., last] if is_size(last) => true,
-        [.., size, n] => is_size(size) && !n.is_empty() && n.chars().all(|c| c.is_ascii_digit()),
-        _ => false,
-    }
-}
-
 pub fn clean_name(raw: &str) -> String {
     let cleaned: String = raw
         .chars()
@@ -461,8 +442,9 @@ pub fn clean_name(raw: &str) -> String {
             c => c,
         })
         .collect();
-    let trimmed = cleaned.trim().trim_matches('.').trim();
-    trimmed.chars().take(120).collect()
+    let ends = |c: char| c == '.' || c.is_whitespace();
+    let short: String = cleaned.trim_matches(ends).chars().take(120).collect();
+    short.trim_end_matches(ends).to_string()
 }
 
 fn free_path(dir: &Path, stem: &str, ext: &str) -> PathBuf {
@@ -697,6 +679,9 @@ mod tests {
         assert_eq!(clean_name("  my: clip?*  "), "my- clip--");
         assert_eq!(clean_name("..."), "");
         assert_eq!(clean_name("ok name"), "ok name");
+        assert_eq!(clean_name("name . ."), "name");
+        let long = format!("{}. more", "a".repeat(119));
+        assert_eq!(clean_name(&long), "a".repeat(119));
     }
 
     #[test]
@@ -753,6 +738,20 @@ mod tests {
     }
 
     #[test]
+    fn a_library_brought_back_is_still_there_the_next_time() {
+        let dir = tmp("brought-back");
+        let file = dir.join("library.json");
+        noted(&file);
+        std::fs::write(&file, b"{").unwrap();
+        for _ in 0..2 {
+            let mut lib = Library::load_from(file.clone());
+            assert_eq!(lib.note(Path::new("a.mp4")), "ace");
+            lib.save().unwrap();
+        }
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
     fn a_library_that_cannot_be_read_is_never_written_over() {
         use std::os::windows::fs::OpenOptionsExt;
         let dir = tmp("locked");
@@ -770,6 +769,21 @@ mod tests {
         lib.set_note(Path::new("b.mp4"), "new");
         lib.save().unwrap();
         assert_eq!(std::fs::read(&file).unwrap(), before);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_save_that_fails_is_said_once_and_not_tried_all_the_time() {
+        let dir = tmp("cannot-save");
+        std::fs::write(dir.join("file"), b"x").unwrap();
+        let mut lib = Library::load_from(dir.join("file").join("library.json"));
+        lib.problem = None;
+        lib.locked = false;
+        lib.set_note(Path::new("a.mp4"), "ace");
+        std::thread::sleep(Duration::from_millis(520));
+        lib.flush_if_due();
+        assert!(lib.problem.take().unwrap().contains("Couldn’t save"));
+        assert!(lib.due_in().unwrap() > Duration::from_secs(5));
         let _ = std::fs::remove_dir_all(dir);
     }
 

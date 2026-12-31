@@ -1,3 +1,4 @@
+use sc_core::games::{known, without_build};
 use std::path::Path;
 
 const LIBRARIES: &[&str] = &[
@@ -22,46 +23,6 @@ const NOT_GAMES: &[&str] = &[
     "steam controller configs",
     "easyanticheat",
     "battleye",
-];
-
-const KNOWN: &[(&str, &str)] = &[
-    ("valorant-win64-shipping", "VALORANT"),
-    ("league of legends", "League of Legends"),
-    ("fortniteclient-win64-shipping", "Fortnite"),
-    ("minecraft.windows", "Minecraft"),
-    ("robloxplayerbeta", "Roblox"),
-    ("cs2", "Counter-Strike 2"),
-    ("csgo", "Counter-Strike"),
-    ("dota2", "Dota 2"),
-    ("overwatch", "Overwatch 2"),
-    ("r5apex", "Apex Legends"),
-    ("r5apex_dx12", "Apex Legends"),
-    ("rainbowsix", "Rainbow Six Siege"),
-    ("rainbowsix_vulkan", "Rainbow Six Siege"),
-    ("rainbowsix_be", "Rainbow Six Siege"),
-    ("gta5", "Grand Theft Auto V"),
-    ("rdr2", "Red Dead Redemption 2"),
-    ("rocketleague", "Rocket League"),
-    ("eldenring", "Elden Ring"),
-    ("cyberpunk2077", "Cyberpunk 2077"),
-    ("witcher3", "The Witcher 3"),
-    ("wow", "World of Warcraft"),
-    ("destiny2", "Destiny 2"),
-    ("tslgame", "PUBG"),
-    ("cod", "Call of Duty"),
-    ("modernwarfare", "Call of Duty"),
-    ("hogwartslegacy", "Hogwarts Legacy"),
-    ("starfield", "Starfield"),
-    ("terraria", "Terraria"),
-    ("stardew valley", "Stardew Valley"),
-    ("factorio", "Factorio"),
-    ("among us", "Among Us"),
-    ("helldivers2", "Helldivers 2"),
-    ("palworld-win64-shipping", "Palworld"),
-    ("bg3", "Baldur's Gate 3"),
-    ("bg3_dx11", "Baldur's Gate 3"),
-    ("deadlock", "Deadlock"),
-    ("marvel-win64-shipping", "Marvel Rivals"),
 ];
 
 const NEVER: &[&str] = &[
@@ -114,8 +75,8 @@ pub fn detect(exe: &Path, fullscreen: bool) -> Option<String> {
     if let Some(name) = library_name(exe) {
         return Some(name);
     }
-    if let Some((_, name)) = KNOWN.iter().find(|(s, _)| *s == stem) {
-        return Some((*name).to_string());
+    if let Some(name) = known(&stem) {
+        return Some(name.to_string());
     }
     if fullscreen {
         let name = tidy(&stem);
@@ -153,21 +114,8 @@ fn library_name(exe: &Path) -> Option<String> {
 }
 
 fn tidy(stem: &str) -> String {
-    let mut s = stem.to_string();
-    for suffix in [
-        "-win64-shipping",
-        "-win64",
-        "_x64",
-        "_dx12",
-        "_dx11",
-        "_vulkan",
-        "-shipping",
-    ] {
-        if let Some(t) = s.strip_suffix(suffix) {
-            s = t.to_string();
-        }
-    }
-    s.split(['-', '_', ' '])
+    without_build(stem)
+        .split(['-', '_', ' '])
         .filter(|w| !w.is_empty())
         .map(|w| {
             let mut c = w.chars();

@@ -331,6 +331,10 @@ impl ScApp {
             || self.cleaning.is_some()
     }
 
+    pub fn taking_shots(&self) -> bool {
+        self.shot.is_some()
+    }
+
     pub fn settings_dirty(&self) -> bool {
         self.cfg != self.saved_cfg
     }
@@ -342,6 +346,10 @@ impl ScApp {
     }
 
     fn save_now(&mut self) {
+        // Screenshot mode runs on made-up settings.
+        if self.taking_shots() {
+            return;
+        }
         match self.config.save(&self.cfg) {
             Ok(()) => {
                 self.saved_cfg = self.cfg.clone();
@@ -482,7 +490,13 @@ impl ScApp {
                         });
                         return;
                     }
+                    let page = match &self.screen {
+                        Screen::Edit(path) => egui::Id::new(path),
+                        Screen::Gallery => egui::Id::new("clips"),
+                        _ => egui::Id::new("home"),
+                    };
                     egui::ScrollArea::vertical()
+                        .id_salt((page, self.shot.as_ref().map(|s| s.step)))
                         .auto_shrink([false, false])
                         .show(ui, |ui| {
                             let avail = ui.available_width();
@@ -532,13 +546,17 @@ impl ScApp {
         if let Some(text) = self.library.problem.take() {
             self.toast(text, ToastKind::Error);
         }
-        if self.library.is_dirty() {
-            ctx.request_repaint_after(Duration::from_millis(600));
+        if let Some(left) = self.library.due_in() {
+            ctx.request_repaint_after(left + Duration::from_millis(10));
         }
         // Everything else asks for its own frames. This is for what only time
         // changes, and for what Settings shows of other programs.
         let live = self.screen == Screen::Settings && !self.thumbs.asleep;
-        ctx.request_repaint_after(if live { SETTINGS_EVERY } else { IDLE_EVERY });
+        ctx.request_repaint_after(match (live, ctx.input(|i| i.focused)) {
+            (true, true) => SETTINGS_EVERY,
+            (true, false) => ASIDE_EVERY,
+            _ => IDLE_EVERY,
+        });
         if self.gallery.opened != self.shown_opened {
             self.shown_opened = self.gallery.opened.clone();
             ctx.request_repaint();
@@ -696,6 +714,10 @@ impl ScApp {
         let context = self.addon_context(ui.ctx());
         let p = theme::pal_ui(ui);
         match self.pages.show(&home, spot, &context) {
+            // Only to notice when the page has stopped. What it asks for wakes us.
+            crate::page::PageState::Ready if !self.thumbs.asleep => {
+                ui.ctx().request_repaint_after(PAGE_EVERY);
+            }
             crate::page::PageState::Ready => {}
             crate::page::PageState::Starting => {
                 ui.centered_and_justified(|ui| {
@@ -746,9 +768,6 @@ impl ScApp {
             .set(folders.iter().map(|(_, d)| d.clone()).collect(), ctx);
         if folders.is_empty() {
             return;
-        }
-        if self.pages.running().is_some() {
-            ctx.request_repaint_after(ASKS_EVERY);
         }
         for (id, dir) in folders {
             for ask in crate::hostapi::take(&dir) {
@@ -908,6 +927,7 @@ impl ScApp {
                     .inner_margin(egui::Margin::symmetric(18.0, 12.0))
                     .shadow(theme::float_shadow(&p))
                     .show(ui, |ui| {
+                        ui.set_max_width((ui.ctx().screen_rect().width() - 80.0).min(620.0));
                         ui.horizontal(|ui| {
                             let glyph = match kind {
                                 ToastKind::Ok => Some(sc_core::logo::Glyph::Tick),
@@ -931,7 +951,12 @@ impl ScApp {
                                     ui.painter().circle_filled(dot.center(), 4.5, p.orange);
                                 }
                             }
-                            ui.label(RichText::new(text).color(Color32::WHITE).size(14.0));
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(text).color(Color32::WHITE).size(14.0),
+                                )
+                                .wrap(),
+                            );
                         });
                     });
             });
@@ -987,13 +1012,20 @@ struct Shot {
     dir: PathBuf,
     step: usize,
     waited: u32,
+    since: Instant,
     requested: bool,
 }
 
+/// How long a picture may wait for what it shows to be there.
+const SHOT_WAIT: Duration = Duration::from_secs(60);
+
 const CONFIG_EVERY: Duration = Duration::from_secs(1);
 const SETTINGS_EVERY: Duration = Duration::from_millis(1500);
+/// While another program is in front.
+const ASIDE_EVERY: Duration = Duration::from_secs(5);
 const IDLE_EVERY: Duration = Duration::from_secs(30);
 const TAGS_EVERY: Duration = Duration::from_secs(2);
+const PAGE_EVERY: Duration = Duration::from_secs(2);
 const ASKS_EVERY: Duration = Duration::from_millis(700);
 
 fn is_picture(path: &std::path::Path) -> bool {
@@ -1063,6 +1095,7 @@ impl Shot {
             dir,
             step: 0,
             waited: 0,
+            since: Instant::now(),
             requested: false,
         })
     }
@@ -1148,6 +1181,7 @@ impl ScApp {
             }
             shot.step += 1;
             shot.waited = 0;
+            shot.since = Instant::now();
             shot.requested = false;
         }
         if shot.step >= SHOT_PLAN.len() {
@@ -1160,22 +1194,18 @@ impl ScApp {
                 ),
             );
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            self.shot = Some(shot);
             return;
         }
         let (name, dark) = SHOT_PLAN[shot.step];
         if shot.waited == 0 {
-            ctx.set_theme(if dark {
-                egui::Theme::Dark
-            } else {
-                egui::Theme::Light
-            });
             self.cfg.general.setup_complete = true;
             let (shot_theme, shot_accent) = match name {
                 "look-accent" => ("ember".to_string(), Some("#e84576".to_string())),
                 "look-sand" => ("sand".to_string(), Some("#0b9cbd".to_string())),
                 _ => (
                     std::env::var("SC_GUI_THEME")
-                        .unwrap_or_else(|_| if dark { "system" } else { "auto" }.into()),
+                        .unwrap_or_else(|_| if dark { "system" } else { "daylight" }.into()),
                     None,
                 ),
             };
@@ -1337,7 +1367,10 @@ impl ScApp {
                     .unwrap_or(900.0),
             )));
         }
-        let settled = !self.thumbs.pending() || shot.waited > 1500;
+        let recording = matches!(&self.link, Link::Connected(s)
+            if screens::dashboard::standing(s) == screens::dashboard::Standing::Covered
+                && s.buffer_fill >= 0.995);
+        let settled = (recording && !self.thumbs.pending()) || shot.since.elapsed() > SHOT_WAIT;
         if shot.waited >= (if name.starts_with("editor") { 220 } else { 45 })
             && settled
             && !shot.requested
@@ -1378,7 +1411,8 @@ pub(crate) mod headless {
         pub home: PathBuf,
         pub time: f64,
         pub texts: Vec<String>,
-        spots: Vec<egui::Pos2>,
+        pub spots: Vec<egui::Rect>,
+        pub size: egui::Vec2,
         /// How soon the last frame asked for the next one.
         pub next: Duration,
         pub commands: Vec<egui::ViewportCommand>,
@@ -1399,11 +1433,11 @@ pub(crate) mod headless {
         base
     }
 
-    fn texts(shape: &egui::Shape, out: &mut Vec<(String, egui::Pos2)>) {
+    fn texts(shape: &egui::Shape, out: &mut Vec<(String, egui::Rect)>) {
         match shape {
             egui::Shape::Text(t) => out.push((
                 t.galley.text().to_string(),
-                t.pos + t.galley.rect.center().to_vec2(),
+                t.galley.rect.translate(t.pos.to_vec2()),
             )),
             egui::Shape::Vec(v) => v.iter().for_each(|s| texts(s, out)),
             _ => {}
@@ -1436,6 +1470,7 @@ pub(crate) mod headless {
                 time: 0.0,
                 texts: Vec::new(),
                 spots: Vec::new(),
+                size: vec2(1080.0, 720.0),
                 next: Duration::ZERO,
                 commands: Vec::new(),
                 minimized: false,
@@ -1466,12 +1501,10 @@ pub(crate) mod headless {
         pub fn frame(&mut self, events: Vec<egui::Event>) -> Duration {
             self.time += 0.05;
             let mut input = egui::RawInput {
-                screen_rect: Some(egui::Rect::from_min_size(
-                    egui::Pos2::ZERO,
-                    vec2(1080.0, 720.0),
-                )),
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, self.size)),
                 time: Some(self.time),
                 events,
+                system_theme: Some(egui::Theme::Dark),
                 ..Default::default()
             };
             let view = input.viewports.entry(egui::ViewportId::ROOT).or_default();
@@ -1499,10 +1532,14 @@ pub(crate) mod headless {
             self.texts.iter().any(|t| t.contains(text))
         }
 
-        /// Presses the last thing drawn with exactly this text.
-        pub fn click(&mut self, text: &str) {
+        /// Where the last thing drawn with exactly this text is.
+        pub fn spot(&self, text: &str) -> egui::Rect {
             let i = self.texts.iter().rposition(|t| t == text);
-            let pos = self.spots[i.unwrap_or_else(|| panic!("no \"{text}\": {:?}", self.texts))];
+            self.spots[i.unwrap_or_else(|| panic!("no \"{text}\": {:?}", self.texts))]
+        }
+
+        pub fn click(&mut self, text: &str) {
+            let pos = self.spot(text).center();
             let press = |pressed| egui::Event::PointerButton {
                 pos,
                 button: egui::PointerButton::Primary,
@@ -1548,6 +1585,88 @@ pub(crate) mod headless {
     }
 
     #[test]
+    fn a_long_message_stays_inside_a_small_window() {
+        let mut w = Window::new("long-toast");
+        w.size = vec2(820.0, 560.0);
+        w.frame(Vec::new());
+        let long = "The file with your notes and bookmarks was damaged. \
+                    The last good copy is back, so only recent changes may be missing. \
+                    It was kept in C:/Users/someone/AppData/Roaming/SimpleClip/data.";
+        for text in ["Renamed", long] {
+            w.app.toast(text, ToastKind::Error);
+            for _ in 0..3 {
+                w.frame(Vec::new());
+            }
+            assert!(w.spot(text).height() < 60.0, "{:?}", w.spot(text));
+        }
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, w.size);
+        assert!(screen.contains_rect(w.spot(long)), "{:?}", w.spot(long));
+    }
+
+    #[test]
+    fn each_page_keeps_its_own_place() {
+        let mut w = Window::new("scroll-places");
+        many(&w.clips(), 300);
+        w.connect(sc_core::capture::CaptureState::Active);
+        w.app.screen = Screen::Gallery;
+        w.until("Clips  180");
+        for _ in 0..30 {
+            w.frame(vec![
+                egui::Event::PointerMoved(egui::pos2(600.0, 500.0)),
+                egui::Event::MouseWheel {
+                    unit: egui::MouseWheelUnit::Point,
+                    delta: vec2(0.0, -300.0),
+                    modifiers: Default::default(),
+                },
+            ]);
+        }
+        let top = |w: &mut Window| {
+            for _ in 0..10 {
+                w.frame(Vec::new());
+            }
+            w.app.screen == Screen::Dashboard || w.spot("Game").top() > 0.0
+        };
+        assert!(!top(&mut w));
+        w.app.goto(Screen::Dashboard);
+        top(&mut w);
+        assert!(w.spot("You\u{2019}re covered").top() > 0.0);
+        w.app.goto(Screen::Gallery);
+        assert!(!top(&mut w));
+    }
+
+    fn shot_of(w: &mut Window, name: &str, dark: bool) {
+        w.app.shot = Some(Shot {
+            dir: w.home.clone(),
+            step: SHOT_PLAN.iter().position(|s| *s == (name, dark)).unwrap(),
+            waited: 0,
+            since: Instant::now(),
+            requested: false,
+        });
+        for _ in 0..60 {
+            w.frame(Vec::new());
+        }
+    }
+
+    #[test]
+    fn a_light_picture_is_light_and_waits_for_the_recorder() {
+        let asked = |w: &Window| w.app.shot.as_ref().unwrap().requested;
+        let mut w = Window::new("shots");
+        w.app.save_now();
+        let before = std::fs::read(w.home.join("config.toml")).unwrap();
+        shot_of(&mut w, "look-sand", true);
+        shot_of(&mut w, "settings-light", false);
+        assert_eq!(theme::pal(&w.ctx).bg, theme::LIGHT.bg);
+        assert!(!asked(&w));
+        w.connect(sc_core::capture::CaptureState::Active);
+        w.frame(Vec::new());
+        assert!(asked(&w));
+        w.app.cfg.buffer.replay_duration_secs = 7;
+        w.app.flush_config();
+        let after = std::fs::read(w.home.join("config.toml")).unwrap();
+        assert_eq!(before, after);
+    }
+
+    #[test]
     fn an_edit_not_saved_yet_is_not_replaced_by_the_file() {
         let mut w = Window::new("tray-edit");
         w.app.save_now();
@@ -1568,6 +1687,7 @@ pub(crate) mod headless {
             (Screen::Gallery, false),
             (Screen::Dashboard, true),
             (Screen::Gallery, true),
+            (Screen::Settings, true),
         ] {
             if minimized {
                 w.clip("Ace.mp4");

@@ -1,5 +1,6 @@
 use crate::app::{ScApp, Screen, ToastKind};
 use crate::daemon::Link;
+use crate::screens::gallery::elide;
 use crate::theme::{self, icon, pal_ui};
 use crate::widgets;
 use egui::{pos2, vec2, Align, Align2, FontId, Layout, RichText, Sense, Stroke, Ui};
@@ -125,7 +126,6 @@ impl Standing {
 }
 
 fn online(app: &mut ScApp, ui: &mut Ui, s: &StatusReport) {
-    let top = ui.cursor().top();
     let now = standing(s);
 
     header(app, ui, &now);
@@ -136,8 +136,7 @@ fn online(app: &mut ScApp, ui: &mut Ui, s: &StatusReport) {
     ui.add_space(22.0);
     recent(app, ui);
     addon_buttons(app, ui);
-    let used = ui.cursor().top() - top;
-    ui.add_space(fold_gap(ui.clip_rect().height(), used));
+    ui.add_space(36.0);
     insights(app, ui);
 }
 
@@ -200,17 +199,11 @@ fn storage_warning(app: &mut ScApp, ui: &mut Ui) {
     ui.add_space(14.0);
 }
 
-pub const PEEK: f32 = 84.0;
-
-pub fn fold_gap(view: f32, used: f32) -> f32 {
-    (view - 20.0 - used - PEEK).max(36.0)
-}
-
 fn insights(app: &mut ScApp, ui: &mut Ui) {
     let p = pal_ui(ui);
     let summary = crate::screens::gallery::summary(app);
     let st = &summary.stats;
-    let head = ui.horizontal(|ui| {
+    ui.horizontal(|ui| {
         ui.label(
             RichText::new("Your stats")
                 .font(FontId::new(16.0, theme::semibold()))
@@ -224,19 +217,6 @@ fn insights(app: &mut ScApp, ui: &mut Ui) {
             );
         }
     });
-    let low = ui.clip_rect().bottom() - head.response.rect.top() < PEEK + 40.0;
-    let a = ui
-        .ctx()
-        .animate_bool_with_time(ui.id().with("stats-peek"), low, theme::motion(0.25));
-    if a > 0.01 {
-        ui.painter().text(
-            pos2(ui.max_rect().right(), head.response.rect.center().y),
-            Align2::RIGHT_CENTER,
-            "Scroll down for more",
-            FontId::new(12.5, egui::FontFamily::Proportional),
-            p.text_2.linear_multiply(a),
-        );
-    }
     ui.add_space(8.0);
     if st.clips + st.shots + st.edited + st.compressed == 0 {
         widgets::card(ui, |ui| {
@@ -293,14 +273,10 @@ fn insights(app: &mut ScApp, ui: &mut Ui) {
     );
     ui.add_space(gap);
     let half = ((ui.available_width() - gap) / 2.0).floor();
-    let when = st
+    let (when, around) = st
         .hour
         .map(crate::stats::hour_label)
-        .and_then(|l| {
-            l.split_once(", ")
-                .map(|(a, b)| (a.to_string(), b.to_string()))
-        })
-        .unwrap_or_else(|| ("None yet".into(), String::new()));
+        .unwrap_or(("None yet", String::new()));
     ui.horizontal_top(|ui| {
         ui.spacing_mut().item_spacing.x = gap;
         panel(ui, half, "Last 14 days", |ui| days_chart(ui, &st.days));
@@ -324,7 +300,7 @@ fn insights(app: &mut ScApp, ui: &mut Ui) {
                     .map(|b| crate::stats::short_date(b.0))
                     .unwrap_or_default(),
             ),
-            ("You usually clip", when.0, when.1),
+            ("You usually clip", when.into(), around),
             (
                 "Edited",
                 st.edited.to_string(),
@@ -475,25 +451,9 @@ fn games_chart(ui: &mut Ui, games: &[(String, usize)]) {
     let track = rect.width() - name_w - count_w - 8.0;
     for (i, (g, n)) in games.iter().enumerate() {
         let y = rect.top() + lh * (i as f32 + 0.5);
-        let name = ui.painter().layout_no_wrap(
-            g.clone(),
-            FontId::new(12.5, egui::FontFamily::Proportional),
-            p.text_2,
-        );
-        let shown = if name.size().x > name_w - 6.0 {
-            let mut s: String = g.chars().take(10).collect();
-            s.push('\u{2026}');
-            s
-        } else {
-            g.clone()
-        };
-        ui.painter().text(
-            pos2(rect.left(), y),
-            Align2::LEFT_CENTER,
-            shown,
-            FontId::new(12.5, egui::FontFamily::Proportional),
-            p.text_2,
-        );
+        let name = elide(ui, g, FontId::proportional(12.5), p.text_2, name_w - 6.0);
+        let at = pos2(rect.left(), y - name.size().y / 2.0);
+        ui.painter().galley(at, name, p.text_2);
         let x0 = rect.left() + name_w;
         let bw = (track * (*n as f32 / max)).max(4.0);
         ui.painter().rect_filled(
@@ -596,9 +556,11 @@ fn ring(ui: &mut Ui, fill: f32, secs: u32, now: &Standing) {
     let w = 11.0;
     let at = |radius: f32, a: f32| pos2(c.x + radius * a.cos(), c.y + radius * a.sin());
     let start = -std::f32::consts::FRAC_PI_2;
+    // The buffer grows every second: beside a game it steps instead of gliding.
+    let glide = if ui.input(|i| i.focused) { 0.4 } else { 0.0 };
     let t = ui
         .ctx()
-        .animate_value_with_time(ui.id().with("ring"), fill, theme::motion(0.4));
+        .animate_value_with_time(ui.id().with("ring"), fill, theme::motion(glide));
     for i in 0..60 {
         let a = start + std::f32::consts::TAU * (i as f32 / 60.0);
         let out = if i % 5 == 0 { 11.0 } else { 9.0 };
@@ -690,7 +652,7 @@ fn specs(app: &ScApp, ui: &mut Ui, s: &StatusReport) {
                     "{:.1} Mbps HEVC",
                     app.cfg.encode.video_kbps() as f32 / 1000.0
                 ),
-                _ => format!("{} Mbps", app.cfg.encode.bitrate_kbps / 1000),
+                _ => format!("{} Mbps", app.cfg.encode.bitrate_kbps as f32 / 1000.0),
             },
         ),
     ];
@@ -708,24 +670,15 @@ fn specs(app: &ScApp, ui: &mut Ui, s: &StatusReport) {
                 .line_segment([pos2(x, rect.top()), pos2(x, rect.bottom())], line);
         }
         let left = if i == 0 { x } else { x + 16.0 };
-        let cell = ui.painter().with_clip_rect(egui::Rect::from_min_max(
-            pos2(x, rect.top()),
-            pos2(x + w - 6.0, rect.bottom()),
-        ));
-        cell.text(
-            pos2(left, rect.top() + 21.0),
-            Align2::LEFT_CENTER,
-            label,
-            FontId::new(11.5, egui::FontFamily::Proportional),
-            p.text_3,
-        );
-        cell.text(
-            pos2(left, rect.top() + 41.0),
-            Align2::LEFT_CENTER,
-            value,
-            FontId::new(13.0, theme::semibold()),
-            p.text,
-        );
+        let most = x + w - 6.0 - left;
+        for (y, text, font, color) in [
+            (21.0, label, FontId::proportional(11.5), p.text_3),
+            (41.0, &value, FontId::new(13.0, theme::semibold()), p.text),
+        ] {
+            let text = elide(ui, text, font, color, most);
+            let at = pos2(left, rect.top() + y - text.size().y / 2.0);
+            ui.painter().galley(at, text, color);
+        }
     }
 }
 
@@ -753,8 +706,9 @@ fn recent(app: &mut ScApp, ui: &mut Ui) {
         });
     });
     ui.add_space(6.0);
+    let lost = crate::screens::gallery::lost_folder(app, ui);
     if clips.is_empty() {
-        if crate::screens::gallery::lost_folder(app, ui) {
+        if lost {
             return;
         }
         let text = if crate::screens::gallery::loading(app) {
@@ -1006,26 +960,38 @@ mod tests {
     }
 
     #[test]
+    fn home_fits_small_and_tall_windows_without_holes() {
+        let mut w = Window::new("home-sizes");
+        for i in 0..6 {
+            w.clip(&format!("sc-{}-2026122{i}.mp4", "verylongname".repeat(6)));
+        }
+        w.connect(CaptureState::Active);
+        w.until("Your stats");
+        w.until("Recent clips");
+        for size in [
+            vec2(820.0, 560.0),
+            vec2(1080.0, 800.0),
+            vec2(1600.0, 1400.0),
+        ] {
+            w.size = size;
+            for _ in 0..5 {
+                w.frame(Vec::new());
+            }
+            for (text, at) in w.texts.iter().zip(&w.spots) {
+                assert!(at.right() <= size.x - 20.0, "{text} {at:?} in {size}");
+            }
+            if size.y < 800.0 {
+                continue;
+            }
+            let gap = w.spot("Your stats").top() - w.spot("Just now").bottom();
+            assert!((20.0..70.0).contains(&gap), "{gap} in {size}");
+        }
+    }
+
+    #[test]
     fn a_first_clip_is_explained_on_home() {
         let mut w = Window::new("first");
         w.connect(CaptureState::Active);
         w.until("save your first clip.");
-    }
-}
-
-#[cfg(test)]
-mod fold_tests {
-    use super::*;
-
-    #[test]
-    fn stats_peek_above_the_bottom_edge() {
-        let (view, used) = (800.0, 520.0);
-        let top = 20.0 + used + fold_gap(view, used);
-        assert_eq!(view - top, PEEK);
-    }
-
-    #[test]
-    fn short_windows_keep_a_normal_gap() {
-        assert_eq!(fold_gap(470.0, 600.0), 36.0);
     }
 }
