@@ -41,7 +41,11 @@ threads. Each encoder is really opened before it is chosen.
 
 The replay buffer (`crates/sc-core/src/buffer.rs`) holds encoded packets, one buffer per track. The
 video buffer always starts at a keyframe, so old video leaves in whole keyframe groups. Saving
-copies the packets it needs and writes the file while recording goes on.
+takes the packets it needs and writes the file while recording goes on.
+
+`crates/scd/src/watchdog.rs` decides when recording starts, or starts over: a changed setting, a
+capture that ended, or no new video for about six seconds. One thread does all the starting, with the
+newest settings. While nothing can be recorded, `problem` in the status says why.
 
 ## IPC
 
