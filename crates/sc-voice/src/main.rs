@@ -14,6 +14,7 @@ use std::sync::{mpsc, Arc, Mutex};
 use std::time::{Duration, Instant};
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
+const LOG: &str = "sc-voice.log";
 
 struct Options {
     parent: Option<u32>,
@@ -80,9 +81,28 @@ fn attach_console() {
     }
 }
 
+/// Up to 1.3.0 every sentence that was heard went into the log.
+fn forget_sentences(logs: &Path) {
+    for file in std::fs::read_dir(logs).into_iter().flatten().flatten() {
+        let ours = file.file_name().to_string_lossy().starts_with(LOG);
+        if ours
+            && std::fs::read(file.path())
+                .is_ok_and(|b| String::from_utf8_lossy(&b).contains("INFO heard text="))
+        {
+            let _ = std::fs::remove_file(file.path());
+        }
+    }
+}
+
 fn init_logging(dir: &Path) -> Option<tracing_appender::non_blocking::WorkerGuard> {
     let logs = dir.parent()?.parent()?.join("logs");
-    let appender = tracing_appender::rolling::daily(logs, "sc-voice.log");
+    forget_sentences(&logs);
+    let appender = tracing_appender::rolling::Builder::new()
+        .rotation(tracing_appender::rolling::Rotation::DAILY)
+        .filename_prefix(LOG)
+        .max_log_files(5)
+        .build(logs)
+        .ok()?;
     let (writer, guard) = tracing_appender::non_blocking(appender);
     tracing_subscriber::fmt()
         .with_writer(writer)
@@ -261,7 +281,11 @@ fn run(dir: &Path, options: &Options) {
                 let now = Instant::now();
                 let ok =
                     settings.enabled && hear::accepts(&h, &settings.phrase, settings.strictness);
-                tracing::info!(text = %h.text, confidence = h.confidence, words = ?h.words, command = h.command, ok, "heard");
+                if ok {
+                    tracing::info!(text = %h.text, confidence = h.confidence, words = ?h.words, "phrase heard");
+                } else if h.command {
+                    tracing::info!(confidence = h.confidence, words = ?h.words, "not close enough to the phrase");
+                }
                 if ok && cooldown.take(now) {
                     if settings.beep {
                         beep();
@@ -344,6 +368,31 @@ mod tests {
         assert_eq!(o.listen, None);
         let none = parse_args(&[]);
         assert!(none.parent.is_none() && none.dir.is_none() && none.feed.is_none());
+    }
+
+    #[test]
+    fn old_logs_with_sentences_in_them_go() {
+        let logs = std::env::temp_dir().join(format!("sc-voice-logs-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&logs);
+        std::fs::create_dir_all(&logs).unwrap();
+        for (name, text) in [
+            (
+                "sc-voice.log.2026-12-01",
+                " INFO heard text=hello there ok=false",
+            ),
+            (
+                "sc-voice.log.2026-12-02",
+                " INFO phrase heard text=simple clip that",
+            ),
+            ("scd.log.2026-12-01", " INFO heard text=not ours"),
+        ] {
+            std::fs::write(logs.join(name), text).unwrap();
+        }
+        forget_sentences(&logs);
+        assert!(!logs.join("sc-voice.log.2026-12-01").exists());
+        assert!(logs.join("sc-voice.log.2026-12-02").exists());
+        assert!(logs.join("scd.log.2026-12-01").exists());
+        let _ = std::fs::remove_dir_all(&logs);
     }
 
     #[test]

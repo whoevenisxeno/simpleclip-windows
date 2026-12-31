@@ -22,8 +22,8 @@ use serde_json::json;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
-use work::{Job, Library, Problem, Problems, Transcript};
+use std::time::{Duration, Instant, SystemTime};
+use work::{Job, Known, Library, Problem, Problems, Transcript};
 
 const LOOK: Duration = Duration::from_secs(5);
 const TELL: Duration = Duration::from_secs(3);
@@ -112,6 +112,28 @@ fn lowest_priority() {
     }
 }
 
+/// Changes whenever SimpleClip saves a clip.
+fn last_save(dir: &Path) -> Option<SystemTime> {
+    let file = dir.parent()?.join(store::SAVES);
+    std::fs::metadata(file).ok()?.modified().ok()
+}
+
+/// The whole library is looked through once a minute, or right after a save.
+struct Looks {
+    next: Instant,
+    save: Option<SystemTime>,
+}
+
+impl Looks {
+    fn due(&mut self, now: Instant, save: Option<SystemTime>) -> bool {
+        if now < self.next && save == self.save {
+            return false;
+        }
+        self.save = save;
+        true
+    }
+}
+
 fn run(dir: PathBuf, parent: Option<u32>) {
     lowest_priority();
     let line = Arc::new(Mutex::new("Starting".to_string()));
@@ -137,19 +159,25 @@ fn run(dir: PathBuf, parent: Option<u32>) {
         .unwrap_or_default();
     let mut ears: Option<Ears> = None;
     let mut sizes: HashMap<PathBuf, u64> = HashMap::new();
+    let mut known = Known::default();
     let mut busy = Instant::now();
+    let mut looks = Looks {
+        next: Instant::now(),
+        save: None,
+    };
     loop {
         let config = config();
         let extra = &config.general.extra_games;
         if front::game(extra) {
             busy = Instant::now();
+            looks.next = busy;
             ears = None;
             say("Paused while you play".into());
         }
         let jobs = match library(&config) {
-            Some(l) if busy.elapsed() >= CALM => {
-                l.forget_deleted();
-                l.pending(&problems)
+            Some(l) if busy.elapsed() >= CALM && looks.due(Instant::now(), last_save(&dir)) => {
+                l.forget_deleted(&mut known);
+                l.pending(&problems, &mut known)
             }
             _ => {
                 std::thread::sleep(LOOK);
@@ -158,6 +186,8 @@ fn run(dir: PathBuf, parent: Option<u32>) {
         };
         let ready = jobs.iter().find(|j| sizes.get(&j.clip) == Some(&j.bytes));
         let Some(job) = ready else {
+            // A clip is only taken once its size stays the same between looks.
+            looks.next = Instant::now() + if jobs.is_empty() { CALM } else { LOOK };
             if jobs.is_empty() {
                 ears = None;
                 let skipped = problems
@@ -231,6 +261,20 @@ mod tests {
     use super::*;
 
     #[test]
+    fn the_library_is_looked_through_when_it_is_time_or_after_a_save() {
+        let now = Instant::now();
+        let saved = |secs| Some(SystemTime::UNIX_EPOCH + Duration::from_secs(secs));
+        let mut looks = Looks {
+            next: now + CALM,
+            save: saved(1),
+        };
+        assert!(!looks.due(now, saved(1)));
+        assert!(looks.due(now, saved(2)));
+        assert!(!looks.due(now, saved(2)));
+        assert!(looks.due(now + CALM, saved(2)));
+    }
+
+    #[test]
     #[ignore = "needs SC_TEST_CLIP and SC_TEST_MODEL"]
     fn a_real_clip_from_start_to_finish() {
         let clip = PathBuf::from(std::env::var_os("SC_TEST_CLIP").unwrap());
@@ -241,7 +285,7 @@ mod tests {
         let library = Library::new(&config, out.clone());
         let ears = Ears::load(&model).unwrap();
         let mine = |l: &Library| {
-            l.pending(&Problems::new())
+            l.pending(&Problems::new(), &mut Known::default())
                 .into_iter()
                 .find(|j| j.clip == clip)
         };

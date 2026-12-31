@@ -7,8 +7,9 @@ use sc_keys::place::{self, Front, Rect};
 use sc_keys::preview;
 use sc_keys::settings::{self, Settings, Shape};
 use sc_keys::tape::{self, Event, Input, State};
-use std::cell::RefCell;
 use std::path::{Path, PathBuf};
+use std::sync::{mpsc, Mutex};
+use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 use windows::core::w;
 use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM};
@@ -19,6 +20,7 @@ use windows::Win32::Graphics::Gdi::{
     HMONITOR, MONITORINFO, MONITOR_DEFAULTTONULL, MONITOR_DEFAULTTOPRIMARY,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::Threading::GetCurrentThreadId;
 use windows::Win32::UI::HiDpi::{
     GetDpiForMonitor, SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
     MDT_EFFECTIVE_DPI,
@@ -27,14 +29,15 @@ use windows::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState;
 use windows::Win32::UI::WindowsAndMessaging::{
     CallNextHookEx, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW,
     GetClassNameW, GetForegroundWindow, GetMessageW, GetWindowLongW, GetWindowRect, GetWindowTextW,
-    GetWindowThreadProcessId, IsIconic, IsZoomed, KillTimer, PostMessageW, RegisterClassExW,
-    SetTimer, SetWindowPos, SetWindowsHookExW, ShowWindow, TranslateMessage, UnhookWindowsHookEx,
-    UpdateLayeredWindow, GWL_STYLE, HC_ACTION, HHOOK, HWND_TOPMOST, KBDLLHOOKSTRUCT, MSG,
-    MSLLHOOKSTRUCT, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SW_HIDE, SW_SHOWNOACTIVATE, ULW_ALPHA,
-    WH_KEYBOARD_LL, WH_MOUSE_LL, WM_APP, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_KEYDOWN,
-    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEWHEEL, WM_RBUTTONDOWN,
-    WM_RBUTTONUP, WM_SYSKEYDOWN, WM_TIMER, WNDCLASSEXW, WS_CAPTION, WS_EX_LAYERED,
-    WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
+    GetWindowThreadProcessId, IsIconic, IsZoomed, KillTimer, PeekMessageW, PostMessageW,
+    PostThreadMessageW, RegisterClassExW, SetTimer, SetWindowPos, SetWindowsHookExW, ShowWindow,
+    TranslateMessage, UnhookWindowsHookEx, UpdateLayeredWindow, GWL_STYLE, HC_ACTION, HWND_TOPMOST,
+    KBDLLHOOKSTRUCT, MSG, MSLLHOOKSTRUCT, PM_NOREMOVE, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
+    SW_HIDE, SW_SHOWNOACTIVATE, ULW_ALPHA, WH_KEYBOARD_LL, WH_MOUSE_LL, WM_APP, WM_DISPLAYCHANGE,
+    WM_DPICHANGED, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP,
+    WM_MOUSEWHEEL, WM_QUIT, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SYSKEYDOWN, WM_TIMER, WNDCLASSEXW,
+    WS_CAPTION, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
+    WS_EX_TRANSPARENT, WS_POPUP,
 };
 
 const POKE: u32 = WM_APP + 1;
@@ -43,7 +46,7 @@ const TICK: usize = 1;
 const ANIM: usize = 2;
 
 struct Held {
-    hwnd: Option<HWND>,
+    hwnd: isize,
     posted: bool,
     want: [bool; 256],
     mouse: bool,
@@ -53,7 +56,7 @@ struct Held {
 impl Held {
     const fn new() -> Self {
         Held {
-            hwnd: None,
+            hwnd: 0,
             posted: false,
             want: [false; 256],
             mouse: false,
@@ -65,8 +68,9 @@ impl Held {
         if self.posted {
             return;
         }
-        if let Some(h) = self.hwnd {
-            self.posted = unsafe { PostMessageW(Some(h), POKE, WPARAM(0), LPARAM(0)).is_ok() };
+        if self.hwnd != 0 {
+            let window = HWND(self.hwnd as *mut _);
+            self.posted = unsafe { PostMessageW(Some(window), POKE, WPARAM(0), LPARAM(0)).is_ok() };
         }
     }
 
@@ -124,12 +128,53 @@ impl Held {
     }
 }
 
-thread_local! {
-    static HELD: RefCell<Held> = const { RefCell::new(Held::new()) };
-}
+static HELD: Mutex<Held> = Mutex::new(Held::new());
 
 fn with<R>(f: impl FnOnce(&mut Held) -> R) -> Option<R> {
-    HELD.with(|h| h.try_borrow_mut().ok().map(|mut h| f(&mut h)))
+    HELD.lock().ok().map(|mut h| f(&mut h))
+}
+
+/// The hooks get a thread that does nothing else. Every mouse move on the PC
+/// waits for that thread, so it must not be the one that paints.
+struct Hooks {
+    id: u32,
+    thread: JoinHandle<()>,
+}
+
+impl Hooks {
+    fn start() -> Option<Self> {
+        let (tx, rx) = mpsc::channel();
+        let thread = std::thread::Builder::new()
+            .name("hooks".into())
+            .spawn(move || unsafe { listen(tx) })
+            .ok()?;
+        let id = rx.recv().ok()?;
+        Some(Hooks { id, thread })
+    }
+
+    fn stop(self) {
+        unsafe {
+            let _ = PostThreadMessageW(self.id, WM_QUIT, WPARAM(0), LPARAM(0));
+        }
+        let _ = self.thread.join();
+    }
+}
+
+unsafe fn listen(ready: mpsc::Sender<u32>) {
+    let inst = GetModuleHandleW(None).ok().map(|m| m.into());
+    let hooks = [
+        SetWindowsHookExW(WH_KEYBOARD_LL, Some(kb), inst, 0),
+        SetWindowsHookExW(WH_MOUSE_LL, Some(ms), inst, 0),
+    ];
+    let mut msg = MSG::default();
+    // Makes the queue, so the message that ends this thread has somewhere to go.
+    let _ = PeekMessageW(&mut msg, None, 0, 0, PM_NOREMOVE);
+    if hooks.iter().all(|h| h.is_ok()) && ready.send(GetCurrentThreadId()).is_ok() {
+        while GetMessageW(&mut msg, None, 0, 0).0 > 0 {}
+    }
+    for hook in hooks.into_iter().flatten() {
+        let _ = UnhookWindowsHookEx(hook);
+    }
 }
 
 unsafe extern "system" fn kb(code: i32, wp: WPARAM, lp: LPARAM) -> LRESULT {
@@ -304,7 +349,7 @@ struct App {
     board: Board,
     font: Option<FontVec>,
     hwnd: HWND,
-    hooks: Option<(HHOOK, HHOOK)>,
+    hooks: Option<Hooks>,
     target: Option<Target>,
     shown: Option<(Target, Settings)>,
     surface: Option<Surface>,
@@ -409,34 +454,16 @@ impl App {
         if self.hooks.is_some() {
             return;
         }
-        unsafe {
-            let inst = GetModuleHandleW(None).ok().map(|m| m.into());
-            let k = SetWindowsHookExW(WH_KEYBOARD_LL, Some(kb), inst, 0);
-            let m = SetWindowsHookExW(WH_MOUSE_LL, Some(ms), inst, 0);
-            match (k, m) {
-                (Ok(k), Ok(m)) => {
-                    self.hooks = Some((k, m));
-                    tracing::info!("hooks installed");
-                }
-                (k, m) => {
-                    if let Ok(k) = k {
-                        let _ = UnhookWindowsHookEx(k);
-                    }
-                    if let Ok(m) = m {
-                        let _ = UnhookWindowsHookEx(m);
-                    }
-                    tracing::warn!("could not install the hooks");
-                }
-            }
+        self.hooks = Hooks::start();
+        match self.hooks {
+            Some(_) => tracing::info!("hooks installed"),
+            None => tracing::warn!("could not install the hooks"),
         }
     }
 
     fn unhook(&mut self) {
-        if let Some((k, m)) = self.hooks.take() {
-            unsafe {
-                let _ = UnhookWindowsHookEx(k);
-                let _ = UnhookWindowsHookEx(m);
-            }
+        if let Some(hooks) = self.hooks.take() {
+            hooks.stop();
             tracing::info!("hooks removed");
         }
         with(|h| h.clear());
@@ -583,7 +610,7 @@ pub fn run(dir: &Path, parent: Option<u32>) {
             tracing::warn!("could not create the overlay window");
             return;
         };
-        with(|h| h.hwnd = Some(hwnd));
+        with(|h| h.hwnd = hwnd.0 as isize);
         let manifest = settings::manifest();
         let s = Settings::read(&manifest, &store::read_settings(dir));
         let long_ago = Instant::now() - Duration::from_secs(3600);
@@ -634,5 +661,21 @@ pub fn run(dir: &Path, parent: Option<u32>) {
         app.surface = None;
         let _ = store::write_status(dir, "Off");
         let _ = DestroyWindow(hwnd);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_hooks_come_off_again_and_the_thread_ends() {
+        if let Some(hooks) = Hooks::start() {
+            hooks.stop();
+        }
+        assert!(
+            tape::recorded(0.0, f64::MAX).is_empty(),
+            "nothing was wanted"
+        );
     }
 }

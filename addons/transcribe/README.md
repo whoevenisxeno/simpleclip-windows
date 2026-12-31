@@ -35,4 +35,4 @@ Set `FFMPEG_DIR` and `LIBCLANG_PATH` as for SimpleClip itself, then:
 powershell -NoProfile -ExecutionPolicy Bypass -File install-local.ps1 -Model <folder of sherpa-onnx-nemo-parakeet-tdt-0.6b-v3-int8>
 ```
 
-The script links or copies the model into the add-on's folder. This repository does not include it.
+The script links or copies the model into the add-on's folder. This repository does not include it: it is [sherpa-onnx-nemo-parakeet-tdt-0.6b-v3-int8.tar.bz2](https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/sherpa-onnx-nemo-parakeet-tdt-0.6b-v3-int8.tar.bz2).

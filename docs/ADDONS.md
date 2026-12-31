@@ -19,16 +19,18 @@ Start by copying [`addons/hello`](../addons/hello).
   "title": "Hello",
   "about": "One line shown in Settings > Add-ons.",
   "exe": "sc-hello.exe",
-  "min_app": "7.7.0",
+  "min_app": "7.2.0",
   "background": false,
   "buttons": [{ "id": "greet", "label": "Say hello", "place": "clip", "icon": "text" }],
   "settings": []
 }
 ```
 
-`name` is 1 to 32 of `a-z 0-9 -`. `exe` is a bare file name. Fields and setting
+`name` is 1 to 32 of `a-z 0-9 -`, the same as the folder's name. `exe` is a bare
+file name ending in `.exe`. Fields and setting
 kinds that an app does not know are ignored, so a newer add-on still loads in an
-older app. Set `min_app` when you really need something newer.
+older app. Set `min_app` when you really need something newer: Settings > Add-ons
+then won't install or update it in an older app.
 
 ## What you can plug into
 
@@ -43,12 +45,15 @@ older app. Set `min_app` when you really need something newer.
 Plus:
 
 - `"background": true` runs your program with `--parent <pid> --dir <folder>`
-  while SimpleClip's service runs. Exit when that process ends.
+  while SimpleClip's service runs. Exit when that process ends. Switching the
+  add-on off, updating or removing it ends your program without warning.
 - `settings` draws controls in your card: `toggle`, `choice`, `number`, `text`
   and `place`. Read the values from `settings.json` in your folder.
 - `ask` on a button asks for text first.
 - `--uninstall` is run before your folder is deleted. Remove anything you made
-  elsewhere.
+  elsewhere, within 20 seconds.
+- An update replaces your folder and keeps only `settings.json`. Store anything
+  else somewhere else.
 
 ## Buttons
 
@@ -58,8 +63,8 @@ SimpleClip runs your program with:
 --button <id> [--clip <path>] [--clips <folder>] [--also <folder>]... [--set key=value]...
 ```
 
-A `clip` button with `"multi": true` also works on several clips picked in
-Clips: each arrives as its own `--clip`, up to 80.
+A `clip` button with `"multi": true` and no `ask` also works on several clips
+picked in Clips: each arrives as its own `--clip`, up to 80.
 
 Print one line of JSON and exit: `{"toast":"text"}`, `{"error":"text"}`,
 `{"open":"path to a clip"}` or `{}`. `"wait"` on the button gives it longer than
@@ -101,12 +106,13 @@ never read.
 | `{"do":"edit","path":"..."}` | opens a clip in the editor |
 | `{"do":"details","path":"..."}` | opens a clip's details |
 | `{"do":"compress","path":"..."}` | opens Compress for Discord |
-| `{"do":"annotate","path":"...","note":"...","tags":[{"name":"Clutch","color":[48,209,88]}],"game":"Valorant","from":"Marco"}` | gives a clip a note, bookmarks, a game and where it came from (shown as "From Marco" in its details), each only where it has none yet |
+| `{"do":"annotate","path":"...","note":"...","tags":[{"name":"Clutch","color":[48,209,88]}],"game":"Valorant","from":"Marco"}` | gives a clip a note, bookmarks and a game, if nothing is noted on it yet, and where it came from (shown as "From Marco" in its details), if that is not set |
 | `{"do":"open-page"}` | opens your sidebar page |
 | `{"do":"back"}` | returns to the screen the person was on before your page opened |
 
 The app reads these while it is open. Requests older than 30 seconds are
-dropped, unknown ones are ignored, a toast is cut at 200 characters and a note at 2000.
+dropped, unknown ones and those over 16 KB are ignored, a toast is cut at 200
+characters and a note at 2000.
 
 To show a status line in your card, and a short badge beside your sidebar entry,
 write `status.json`: `{"line":"Open","updated":<unix seconds>}`. Refresh it at
@@ -127,13 +133,13 @@ least every 8 seconds or it disappears. The badge shows the first 8 characters.
 Add a button with `"place": "sidebar"`. When someone opens it, SimpleClip runs:
 
 ```
-<your exe> --button <id> --clips <folder>... --host <window handle>
+<your exe> --button <id> [--clips <folder>] [--also <folder>]... --host <window handle>
 ```
 
 Make a window without a title bar, then make it a child of the handle you were
 given: set `WS_CHILD | WS_CLIPSIBLINGS | WS_CLIPCHILDREN` and
-`WS_EX_NOPARENTNOTIFY`, then call `SetParent`. Draw whatever you like, with any
-toolkit. SimpleClip sizes and moves it.
+`WS_EX_NOPARENTNOTIFY`, then call `SetParent`, all within 15 seconds. Draw
+whatever you like, with any toolkit. SimpleClip sizes and moves it.
 
 Rules for a good page:
 

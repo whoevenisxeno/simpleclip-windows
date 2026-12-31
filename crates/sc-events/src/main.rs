@@ -20,6 +20,7 @@ use std::time::{Duration, Instant};
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 const CONNECTED_FOR: u64 = 15;
+const PORT_RETRY: Duration = Duration::from_secs(3);
 
 #[derive(Default)]
 struct Shared {
@@ -82,7 +83,12 @@ fn main() {
 
 fn init_logging() -> Option<tracing_appender::non_blocking::WorkerGuard> {
     let dir = directories_logs()?;
-    let appender = tracing_appender::rolling::daily(dir, "sc-events.log");
+    let appender = tracing_appender::rolling::Builder::new()
+        .rotation(tracing_appender::rolling::Rotation::DAILY)
+        .filename_prefix("sc-events.log")
+        .max_log_files(5)
+        .build(dir)
+        .ok()?;
     let (writer, guard) = tracing_appender::non_blocking(appender);
     tracing_subscriber::fmt()
         .with_writer(writer)
@@ -106,38 +112,52 @@ fn read_settings(path: &Option<PathBuf>, previous: &EventsSettings) -> EventsSet
         .unwrap_or_else(|| previous.clone())
 }
 
+fn bind_when_free(port: u16, shared: &Shared) -> std::net::TcpListener {
+    loop {
+        match cs2::bind(port) {
+            Ok(listener) => {
+                if shared.port_busy.swap(false, Ordering::Relaxed) {
+                    tracing::info!(port, "the game state port is free again");
+                }
+                return listener;
+            }
+            Err(e) => {
+                if !shared.port_busy.swap(true, Ordering::Relaxed) {
+                    tracing::warn!(error = %e, port, "the game state port is busy, trying again");
+                }
+                std::thread::sleep(PORT_RETRY);
+            }
+        }
+    }
+}
+
 fn spawn_state_feed(port: u16, tx: mpsc::Sender<Event>, shared: Arc<Shared>) {
-    std::thread::spawn(move || match cs2::bind(port) {
-        Ok(listener) => {
-            let mut cs2_tracker = cs2::Tracker::default();
-            let mut dota_tracker = dota::Tracker::default();
-            cs2::serve(listener, |body| {
-                if let Ok(p) = serde_json::from_slice::<cs2::Payload>(&body) {
-                    if p.is_cs2() {
-                        shared
-                            .cs2_last_payload
-                            .store(addon::now_secs(), Ordering::Relaxed);
-                    }
-                    if let Some(kills) = cs2_tracker.feed(&p) {
-                        let _ = tx.send(Event::Kill(Game::Cs2, kills));
-                    }
+    std::thread::spawn(move || {
+        let listener = bind_when_free(port, &shared);
+        let mut cs2_tracker = cs2::Tracker::default();
+        let mut dota_tracker = dota::Tracker::default();
+        cs2::serve(listener, |body| {
+            if let Ok(p) = serde_json::from_slice::<cs2::Payload>(&body) {
+                if p.is_cs2() {
+                    shared
+                        .cs2_last_payload
+                        .store(addon::now_secs(), Ordering::Relaxed);
                 }
-                if let Ok(p) = serde_json::from_slice::<dota::Payload>(&body) {
-                    if p.is_dota() {
-                        shared
-                            .dota_last_payload
-                            .store(addon::now_secs(), Ordering::Relaxed);
-                    }
-                    if let Some(kills) = dota_tracker.feed(&p, Instant::now()) {
-                        let _ = tx.send(Event::Kill(Game::Dota2, kills));
-                    }
+                if let Some(kills) = cs2_tracker.feed(&p) {
+                    let _ = tx.send(Event::Kill(Game::Cs2, kills));
                 }
-            });
-        }
-        Err(e) => {
-            tracing::warn!(error = %e, port, "the game state port is busy");
-            shared.port_busy.store(true, Ordering::Relaxed);
-        }
+            }
+            if let Ok(p) = serde_json::from_slice::<dota::Payload>(&body) {
+                if p.is_dota() {
+                    shared
+                        .dota_last_payload
+                        .store(addon::now_secs(), Ordering::Relaxed);
+                }
+                if let Some(kills) = dota_tracker.feed(&p, Instant::now()) {
+                    let _ = tx.send(Event::Kill(Game::Dota2, kills));
+                }
+            }
+        });
     });
 }
 
@@ -151,7 +171,8 @@ fn spawn_league(tx: mpsc::Sender<Event>, shared: Arc<Shared>) {
                 std::thread::sleep(Duration::from_secs(3));
                 continue;
             }
-            match league::poll() {
+            let playing = proc::running(league::PROCESS);
+            match playing.then(league::poll).flatten() {
                 Some(snapshot) => {
                     shared.league_in_game.store(true, Ordering::Relaxed);
                     if let Some(kills) = tracker.feed(&snapshot.me, &snapshot.events) {
@@ -161,7 +182,9 @@ fn spawn_league(tx: mpsc::Sender<Event>, shared: Arc<Shared>) {
                 }
                 None => {
                     shared.league_in_game.store(false, Ordering::Relaxed);
-                    tracker.reset();
+                    if !playing {
+                        tracker.reset();
+                    }
                     std::thread::sleep(Duration::from_secs(5));
                 }
             }
@@ -548,13 +571,21 @@ mod end_to_end {
 
     #[test]
     fn kills_from_cs2_and_dota_both_arrive_over_the_one_port() {
-        let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
-        let port = listener.local_addr().unwrap().port();
-        drop(listener);
+        let taken = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let port = taken.local_addr().unwrap().port();
         let shared = Arc::new(Shared::default());
         let (tx, rx) = mpsc::channel::<Event>();
         spawn_state_feed(port, tx, shared.clone());
-        std::thread::sleep(Duration::from_millis(200));
+        let busy_is = |want: bool| {
+            let until = Instant::now() + Duration::from_secs(30);
+            while shared.port_busy.load(Ordering::Relaxed) != want {
+                assert!(Instant::now() < until, "port busy never became {want}");
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        };
+        busy_is(true);
+        drop(taken);
+        busy_is(false);
         for body in [
             cs2_body(7, 0),
             cs2_body(7, 1),

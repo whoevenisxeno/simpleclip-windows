@@ -6,7 +6,7 @@ use crate::tape::{self, Event, Player};
 use ab_glyph::FontVec;
 use sc_core::edit::Plan;
 use std::path::{Path, PathBuf};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 const REPLACE_WAIT: Duration = Duration::from_secs(60);
 const SIDE: &str = "keys-part";
@@ -42,6 +42,7 @@ pub fn burn(
     font: Option<&FontVec>,
     work: &Path,
 ) -> Result<Outcome, String> {
+    let before = stamp(clip).map_err(|e| format!("the clip could not be read: {e}"))?;
     let info = sc_ffmpeg::media_info(clip).map_err(plain)?;
     if !tape::pressed_during(events, start, start + info.duration) {
         return Ok(Outcome::Quiet);
@@ -85,10 +86,12 @@ pub fn burn(
     let _ = std::fs::remove_file(&picture);
     if let Err(e) = done {
         let _ = std::fs::remove_file(&joined);
+        let _ = std::fs::remove_dir(work);
         return Err(e);
     }
-    let out = replace(clip, &joined, REPLACE_WAIT);
+    let out = replace(clip, before, &joined, REPLACE_WAIT);
     let _ = std::fs::remove_file(&joined);
+    let _ = std::fs::remove_dir(work);
     out
 }
 
@@ -114,11 +117,60 @@ pub fn read_report(line: &str) -> Result<Outcome, String> {
     }
 }
 
+/// Each process works in a folder named after itself, see `owner`.
+pub fn work_dir(dir: &Path) -> PathBuf {
+    dir.join("work").join(std::process::id().to_string())
+}
+
 fn side_of(clip: &Path) -> PathBuf {
     let mut name = clip.file_name().unwrap_or_default().to_os_string();
-    name.push(".");
-    name.push(SIDE);
+    name.push(format!(".{}.{SIDE}", std::process::id()));
     clip.with_file_name(name)
+}
+
+fn owner(name: &str) -> Option<u32> {
+    let name = name
+        .strip_suffix(SIDE)
+        .map_or(name, |n| n.trim_end_matches('.'));
+    name.rsplit('.').next()?.parse().ok()
+}
+
+fn left_behind(dir: &Path, alive: &impl Fn(u32) -> bool) -> Vec<PathBuf> {
+    std::fs::read_dir(dir)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter(|e| {
+            let name = e.file_name().to_string_lossy().into_owned();
+            owner(&name).is_none_or(|pid| !alive(pid))
+        })
+        .map(|e| e.path())
+        .collect()
+}
+
+/// Removes what a process that was stopped halfway left in the work folder and
+/// beside the clips.
+pub fn tidy(dir: &Path, clips: &[PathBuf], alive: impl Fn(u32) -> bool) {
+    for path in left_behind(&dir.join("work"), &alive) {
+        let _ = std::fs::remove_dir_all(&path).or_else(|_| std::fs::remove_file(&path));
+    }
+    let mut folders: Vec<&Path> = clips.iter().filter_map(|c| c.parent()).collect();
+    folders.sort();
+    folders.dedup();
+    for folder in folders {
+        for path in left_behind(folder, &alive) {
+            if path.extension().is_some_and(|e| e == SIDE) {
+                let _ = std::fs::remove_file(path);
+            }
+        }
+    }
+}
+
+type Stamp = (u64, SystemTime);
+
+fn stamp(clip: &Path) -> std::io::Result<Stamp> {
+    let meta = std::fs::metadata(clip)?;
+    Ok((meta.len(), meta.modified()?))
 }
 
 pub fn beside(clip: &Path) -> PathBuf {
@@ -135,28 +187,33 @@ pub fn beside(clip: &Path) -> PathBuf {
         .unwrap()
 }
 
-pub fn replace(clip: &Path, new: &Path, wait: Duration) -> Result<Outcome, String> {
+fn replace(clip: &Path, before: Stamp, new: &Path, wait: Duration) -> Result<Outcome, String> {
     let side = side_of(clip);
     if std::fs::rename(new, &side).is_err() {
-        std::fs::copy(new, &side).map_err(|e| format!("could not write next to the clip: {e}"))?;
+        if let Err(e) = std::fs::copy(new, &side) {
+            let _ = std::fs::remove_file(&side);
+            return Err(format!("could not write next to the clip: {e}"));
+        }
     }
     let until = Instant::now() + wait;
     loop {
-        match std::fs::rename(&side, clip) {
-            Ok(()) => return Ok(Outcome::Added),
-            Err(_) if Instant::now() < until && clip.exists() => {
-                std::thread::sleep(Duration::from_millis(500));
+        match stamp(clip) {
+            Ok(now) if now != before => break,
+            Ok(_) if std::fs::rename(&side, clip).is_ok() => return Ok(Outcome::Added),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                let _ = std::fs::remove_file(&side);
+                return Ok(Outcome::Quiet);
             }
-            Err(_) => {
-                let to = beside(clip);
-                return match std::fs::rename(&side, &to) {
-                    Ok(()) => Ok(Outcome::Beside(to)),
-                    Err(e) => {
-                        let _ = std::fs::remove_file(&side);
-                        Err(format!("could not save the clip with keys: {e}"))
-                    }
-                };
-            }
+            _ if Instant::now() >= until => break,
+            _ => std::thread::sleep(Duration::from_millis(500)),
+        }
+    }
+    let to = beside(clip);
+    match std::fs::rename(&side, &to) {
+        Ok(()) => Ok(Outcome::Beside(to)),
+        Err(e) => {
+            let _ = std::fs::remove_file(&side);
+            Err(format!("could not save the clip with keys: {e}"))
         }
     }
 }
@@ -180,7 +237,7 @@ mod tests {
         std::fs::write(&clip, b"old").unwrap();
         std::fs::write(&new, b"new").unwrap();
         assert_eq!(
-            replace(&clip, &new, Duration::ZERO).unwrap(),
+            replace(&clip, stamp(&clip).unwrap(), &new, Duration::ZERO).unwrap(),
             Outcome::Added
         );
         assert_eq!(std::fs::read(&clip).unwrap(), b"new");
@@ -201,12 +258,71 @@ mod tests {
             .share_mode(1)
             .open(&clip)
             .unwrap();
-        let out = replace(&clip, &new, Duration::from_millis(600)).unwrap();
+        let before = stamp(&clip).unwrap();
+        let out = replace(&clip, before, &new, Duration::from_millis(600)).unwrap();
         drop(held);
         assert_eq!(out, Outcome::Beside(dir.join("clip-keys.mp4")));
         assert_eq!(std::fs::read(&clip).unwrap(), b"old");
         assert_eq!(std::fs::read(dir.join("clip-keys.mp4")).unwrap(), b"new");
         assert!(!side_of(&clip).exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_clip_edited_meanwhile_is_kept_and_a_deleted_one_stays_deleted() {
+        let dir = temp("changed");
+        let clip = dir.join("clip.mp4");
+        let new = dir.join("work.mp4");
+        std::fs::write(&clip, b"old").unwrap();
+        std::fs::write(&new, b"new").unwrap();
+        let before = stamp(&clip).unwrap();
+        std::fs::write(&clip, b"edited").unwrap();
+        let out = replace(&clip, before, &new, Duration::ZERO).unwrap();
+        assert_eq!(out, Outcome::Beside(dir.join("clip-keys.mp4")));
+        assert_eq!(std::fs::read(&clip).unwrap(), b"edited");
+        assert_eq!(std::fs::read(dir.join("clip-keys.mp4")).unwrap(), b"new");
+
+        std::fs::remove_file(dir.join("clip-keys.mp4")).unwrap();
+        std::fs::remove_file(&clip).unwrap();
+        std::fs::write(&new, b"new").unwrap();
+        let out = replace(&clip, before, &new, Duration::ZERO).unwrap();
+        assert_eq!(out, Outcome::Quiet);
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn only_what_a_finished_process_left_behind_is_tidied() {
+        let dir = temp("tidy");
+        let clips = dir.join("clips");
+        std::fs::create_dir_all(&clips).unwrap();
+        for pid in ["11", "22"] {
+            std::fs::create_dir_all(dir.join("work").join(pid)).unwrap();
+            std::fs::write(dir.join("work").join(pid).join("joined.mp4"), b"x").unwrap();
+        }
+        std::fs::write(dir.join("work").join("events.txt"), b"x").unwrap();
+        for name in [
+            "a.mp4",
+            "a.mp4.11.keys-part",
+            "a.mp4.22.keys-part",
+            "b.mp4.keys-part",
+            "33",
+        ] {
+            std::fs::write(clips.join(name), b"x").unwrap();
+        }
+        tidy(&dir, &[clips.join("a.mp4"), clips.join("b.mp4")], |pid| {
+            pid == 22
+        });
+        let names = |dir: &Path| {
+            let mut all: Vec<String> = std::fs::read_dir(dir)
+                .unwrap()
+                .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+                .collect();
+            all.sort();
+            all
+        };
+        assert_eq!(names(&dir.join("work")), ["22"]);
+        assert_eq!(names(&clips), ["33", "a.mp4", "a.mp4.22.keys-part"]);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
