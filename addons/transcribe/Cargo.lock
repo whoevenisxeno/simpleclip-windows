@@ -978,7 +978,7 @@ checksum = "cf54715a573b99ac80df0bc206da022bcd442c974952c7b9720069370852e21f"
 
 [[package]]
 name = "sc-core"
-version = "8.10.0"
+version = "9.0.0"
 dependencies = [
  "crossbeam-channel",
  "directories",
@@ -991,7 +991,7 @@ dependencies = [
 
 [[package]]
 name = "sc-ffmpeg"
-version = "8.10.0"
+version = "9.0.0"
 dependencies = [
  "ab_glyph",
  "crossbeam-channel",
