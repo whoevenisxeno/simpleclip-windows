@@ -53,6 +53,74 @@ fn in_row(ui: &mut Ui, row: &str, add: impl FnOnce(&mut Ui)) {
     ui.data_mut(|d| d.remove::<String>(id));
 }
 
+/// Names a stock control for screen readers: the setting it belongs to, then `label`.
+pub fn name(ui: &Ui, resp: &Response, label: &str) {
+    let text = named(ui, label);
+    ui.ctx()
+        .accesskit_node_builder(resp.id, |node| node.set_name(text));
+}
+
+/// The one-line text field used everywhere. At most `max` characters.
+pub fn text_box(
+    ui: &mut Ui,
+    text: &mut String,
+    label: &str,
+    hint: &str,
+    width: f32,
+    max: usize,
+) -> Response {
+    let p = pal_ui(ui);
+    egui::Frame::none()
+        .fill(p.card_hi)
+        .rounding(Rounding::same(9.0))
+        .inner_margin(egui::Margin::symmetric(10.0, 7.0))
+        .show(ui, |ui| {
+            let resp = ui.add(
+                egui::TextEdit::singleline(text)
+                    .hint_text(RichText::new(hint).color(p.text_3))
+                    .char_limit(max)
+                    .frame(false)
+                    .desired_width(width - 20.0),
+            );
+            name(ui, &resp, label);
+            resp
+        })
+        .inner
+}
+
+/// Keeps the keyboard inside an open dialog. Call it after the dialog is drawn.
+pub fn keep_focus(ctx: &egui::Context, dialog: egui::LayerId) {
+    let back_id = Id::new("tab-goes-back");
+    let back = ctx.input(|i| i.key_pressed(Key::Tab).then_some(i.modifiers.shift));
+    if let Some(back) = back {
+        ctx.data_mut(|d| d.insert_temp(back_id, back));
+    }
+    let Some(focused) = ctx.memory(|m| m.focused()) else {
+        return;
+    };
+    let back = ctx.data(|d| d.get_temp(back_id)).unwrap_or(false);
+    let target = ctx.viewport(|v| {
+        let widgets = &v.this_pass.widgets;
+        // Lists and menus opened from the dialog sit on the same level.
+        let (layer, _) = widgets.order(focused)?;
+        if layer.order >= dialog.order {
+            return None;
+        }
+        let mut inside = widgets
+            .get_layer(dialog)
+            .filter(|w| w.enabled && w.sense.focusable)
+            .map(|w| w.id);
+        if back {
+            inside.last()
+        } else {
+            inside.next()
+        }
+    });
+    if let Some(id) = target {
+        ctx.memory_mut(|m| m.request_focus(id));
+    }
+}
+
 /// What every control drawn by hand needs: a name for screen readers, the hand
 /// cursor, and the corner its focus ring follows.
 pub fn control(ui: &Ui, resp: &Response, round: f32, info: impl FnOnce() -> WidgetInfo) {
@@ -70,7 +138,8 @@ pub fn control(ui: &Ui, resp: &Response, round: f32, info: impl FnOnce() -> Widg
     }
 }
 
-/// For parts only a pointer can use, so the Tab key skips them.
+/// For parts only a pointer can use, so the Tab key skips them. An `Area` needs
+/// it too: egui makes the whole of it a stop.
 pub fn pointer_only(sense: Sense) -> Sense {
     Sense {
         focusable: false,
@@ -2124,6 +2193,61 @@ mod keyboard_tests {
     }
 
     #[test]
+    fn tab_stays_inside_an_open_dialog() {
+        let mut h = Harness::new();
+        let mut on = [false; 4];
+        let mut draw = |ui: &mut Ui| {
+            for t in &mut on[..2] {
+                toggle(ui, t);
+            }
+            let shown = egui::Area::new(Id::new("dialog"))
+                .sense(pointer_only(Sense::click()))
+                .order(egui::Order::Foreground)
+                .show(ui.ctx(), |ui| {
+                    for t in &mut on[2..] {
+                        toggle(ui, t);
+                    }
+                });
+            keep_focus(ui.ctx(), shown.response.layer_id);
+        };
+        for _ in 0..3 {
+            h.frame(Vec::new(), Modifiers::NONE, &mut draw);
+        }
+        let mut seen = Vec::new();
+        for back in [false, false, false, false, true, true, true] {
+            let keys = Modifiers {
+                shift: back,
+                ..Default::default()
+            };
+            h.key(Key::Tab, keys, &mut draw);
+            h.frame(Vec::new(), Modifiers::NONE, &mut draw);
+            let at = h.ctx.memory(|m| m.focused()).expect("something has it");
+            let layer = h.ctx.read_response(at).unwrap().layer_id;
+            assert_eq!(layer.order, egui::Order::Foreground);
+            seen.push(at);
+        }
+        let (a, b) = (seen[0], seen[1]);
+        assert_ne!(a, b);
+        assert_eq!(seen, [a, b, a, b, a, b, a]);
+    }
+
+    #[test]
+    fn only_one_shortcut_listens_at_a_time() {
+        let mut h = Harness::new();
+        let (mut a, mut b) = ("F9".to_string(), "F10".to_string());
+        let mut draw = |ui: &mut Ui| {
+            ui.input_mut(|i| i.focused = false);
+            hotkey_field(ui, &mut a, "a");
+            hotkey_field(ui, &mut b, "b");
+        };
+        h.frame(Vec::new(), Modifiers::NONE, &mut draw);
+        h.click_nth("Change", 0, &mut draw);
+        h.click_nth("Change", 0, &mut draw);
+        assert!(h.at("Cancel", 0).is_some() && h.at("Cancel", 1).is_none());
+        assert!(h.has("F9") && !h.has("F10"));
+    }
+
+    #[test]
     fn arrow_keys_move_a_slider() {
         let mut h = Harness::new();
         let mut value = 40;
@@ -2154,6 +2278,9 @@ mod keyboard_tests {
                     s.row("Quality", None, |ui| {
                         segmented(ui, &mut mode, &[(1, "High"), (2, "Low")]);
                     });
+                    s.row("File name", None, |ui| {
+                        text_box(ui, &mut String::new(), "", "e.g. clip", 200.0, 40);
+                    });
                 });
                 swatches(ui, &[[0xff, 0, 0]], Some([0xff, 0, 0]));
             });
@@ -2166,7 +2293,13 @@ mod keyboard_tests {
             .iter()
             .filter_map(|(_, n)| n.name().map(str::to_string))
             .collect();
-        for name in ["Start with Windows", "Quality, High", "Quality, Low", "Red"] {
+        for name in [
+            "Start with Windows",
+            "Quality, High",
+            "Quality, Low",
+            "File name",
+            "Red",
+        ] {
             assert!(said.iter().any(|s| s == name), "{name} is not in {said:?}");
         }
     }
