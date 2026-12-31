@@ -1784,7 +1784,7 @@ fn uninstall_section(app: &mut ScApp, ui: &mut Ui) {
 
     let (mut go, mut cancel) = (false, false);
     if asking && exe.is_some() {
-        let clips = gallery::summary(app).own;
+        let clips = app.gallery.all_paths().len();
         egui::Window::new("uninstall-window")
             .title_bar(false)
             .collapsible(false)
@@ -1871,13 +1871,8 @@ fn uninstall_section(app: &mut ScApp, ui: &mut Ui) {
     });
     if go {
         if wipe {
-            let (_, left) = gallery::delete_own_clips(app);
-            if left > 0 {
-                app.toast(
-                    format!("{left} of your clips couldn’t be moved to the Recycle Bin, so SimpleClip was not uninstalled."),
-                    ToastKind::Error,
-                );
-                return;
+            for path in app.gallery.all_paths() {
+                let _ = trash::delete(&path);
             }
         }
         if let Some(exe) = exe {

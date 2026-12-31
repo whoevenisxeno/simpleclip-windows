@@ -308,29 +308,6 @@ fn is_own(save: &sc_core::config::SaveSettings, path: &Path) -> bool {
     own.is_some() && own >= other
 }
 
-/// The clips and screenshots SimpleClip saved, read from the folders right
-/// now. Extra folders added to the library are never included.
-pub fn own_clips(app: &ScApp) -> Vec<PathBuf> {
-    look(&library_dirs(app))
-        .clips
-        .into_iter()
-        .map(|c| c.path)
-        .filter(|p| is_own(&app.cfg.save, p))
-        .collect()
-}
-
-/// Moves everything from `own_clips` to the Recycle Bin. Returns how many
-/// went and how many are still there.
-pub fn delete_own_clips(app: &mut ScApp) -> (usize, usize) {
-    let (went, left): (Vec<_>, Vec<_>) = own_clips(app).into_iter().partition(|p| delete(p));
-    for path in &went {
-        app.library.forget(path);
-        app.thumbs.forget(path);
-    }
-    app.gallery.rescan();
-    (went.len(), left.len())
-}
-
 /// Space taken by what SimpleClip saved. Extra folders added to the library
 /// hold other things, so they are not counted.
 pub fn own_bytes(app: &mut ScApp) -> u64 {
@@ -351,8 +328,6 @@ pub struct Summary {
     edited: usize,
     compressed: usize,
     own_bytes: u64,
-    /// Clips and screenshots SimpleClip saved, without extra folders.
-    pub own: usize,
     pub recent: Vec<Clip>,
     pub stats: crate::stats::Stats,
 }
@@ -378,14 +353,12 @@ pub fn summary(app: &mut ScApp) -> Rc<Summary> {
         edited: 0,
         compressed: 0,
         own_bytes: 0,
-        own: 0,
         recent: Vec::new(),
         stats: crate::stats::Stats::compute(&clips, lib, SystemTime::now(), offset),
     };
     for c in clips.iter() {
         if is_own(&key.save, &c.path) {
             s.own_bytes += c.bytes;
-            s.own += 1;
         }
         match kind_of(lib, &c.path) {
             ViewKind::Compressed => s.compressed += 1,
@@ -2163,17 +2136,6 @@ mod tests {
     }
 
     #[test]
-    fn uninstalling_only_offers_what_simpleclip_saved() {
-        let mut w = Window::new("own-clips");
-        let mine = w.home.join("holidays");
-        std::fs::create_dir_all(&mine).unwrap();
-        std::fs::write(mine.join("beach.mp4"), b"x").unwrap();
-        w.app.cfg.save.library_folders = vec![mine];
-        let clip = w.clip("Ace.mp4");
-        assert_eq!(own_clips(&w.app), [clip]);
-    }
-
-    #[test]
     fn a_drive_without_a_bin_is_recognised() {
         assert!(has_bin(&std::env::temp_dir().join("a.mp4")));
         assert!(!has_bin(Path::new(r"\\somewhere\share\a.mp4")));
@@ -2238,7 +2200,6 @@ mod tests {
         w.frame(Vec::new());
         assert_eq!(Rc::as_ptr(&summary(&mut w.app)), before);
         assert!(w.has("Edited  40") && w.has("Compressed  40"));
-        assert_eq!(summary(&mut w.app).own, 200);
     }
 
     fn g(p: &str) -> String {

@@ -514,10 +514,10 @@ impl ScApp {
             self.toast(text, if ok { ToastKind::Ok } else { ToastKind::Warn });
         }
         screens::sheet::show(self, ctx);
+        screens::gallery::ask_no_bin(self, ctx);
         // A button pressed on any screen gets its answer.
         screens::dashboard::addon_replies(self);
         screens::share::show(self, ctx);
-        screens::gallery::ask_no_bin(self, ctx);
         let update_open = self.updater.open;
         let star_busy = self.screen == Screen::Wizard || update_open;
         if self.shot.is_none() || self.star.is_showing() {
@@ -531,16 +531,16 @@ impl ScApp {
         if self.library.is_dirty() {
             ctx.request_repaint_after(Duration::from_millis(600));
         }
+        // Everything else asks for its own frames. This is for what only time
+        // changes, and for what Settings shows of other programs.
+        let live = self.screen == Screen::Settings && !self.thumbs.asleep;
+        ctx.request_repaint_after(if live { SETTINGS_EVERY } else { IDLE_EVERY });
         if self.gallery.opened != self.shown_opened {
             self.shown_opened = self.gallery.opened.clone();
             ctx.request_repaint();
         }
         self.show_toast(ctx);
         self.drive_shot(ctx);
-        // Everything else asks for its own frames. This is for what only time
-        // changes, and for what Settings shows of other programs.
-        let live = self.screen == Screen::Settings && !self.thumbs.asleep;
-        ctx.request_repaint_after(if live { SETTINGS_EVERY } else { IDLE_EVERY });
     }
 }
 
