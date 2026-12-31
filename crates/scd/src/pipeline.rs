@@ -107,7 +107,7 @@ impl AudioMode {
     }
 }
 
-const AUDIO_KBPS: u32 = 160;
+const AUDIO_KBPS: u32 = 192;
 
 fn output_size(w: u32, h: u32, max_h: Option<u32>) -> (u32, u32) {
     match max_h {
@@ -1008,7 +1008,7 @@ mod tests {
         secs: i64,
         event_ms: i64,
     ) -> Option<(AudioMeta, Vec<EncodedPacket>)> {
-        let mut enc = AacEncoder::new(48_000, 2, 128).ok()?;
+        let mut enc = AacEncoder::new(48_000, 2, AUDIO_KBPS).ok()?;
         let meta = AudioMeta {
             params: Arc::new(enc.codec_params().ok()?),
             rate: enc.rate(),

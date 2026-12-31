@@ -4,6 +4,7 @@ use ffmpeg_next::ffi;
 use sc_core::audio::AudioBuffer;
 use sc_core::encode::EncodedPacket;
 use sc_core::time::{frames_to_ns, Timestamp};
+use std::ffi::CStr;
 use std::ptr;
 
 pub struct AacEncoder {
@@ -32,9 +33,22 @@ impl AacEncoder {
                 base_ns: None,
                 samples_done: 0,
             };
-            if let Err(err) = e.open(bitrate_kbps as i64) {
+            // Windows' own encoder does the same for a third of the work, but it
+            // cuts the highs at low bitrates and some Windows lack it.
+            if bitrate_kbps < 160
+                || e.open(
+                    c"aac_mf",
+                    ffi::AVSampleFormat::AV_SAMPLE_FMT_S16,
+                    bitrate_kbps,
+                )
+                .is_err()
+            {
                 e.cleanup();
-                return Err(err);
+                e.open(
+                    c"aac",
+                    ffi::AVSampleFormat::AV_SAMPLE_FMT_FLTP,
+                    bitrate_kbps,
+                )?;
             }
             Ok(e)
         }
@@ -50,8 +64,12 @@ impl AacEncoder {
 }
 
 impl AacEncoder {
-    unsafe fn open(&mut self, bitrate: i64) -> Result<()> {
-        let name = std::ffi::CString::new("aac").unwrap();
+    unsafe fn open(
+        &mut self,
+        name: &CStr,
+        format: ffi::AVSampleFormat,
+        bitrate_kbps: u32,
+    ) -> Result<()> {
         let codec = ffi::avcodec_find_encoder_by_name(name.as_ptr());
         if codec.is_null() {
             return Err(Error::NoEncoder { codec: "aac" });
@@ -64,8 +82,8 @@ impl AacEncoder {
             });
         }
         (*self.ctx).sample_rate = self.rate;
-        (*self.ctx).sample_fmt = ffi::AVSampleFormat::AV_SAMPLE_FMT_FLTP;
-        (*self.ctx).bit_rate = bitrate * 1000;
+        (*self.ctx).sample_fmt = format;
+        (*self.ctx).bit_rate = bitrate_kbps as i64 * 1000;
         ffi::av_channel_layout_default(&mut (*self.ctx).ch_layout, self.channels);
         (*self.ctx).time_base = ffi::AVRational {
             num: 1,
@@ -110,7 +128,7 @@ impl AacEncoder {
     unsafe fn encode_frame(&mut self, interleaved: &[f32]) -> Result<Vec<EncodedPacket>> {
         let frame = ffi::av_frame_alloc();
         (*frame).nb_samples = self.frame_size as i32;
-        (*frame).format = ffi::AVSampleFormat::AV_SAMPLE_FMT_FLTP as i32;
+        (*frame).format = (*self.ctx).sample_fmt as i32;
         ffi::av_channel_layout_copy(&mut (*frame).ch_layout, &(*self.ctx).ch_layout);
         (*frame).sample_rate = self.rate;
         if ffi::av_frame_get_buffer(frame, 0) < 0 {
@@ -122,10 +140,17 @@ impl AacEncoder {
             });
         }
         let ch = self.channels as usize;
-        for c in 0..ch {
-            let plane = (*frame).data[c] as *mut f32;
-            for i in 0..self.frame_size {
-                *plane.add(i) = interleaved[i * ch + c];
+        if (*self.ctx).sample_fmt == ffi::AVSampleFormat::AV_SAMPLE_FMT_S16 {
+            let out = std::slice::from_raw_parts_mut((*frame).data[0].cast(), interleaved.len());
+            for (o, s) in out.iter_mut().zip(interleaved) {
+                *o = (s * 32_768.0).round() as i16;
+            }
+        } else {
+            for c in 0..ch {
+                let plane = (*frame).data[c] as *mut f32;
+                for i in 0..self.frame_size {
+                    *plane.add(i) = interleaved[i * ch + c];
+                }
             }
         }
         (*frame).pts = self.samples_done;
