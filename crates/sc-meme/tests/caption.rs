@@ -89,6 +89,6 @@ fn problems_come_back_as_an_error_line() {
 
 #[test]
 fn version_and_uninstall_work() {
-    assert_eq!(run(&["--version"]).trim(), "1.0.0");
+    assert_eq!(run(&["--version"]).trim(), env!("CARGO_PKG_VERSION"));
     assert_eq!(run(&["--uninstall"]), "");
 }

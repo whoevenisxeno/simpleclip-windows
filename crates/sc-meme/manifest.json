@@ -1,6 +1,6 @@
 {
   "name": "meme",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "title": "Meme captions",
   "about": "Adds big top and bottom text to a copy of a clip, like a classic meme.",
   "exe": "sc-meme.exe",
