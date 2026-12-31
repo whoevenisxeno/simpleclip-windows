@@ -1,3 +1,5 @@
+use crate::app::{ScApp, ToastKind};
+use crate::screens::gallery;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
@@ -18,7 +20,7 @@ impl Kind {
     pub fn label(self) -> &'static str {
         match self {
             Kind::Original => "Original",
-            Kind::Trimmed => "Trimmed",
+            Kind::Trimmed => "Edited",
             Kind::Compressed => "Compressed",
         }
     }
@@ -144,6 +146,233 @@ pub fn plan(items: Vec<Item>) -> Plan {
         .filter(|g| !g.remove.is_empty())
         .collect();
     Plan { remove, groups }
+}
+
+/// What a clean-up did.
+#[derive(Debug, Default, PartialEq)]
+pub struct Outcome {
+    /// Each clip that went, with the copies of it that stay.
+    moved: Vec<(Item, Vec<PathBuf>)>,
+    /// Clips that could not be moved to the Recycle Bin.
+    left: usize,
+    /// Clips that stay because a copy of them is broken.
+    spared: usize,
+}
+
+const SHORTEST: f64 = 0.5;
+
+fn made_from(copy: &str, source: &str) -> bool {
+    std::iter::successors(source_of(copy), |s| source_of(s)).any(|s| s == source)
+}
+
+/// Whether a copy opens and is as long as it should be. Compressing keeps the
+/// length, an edit can change it.
+fn plays(copy: &Item, group: &Group, secs: &dyn Fn(&Path) -> Option<f64>) -> bool {
+    let Some(len) = secs(&copy.path).filter(|s| *s >= SHORTEST) else {
+        return false;
+    };
+    let stem = stem_of(&copy.path);
+    let source = strip_compress(&stem)
+        .and_then(|s| group.remove.iter().find(|i| stem_of(&i.path) == s))
+        .and_then(|i| secs(&i.path));
+    source.is_none_or(|was| (was - len).abs() <= (was * 0.03).max(1.0))
+}
+
+fn clean(
+    plan: &Plan,
+    secs: &dyn Fn(&Path) -> Option<f64>,
+    delete: &dyn Fn(&Path) -> bool,
+) -> Outcome {
+    let mut out = Outcome::default();
+    for g in &plan.groups {
+        let kept: Vec<(String, &Item, bool)> = g
+            .keep
+            .iter()
+            .map(|k| (stem_of(&k.path), k, plays(k, g, secs)))
+            .collect();
+        for item in &g.remove {
+            let stem = stem_of(&item.path);
+            let copies: Vec<_> = kept.iter().filter(|k| made_from(&k.0, &stem)).collect();
+            if copies.is_empty() || copies.iter().any(|k| !k.2) {
+                out.spared += 1;
+            } else if delete(&item.path) {
+                let copies = copies.iter().map(|k| k.1.path.clone()).collect();
+                out.moved.push((item.clone(), copies));
+            } else if item.path.exists() {
+                out.left += 1;
+            }
+        }
+    }
+    out
+}
+
+/// Removes the duplicates that were agreed to, checking the copies first.
+pub fn start(app: &mut ScApp) {
+    let Some(plan) = app.settings.dupes.take() else {
+        return;
+    };
+    let (tx, rx) = crossbeam_channel::bounded(1);
+    let ctx = app.thumbs.ctx.clone();
+    std::thread::spawn(move || {
+        let _ = tx.send(clean(&plan, &crate::lengths::secs, &gallery::delete));
+        ctx.request_repaint();
+    });
+    app.cleaning = Some(rx);
+    app.toast("Checking that the copies play first…", ToastKind::Warn);
+}
+
+pub fn poll(app: &mut ScApp) {
+    use crossbeam_channel::TryRecvError;
+    let out = match app.cleaning.as_ref().map(|rx| rx.try_recv()) {
+        None | Some(Err(TryRecvError::Empty)) => return,
+        Some(Err(TryRecvError::Disconnected)) => {
+            app.cleaning = None;
+            app.gallery.rescan();
+            app.toast("Couldn’t finish removing duplicates", ToastKind::Error);
+            return;
+        }
+        Some(Ok(out)) => out,
+    };
+    app.cleaning = None;
+    for (item, copies) in &out.moved {
+        for copy in copies {
+            app.library.inherit(&item.path, copy);
+        }
+        app.library.forget(&item.path);
+        app.thumbs.forget(&item.path);
+    }
+    app.gallery.rescan();
+    let (text, fine) = said(&out);
+    app.toast(text, if fine { ToastKind::Ok } else { ToastKind::Warn });
+}
+
+fn said(out: &Outcome) -> (String, bool) {
+    let clips = |n: usize| match n {
+        1 => "1 clip".to_string(),
+        n => format!("{n} clips"),
+    };
+    let freed = out.moved.iter().map(|(i, _)| i.bytes).sum();
+    let mut text = format!(
+        "Moved {} to the Recycle Bin ({} freed).",
+        clips(out.moved.len()),
+        gallery::size_label(freed)
+    );
+    if out.left > 0 {
+        text += &format!(" {} couldn’t be moved and stay.", clips(out.left));
+    }
+    if out.spared > 0 {
+        text += &format!(
+            " {} stay because the smaller copy doesn’t play properly.",
+            clips(out.spared)
+        );
+    }
+    (text, out.left + out.spared == 0)
+}
+
+#[cfg(test)]
+mod clean_tests {
+    use super::*;
+    use std::cell::RefCell;
+
+    fn run(clips: &[(&str, Option<f64>)], stuck: &str) -> (Vec<String>, Outcome) {
+        let path = |n: &str| PathBuf::from(format!("C:/Clips/{n}.mp4"));
+        let known: HashMap<PathBuf, Option<f64>> =
+            clips.iter().map(|(n, s)| (path(n), *s)).collect();
+        let items = clips.iter().map(|(n, _)| Item {
+            path: path(n),
+            bytes: 10,
+        });
+        let gone = RefCell::new(Vec::new());
+        let out = clean(&plan(items.collect()), &|p| known[p], &|p| {
+            let stem = stem_of(p);
+            let went = stem != stuck;
+            if went {
+                gone.borrow_mut().push(stem);
+            }
+            went
+        });
+        (gone.into_inner(), out)
+    }
+
+    #[test]
+    fn a_copy_that_does_not_open_keeps_everything_it_came_from() {
+        let (gone, out) = run(
+            &[
+                ("a", Some(30.0)),
+                ("a-trim", Some(9.0)),
+                ("a-trim-10mb", None),
+            ],
+            "",
+        );
+        assert!(gone.is_empty());
+        assert_eq!(out.spared, 2);
+        assert!(!said(&out).1);
+    }
+
+    #[test]
+    fn a_compressed_copy_that_was_cut_short_is_not_trusted() {
+        assert!(run(&[("a", Some(60.0)), ("a-10mb", Some(20.0))], "")
+            .0
+            .is_empty());
+        assert_eq!(
+            run(&[("a", Some(60.0)), ("a-10mb", Some(59.6))], "").0,
+            ["a"]
+        );
+        assert!(run(&[("a", Some(60.0)), ("a-trim", Some(0.1))], "")
+            .0
+            .is_empty());
+        assert_eq!(
+            run(&[("a", Some(60.0)), ("a-trim", Some(4.0))], "").0,
+            ["a"]
+        );
+    }
+
+    #[test]
+    fn a_broken_original_does_not_hold_up_its_good_copy() {
+        assert_eq!(run(&[("a", None), ("a-10mb", Some(30.0))], "").0, ["a"]);
+    }
+
+    #[test]
+    fn one_group_never_decides_for_another() {
+        let (gone, out) = run(
+            &[
+                ("a", Some(30.0)),
+                ("a-10mb", None),
+                ("b", Some(30.0)),
+                ("b-10mb", Some(30.0)),
+            ],
+            "",
+        );
+        assert_eq!(gone, ["b"]);
+        assert_eq!(out.spared, 1);
+        assert_eq!(out.moved[0].1, [PathBuf::from("C:/Clips/b-10mb.mp4")]);
+    }
+
+    #[test]
+    fn the_kept_copy_gets_the_note_and_bookmarks_of_what_went() {
+        let mut w = crate::app::headless::Window::new("dupes");
+        let (a, b) = (w.clip("Ace.mp4"), w.clip("Ace-10mb.mp4"));
+        w.app.library.set_note(&a, "the 1v4");
+        let id = w.app.library.add_bookmark("Clutch", [1, 2, 3]);
+        w.app.library.toggle_bookmark(&a, id);
+        let (tx, rx) = crossbeam_channel::bounded(1);
+        w.app.cleaning = Some(rx);
+        let item = Item {
+            path: a.clone(),
+            bytes: 10,
+        };
+        let moved = vec![(item, vec![b.clone()])];
+        tx.send(Outcome {
+            moved,
+            ..Default::default()
+        })
+        .unwrap();
+        w.frame(Vec::new());
+        assert_eq!(w.app.library.note(&b), "the 1v4");
+        assert_eq!(w.app.library.bookmarks_of(&b).len(), 1);
+        assert!(w.app.library.meta(&a).is_none());
+        assert!(w.app.toast.is_some());
+    }
 }
 
 #[cfg(test)]

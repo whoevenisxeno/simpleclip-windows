@@ -483,6 +483,11 @@ impl Shop {
         self.save_due(SAVE_AFTER)
     }
 
+    /// Writes what was changed without waiting for the typing to stop.
+    pub fn flush_now(&mut self) -> Option<String> {
+        self.save_due(Duration::ZERO)
+    }
+
     fn save_due(&mut self, after: Duration) -> Option<String> {
         if self.frozen {
             self.dirty.clear();
@@ -1535,7 +1540,7 @@ mod tests {
         shop.touch("roulette");
         assert_eq!(shop.save_due(Duration::from_secs(60)), None);
         assert!(!dir.join(store::SETTINGS).exists());
-        assert_eq!(shop.save_due(Duration::ZERO), None);
+        assert_eq!(shop.flush_now(), None);
         assert_eq!(
             store::read_settings(&dir).get("old-first"),
             Some(&Value::Bool(false))

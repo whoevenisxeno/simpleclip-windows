@@ -5,6 +5,7 @@ use crate::widgets;
 use egui::{pos2, vec2, Align, Align2, FontId, Layout, RichText, Sense, Stroke, Ui};
 use sc_core::capture::CaptureState;
 use sc_core::ipc::{Request, Response, StatusReport};
+use std::time::{Duration, Instant};
 
 pub fn view(app: &mut ScApp, ui: &mut Ui) {
     match app.link.clone() {
@@ -13,39 +14,132 @@ pub fn view(app: &mut ScApp, ui: &mut Ui) {
     }
 }
 
+const START_WAIT: Duration = Duration::from_secs(15);
+
+/// How starting the service is going.
+#[derive(Clone, Copy, Default, PartialEq)]
+pub enum Start {
+    #[default]
+    No,
+    Since(Instant),
+    Failed,
+}
+
 fn offline(app: &mut ScApp, ui: &mut Ui) {
-    let _ = app;
     let p = pal_ui(ui);
+    if let Start::Since(t) = app.start {
+        match START_WAIT.checked_sub(t.elapsed()) {
+            Some(left) => ui.ctx().request_repaint_after(left),
+            None => app.start = Start::Failed,
+        }
+    }
+    let (title, text, button) = match app.start {
+        Start::No => (
+            "SimpleClip isn’t running",
+            "Nothing is being recorded. Start it to be able to save clips.",
+            Some("Start SimpleClip"),
+        ),
+        Start::Since(_) => ("Starting SimpleClip…", "This takes a few seconds.", None),
+        Start::Failed => (
+            "Couldn’t start SimpleClip.",
+            "Try again. If it keeps happening, restart the PC, or make a report under Settings, System.",
+            Some("Try again"),
+        ),
+    };
     widgets::page_title(ui, "Home", None);
     widgets::card(ui, |ui| {
         ui.add_space(18.0);
         ui.vertical_centered(|ui| {
             ui.label(
-                RichText::new("SimpleClip isn’t running")
+                RichText::new(title)
                     .font(FontId::new(16.0, theme::semibold()))
                     .color(p.text),
             );
             ui.add_space(4.0);
-            widgets::secondary(
-                ui,
-                "The background service keeps your replay buffer. Start it to begin.",
-            );
+            widgets::secondary(ui, text);
+            let Some(button) = button else { return };
             ui.add_space(14.0);
-            if widgets::primary_button(ui, Some(icon::PLAY), "Start SimpleClip").clicked() {
-                crate::daemon::spawn_daemon();
+            if widgets::primary_button(ui, Some(icon::PLAY), button).clicked() {
+                app.start = if crate::daemon::spawn_daemon() {
+                    Start::Since(Instant::now())
+                } else {
+                    Start::Failed
+                };
             }
         });
         ui.add_space(18.0);
     });
 }
 
+/// What the service is doing, for everything the window says about it.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Standing {
+    Covered,
+    Waiting,
+    Paused,
+    /// Nothing is recorded although it should be, and why if that is known.
+    NotRecording(Option<String>),
+}
+
+pub fn standing(s: &StatusReport) -> Standing {
+    // shortcut: read by name because older services do not send it, use the
+    // field itself once StatusReport has one.
+    let problem = serde_json::to_value(s)
+        .ok()
+        .and_then(|v| Some(v.get("problem")?.as_str()?.to_string()));
+    standing_of(s.state, s.waiting, problem)
+}
+
+fn standing_of(state: CaptureState, waiting: bool, problem: Option<String>) -> Standing {
+    match state {
+        CaptureState::Paused => Standing::Paused,
+        _ if problem.is_some() => Standing::NotRecording(problem),
+        CaptureState::Stopped => Standing::NotRecording(None),
+        CaptureState::Active if waiting => Standing::Waiting,
+        CaptureState::Active => Standing::Covered,
+    }
+}
+
+impl Standing {
+    fn heading(&self) -> &'static str {
+        match self {
+            Standing::Covered => "You’re covered",
+            Standing::Waiting => "Waiting for a game",
+            Standing::Paused => "Paused",
+            Standing::NotRecording(_) => "Not recording",
+        }
+    }
+
+    fn line(&self, ready: u32, secs: u32) -> String {
+        match self {
+            Standing::Paused => {
+                "Nothing is being recorded, and no clips can be saved until you resume.".into()
+            }
+            Standing::Waiting => "Recording starts by itself when a game opens.".into(),
+            Standing::NotRecording(Some(why)) => {
+                format!(
+                    "No clips can be saved right now: {}.",
+                    why.trim_end_matches('.')
+                )
+            }
+            Standing::NotRecording(None) => {
+                "No clips can be saved right now. Check that the right screen is chosen.".into()
+            }
+            Standing::Covered if ready >= secs => {
+                format!("The last {ready} seconds of your screen are ready to keep.")
+            }
+            Standing::Covered => format!("Filling up to {secs} seconds."),
+        }
+    }
+}
+
 fn online(app: &mut ScApp, ui: &mut Ui, s: &StatusReport) {
     let top = ui.cursor().top();
-    let paused = s.state == CaptureState::Paused;
+    let now = standing(s);
 
-    header(app, ui, paused, s.waiting);
+    header(app, ui, &now);
     storage_warning(app, ui);
-    hero(app, ui, s, paused);
+    hero(app, ui, s, &now);
     ui.add_space(22.0);
     specs(app, ui, s);
     ui.add_space(22.0);
@@ -56,22 +150,17 @@ fn online(app: &mut ScApp, ui: &mut Ui, s: &StatusReport) {
     insights(app, ui);
 }
 
-fn header(app: &ScApp, ui: &mut Ui, paused: bool, waiting: bool) {
+fn header(app: &ScApp, ui: &mut Ui, now: &Standing) {
     let p = pal_ui(ui);
     ui.horizontal(|ui| {
         ui.label(
-            RichText::new(if paused {
-                "Paused"
-            } else if waiting {
-                "Waiting for a game"
-            } else {
-                "You’re covered"
-            })
-            .font(FontId::new(28.0, theme::semibold()))
-            .color(p.text),
+            RichText::new(now.heading())
+                .font(FontId::new(28.0, theme::semibold()))
+                .color(p.text),
         );
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            if !paused && !app.cfg.hotkeys.save.is_empty() {
+            let can_save = matches!(now, Standing::Covered | Standing::Waiting);
+            if can_save && !app.cfg.hotkeys.save.is_empty() {
                 ui.label(
                     RichText::new("saves from any game")
                         .size(13.0)
@@ -128,7 +217,8 @@ pub fn fold_gap(view: f32, used: f32) -> f32 {
 
 fn insights(app: &mut ScApp, ui: &mut Ui) {
     let p = pal_ui(ui);
-    let st = crate::screens::gallery::stats(app);
+    let summary = crate::screens::gallery::summary(app);
+    let st = &summary.stats;
     let head = ui.horizontal(|ui| {
         ui.label(
             RichText::new("Your stats")
@@ -153,7 +243,7 @@ fn insights(app: &mut ScApp, ui: &mut Ui) {
             Align2::RIGHT_CENTER,
             "Scroll down for more",
             FontId::new(12.5, egui::FontFamily::Proportional),
-            p.accent.linear_multiply(a),
+            p.text_2.linear_multiply(a),
         );
     }
     ui.add_space(8.0);
@@ -219,7 +309,7 @@ fn insights(app: &mut ScApp, ui: &mut Ui) {
             l.split_once(", ")
                 .map(|(a, b)| (a.to_string(), b.to_string()))
         })
-        .unwrap_or_else(|| ("\u{2013}".into(), String::new()));
+        .unwrap_or_else(|| ("None yet".into(), String::new()));
     ui.horizontal_top(|ui| {
         ui.spacing_mut().item_spacing.x = gap;
         panel(ui, half, "Last 14 days", |ui| days_chart(ui, &st.days));
@@ -238,7 +328,7 @@ fn insights(app: &mut ScApp, ui: &mut Ui) {
                 "Busiest day",
                 st.busiest
                     .map(|b| plural(b.1, "clip", "clips"))
-                    .unwrap_or_else(|| "\u{2013}".into()),
+                    .unwrap_or_else(|| "None yet".into()),
                 st.busiest
                     .map(|b| crate::stats::short_date(b.0))
                     .unwrap_or_default(),
@@ -246,30 +336,11 @@ fn insights(app: &mut ScApp, ui: &mut Ui) {
             ("You usually clip", when.0, when.1),
             (
                 "Edited",
-                (st.edited + st.compressed).to_string(),
-                format!("{} trimmed, {} compressed", st.edited, st.compressed),
+                st.edited.to_string(),
+                format!("and {} compressed", st.compressed),
             ),
         ],
     );
-    ui.add_space(gap);
-    let games = st.games.iter().filter(|g| g.0 != "Everything else").count();
-    widgets::card(ui, |ui| {
-        ui.horizontal_wrapped(|ui| {
-            ui.spacing_mut().item_spacing.x = 6.0;
-            let bits = [
-                plural(st.clips + st.edited + st.compressed, "video", "videos"),
-                plural(games, "game", "games"),
-                plural(st.marked, "bookmarked clip", "bookmarked clips"),
-                format!("{} on disk", size(st.bytes)),
-            ];
-            for (i, b) in bits.iter().enumerate() {
-                if i > 0 {
-                    ui.label(RichText::new("\u{00B7}").color(p.text_3));
-                }
-                ui.label(RichText::new(b).size(13.0).color(p.text_2));
-            }
-        });
-    });
 }
 
 fn big_tile(ui: &mut Ui, w: f32, label: &str, value: &str, sub: &str) {
@@ -455,11 +526,14 @@ fn games_chart(ui: &mut Ui, games: &[(String, usize)]) {
 }
 
 /// How full the buffer is, and the three things you can do with it.
-fn hero(app: &mut ScApp, ui: &mut Ui, s: &StatusReport, paused: bool) {
+fn hero(app: &mut ScApp, ui: &mut Ui, s: &StatusReport, now: &Standing) {
+    let paused = *now == Standing::Paused;
+    let stuck = matches!(now, Standing::NotRecording(_));
+    let busy = answer_is_slow(app, ui.ctx());
     let p = pal_ui(ui);
     ui.horizontal_top(|ui| {
         ui.spacing_mut().item_spacing.x = 34.0;
-        ring(ui, s.buffer_fill, s.buffer_secs, paused, s.waiting);
+        ring(ui, s.buffer_fill, s.buffer_secs, now);
 
         ui.vertical(|ui| {
             let ready = (s.buffer_fill.clamp(0.0, 1.0) * s.buffer_secs as f32).round() as u32;
@@ -469,20 +543,30 @@ fn hero(app: &mut ScApp, ui: &mut Ui, s: &StatusReport, paused: bool) {
                     .font(FontId::new(22.0, theme::semibold()))
                     .color(p.text),
             );
-            let line = if paused {
-                "Nothing is being recorded, and no clips can be saved until you resume.".to_string()
-            } else if s.waiting {
-                "Recording starts by itself when a game opens.".to_string()
-            } else if ready >= s.buffer_secs {
-                format!("The last {ready} seconds of your screen are ready to keep.")
-            } else {
-                format!("Filling up to {} seconds.", s.buffer_secs)
-            };
+            let line = now.line(ready, s.buffer_secs);
             ui.add(egui::Label::new(RichText::new(line).size(13.0).color(p.text_2)).wrap());
             ui.add_space(14.0);
             ui.horizontal_wrapped(|ui| {
                 ui.spacing_mut().item_spacing = vec2(10.0, 10.0);
                 use widgets::Tone;
+                if busy {
+                    ui.disable();
+                }
+                if stuck {
+                    if widgets::sized_button(
+                        ui,
+                        Tone::Primary,
+                        Some(icon::SETTINGS),
+                        "Choose the screen",
+                        46.0,
+                    )
+                    .clicked()
+                    {
+                        app.settings.tab = crate::screens::settings::Tab::Capture;
+                        app.goto(Screen::Settings);
+                    }
+                    return;
+                }
                 if !paused
                     && widgets::sized_button(ui, Tone::Primary, Some(icon::SAVE), "Save clip", 46.0)
                         .clicked()
@@ -512,7 +596,7 @@ const RING: f32 = 196.0;
 
 /// The buffer as a dial: it only redraws when the amount changes, so it costs
 /// next to nothing.
-fn ring(ui: &mut Ui, fill: f32, secs: u32, paused: bool, waiting: bool) {
+fn ring(ui: &mut Ui, fill: f32, secs: u32, now: &Standing) {
     let p = pal_ui(ui);
     let fill = fill.clamp(0.0, 1.0);
     let (rect, _) = ui.allocate_exact_size(vec2(RING, RING), Sense::hover());
@@ -541,11 +625,8 @@ fn ring(ui: &mut Ui, fill: f32, secs: u32, paused: bool, waiting: bool) {
         );
     }
     ui.painter().circle_stroke(c, r, Stroke::new(w, p.card_hi));
-    let color = if paused || waiting {
-        p.orange
-    } else {
-        p.accent
-    };
+    let covered = *now == Standing::Covered;
+    let color = if covered { p.accent } else { p.orange };
     if t > 0.003 {
         let n = ((t * 120.0) as usize).max(2);
         let end = start + std::f32::consts::TAU * t;
@@ -564,17 +645,15 @@ fn ring(ui: &mut Ui, fill: f32, secs: u32, paused: bool, waiting: bool) {
         Align2::CENTER_CENTER,
         crate::lengths::label(ready as f64),
         FontId::new(40.0, theme::semibold()),
-        if paused || waiting { p.text_3 } else { p.text },
+        if covered { p.text } else { p.text_3 },
     );
     ui.painter().text(
         pos2(c.x, c.y + 24.0),
         Align2::CENTER_CENTER,
-        if paused {
-            "Paused".to_string()
-        } else if waiting {
-            "Resting".to_string()
-        } else {
-            format!("{:.0}% buffered", fill * 100.0)
+        match now {
+            Standing::Covered => format!("{:.0}% buffered", fill * 100.0),
+            Standing::Waiting => "Resting".into(),
+            _ => now.heading().into(),
         },
         FontId::new(12.0, egui::FontFamily::Proportional),
         p.text_2,
@@ -592,7 +671,7 @@ fn specs(app: &ScApp, ui: &mut Ui, s: &StatusReport) {
             "Qsv" => "Intel QuickSync".to_string(),
             other => other.to_string(),
         })
-        .unwrap_or_else(|| "\u{2013}".into());
+        .unwrap_or_else(|| "None yet".into());
     let display = s
         .monitor
         .as_ref()
@@ -602,7 +681,7 @@ fn specs(app: &ScApp, ui: &mut Ui, s: &StatusReport) {
                 m.width, m.height, app.cfg.capture.target_fps
             )
         })
-        .unwrap_or_else(|| "\u{2013}".into());
+        .unwrap_or_else(|| "None yet".into());
     let audio = match (app.cfg.audio.desktop_enabled, app.cfg.audio.mic_enabled) {
         (true, true) => "System and mic",
         (true, false) => "System sound",
@@ -661,7 +740,8 @@ fn specs(app: &ScApp, ui: &mut Ui, s: &StatusReport) {
 
 fn recent(app: &mut ScApp, ui: &mut Ui) {
     let p = pal_ui(ui);
-    let clips = crate::screens::gallery::recent_clips(app, 4);
+    let summary = crate::screens::gallery::summary(app);
+    let clips = &summary.recent;
     ui.horizontal(|ui| {
         ui.label(
             RichText::new("Recent clips")
@@ -683,10 +763,18 @@ fn recent(app: &mut ScApp, ui: &mut Ui) {
     });
     ui.add_space(6.0);
     if clips.is_empty() {
+        if crate::screens::gallery::lost_folder(app, ui) {
+            return;
+        }
+        let text = if crate::screens::gallery::loading(app) {
+            "Looking for your clips…".to_string()
+        } else {
+            crate::screens::gallery::how_to_clip(app, "save your first clip.")
+        };
         widgets::card(ui, |ui| {
             ui.vertical_centered(|ui| {
                 ui.add_space(10.0);
-                widgets::secondary(ui, "Nothing saved yet. Your first clip will show up here.");
+                widgets::secondary(ui, text);
                 ui.add_space(10.0);
             });
         });
@@ -701,13 +789,13 @@ fn recent(app: &mut ScApp, ui: &mut Ui) {
             ui.vertical(|ui| {
                 ui.set_width(w);
                 ui.spacing_mut().item_spacing.y = 6.0;
-                let resp = crate::screens::gallery::preview(app, ui, &clip, vec2(w, h));
+                let resp = crate::screens::gallery::preview(app, ui, clip, vec2(w, h));
                 if resp.clicked() {
                     crate::screens::gallery::play(app, &clip.path);
                 }
                 ui.add(
                     egui::Label::new(
-                        RichText::new(crate::screens::gallery::recent_title(&clip))
+                        RichText::new(crate::screens::gallery::recent_title(clip))
                             .font(FontId::new(13.0, theme::semibold()))
                             .color(p.text),
                     )
@@ -723,14 +811,47 @@ fn recent(app: &mut ScApp, ui: &mut Ui) {
     });
 }
 
+/// A question to the service and when it was asked.
+pub type Asked = (
+    Instant,
+    crossbeam_channel::Receiver<Result<Response, String>>,
+);
+
+const SLOW: Duration = Duration::from_millis(300);
+
 fn send(app: &mut ScApp, req: Request) {
-    match crate::daemon::request(req) {
-        Ok(Response::Saved { .. }) => {
-            app.gallery.rescan();
+    if app.asked.is_none() {
+        let rx = crate::daemon::ask(req, &app.thumbs.ctx);
+        app.asked = Some((Instant::now(), rx));
+    }
+}
+
+/// Whether an answer takes long enough to grey the buttons out.
+fn answer_is_slow(app: &ScApp, ctx: &egui::Context) -> bool {
+    let Some((since, _)) = &app.asked else {
+        return false;
+    };
+    match SLOW.checked_sub(since.elapsed()) {
+        Some(left) => {
+            ctx.request_repaint_after(left);
+            false
         }
-        Ok(Response::Error { message }) => app.toast(message, ToastKind::Warn),
-        Ok(_) => {}
-        Err(e) => app.toast(e.to_string(), ToastKind::Error),
+        None => true,
+    }
+}
+
+pub fn take_answer(app: &mut ScApp) {
+    use crossbeam_channel::TryRecvError;
+    let got = match app.asked.as_ref().map(|(_, rx)| rx.try_recv()) {
+        None | Some(Err(TryRecvError::Empty)) => return,
+        Some(got) => got,
+    };
+    app.asked = None;
+    match got {
+        Ok(Ok(Response::Saved { .. })) => app.gallery.rescan(),
+        Ok(Ok(Response::Error { message })) => app.toast(message, ToastKind::Warn),
+        Ok(Err(e)) => app.toast(e, ToastKind::Error),
+        _ => {}
     }
 }
 
@@ -812,6 +933,78 @@ fn addon_buttons(app: &mut ScApp, ui: &mut Ui) {
     });
     if let Some(h) = hit.and_then(|i| list.get(i)) {
         crate::screens::sheet::start_addon(app, h, None, ui.ctx());
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::app::headless::Window;
+
+    #[test]
+    fn home_only_says_covered_while_something_is_recorded() {
+        use CaptureState::*;
+        let why = || Some("no video arrives".to_string());
+        assert_eq!(standing_of(Active, false, None), Standing::Covered);
+        assert_eq!(standing_of(Active, true, None), Standing::Waiting);
+        assert_eq!(standing_of(Paused, false, why()), Standing::Paused);
+        assert_eq!(
+            standing_of(Stopped, false, None),
+            Standing::NotRecording(None)
+        );
+        let stuck = standing_of(Active, false, why());
+        assert_eq!(stuck.heading(), "Not recording");
+        assert!(stuck.line(30, 30).ends_with(": no video arrives."));
+        for (state, says) in [
+            (Active, "You’re covered"),
+            (Paused, "Paused"),
+            (Stopped, "Not recording"),
+        ] {
+            let mut w = Window::new("standing");
+            w.connect(state);
+            w.until(says);
+            assert_eq!(w.has("You’re covered"), state == Active);
+            assert_eq!(w.has("Save clip"), state == Active);
+        }
+    }
+
+    #[test]
+    fn starting_says_so_and_then_says_that_it_failed() {
+        let mut w = Window::new("starting");
+        w.until("SimpleClip isn’t running");
+        w.app.start = Start::Since(Instant::now());
+        w.frame(Vec::new());
+        assert!(w.has("Starting SimpleClip…") && !w.has("Start SimpleClip"));
+        assert!(w.next <= START_WAIT);
+        w.app.start = Start::Since(Instant::now().checked_sub(START_WAIT).unwrap());
+        w.frame(Vec::new());
+        assert!(w.has("Couldn’t start SimpleClip.") && w.has("Try again"));
+        w.connect(CaptureState::Active);
+        w.until("You’re covered");
+        w.tx.send(Link::Disconnected).unwrap();
+        w.until("SimpleClip isn’t running");
+    }
+
+    #[test]
+    fn the_window_goes_on_while_an_answer_is_waited_for() {
+        let mut w = Window::new("asking");
+        w.connect(CaptureState::Active);
+        w.until("Save clip");
+        let (tx, rx) = crossbeam_channel::bounded(1);
+        w.app.asked = Some((Instant::now(), rx));
+        w.frame(Vec::new());
+        assert!(w.has("Save clip"));
+        let message = "nothing buffered yet".to_string();
+        tx.send(Ok(Response::Error { message })).unwrap();
+        w.until("nothing buffered yet");
+        assert!(w.app.asked.is_none());
+    }
+
+    #[test]
+    fn a_first_clip_is_explained_on_home() {
+        let mut w = Window::new("first");
+        w.connect(CaptureState::Active);
+        w.until("save your first clip.");
     }
 }
 

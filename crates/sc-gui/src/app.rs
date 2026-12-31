@@ -63,10 +63,16 @@ pub struct ScApp {
     pub presets: Vec<crate::presets::Preset>,
     pub share: Option<crate::screens::share::ShareState>,
     pub updater: crate::update::Updater,
+    pub start: screens::dashboard::Start,
+    pub asked: Option<screens::dashboard::Asked>,
+    pub cleaning: Option<crossbeam_channel::Receiver<crate::dupes::Outcome>>,
     shot: Option<Shot>,
     tags_read: Option<Instant>,
     pages: crate::page::Pages,
     asks_read: Option<Instant>,
+    watch: crate::hostapi::Watch,
+    config: config_io::File,
+    config_read: Option<Instant>,
     /// Where to return to when an add-on's page is done.
     pub back_to: Option<Screen>,
 }
@@ -193,7 +199,6 @@ impl ScApp {
             &cfg.general.theme,
             cfg.general.accent.as_deref(),
         );
-        let applied_look = (cfg.general.theme.clone(), cfg.general.accent.clone());
         let mut updated_from = None;
         if shot.is_none() {
             std::thread::spawn(crate::update::clean_old_downloads);
@@ -213,13 +218,48 @@ impl ScApp {
         } else {
             Screen::Wizard
         };
+        let mut app = Self::assemble(&cc.egui_ctx, cfg, rx, shot);
+        app.screen = screen;
+        app.start = screens::dashboard::Start::Since(Instant::now());
+        if app.shot.is_some() {
+            app.settings.addon.demo(true);
+        }
+        let failed = app.shot.is_none().then(crate::update::take_failed);
+        if let Some(version) = failed.flatten() {
+            app.updater.after_failure();
+            app.toast(
+                format!(
+                    "SimpleClip {version} couldn’t be installed, so you still have {}. Try again, or get it from the release page.",
+                    env!("CARGO_PKG_VERSION")
+                ),
+                ToastKind::Error,
+            );
+        } else if updated_from.is_some() {
+            app.toast(
+                format!("SimpleClip updated to {}", env!("CARGO_PKG_VERSION")),
+                ToastKind::Ok,
+            );
+        }
+        app
+    }
+
+    fn assemble(
+        ctx: &egui::Context,
+        cfg: Config,
+        link_rx: crossbeam_channel::Receiver<Link>,
+        shot: Option<Shot>,
+    ) -> Self {
+        let mut library = crate::library::Library::load();
+        let (presets, presets_problem) = crate::presets::load();
+        let problem = library.problem.take().or(presets_problem);
         let mut app = Self {
+            applied_look: (cfg.general.theme.clone(), cfg.general.accent.clone()),
             saved_cfg: cfg.clone(),
             cfg,
             autosave: AutoSave::default(),
             link: Link::Disconnected,
-            link_rx: rx,
-            screen,
+            link_rx,
+            screen: Screen::Dashboard,
             wizard: Default::default(),
             toast: None,
             fitted: false,
@@ -228,29 +268,28 @@ impl ScApp {
             editor: Default::default(),
             settings: Default::default(),
             shown_opened: None,
-            thumbs: crate::thumbs::Thumbs::new(cc.egui_ctx.clone()),
-            library: crate::library::Library::load(),
+            thumbs: crate::thumbs::Thumbs::new(ctx.clone()),
+            library,
             sheet: Default::default(),
             star: Default::default(),
-            applied_look,
             icon_stale: true,
-            presets: crate::presets::load(),
+            presets,
             share: None,
             updater: Default::default(),
+            start: Default::default(),
+            asked: None,
+            cleaning: None,
             shot,
             tags_read: None,
             pages: Default::default(),
             asks_read: None,
+            watch: Default::default(),
+            config: config_io::File::new(config_io::path()),
+            config_read: None,
             back_to: None,
         };
-        if app.shot.is_some() {
-            app.settings.addon.demo(true);
-        }
-        if updated_from.is_some() {
-            app.toast(
-                format!("SimpleClip updated to {}", env!("CARGO_PKG_VERSION")),
-                ToastKind::Ok,
-            );
+        if let Some(text) = problem {
+            app.toast(text, ToastKind::Error);
         }
         if let Some(text) = sc_core::config::Config::take_notice(&config_io::path()) {
             app.toast(text, ToastKind::Warn);
@@ -271,6 +310,9 @@ impl ScApp {
             self.gallery.opened = Some(path.clone());
         }
         self.flush_config();
+        if let Some(e) = self.settings.addon.flush_now() {
+            self.toast(e, ToastKind::Error);
+        }
         if screen != Screen::Settings {
             self.settings.query.clear();
             self.settings.dupes = None;
@@ -279,6 +321,14 @@ impl ScApp {
             self.editor.stop_player();
         }
         self.screen = screen;
+    }
+
+    /// Whether closing the window now would cut something short.
+    fn at_work(&self) -> bool {
+        self.editor.saving()
+            || self.share.as_ref().is_some_and(|s| s.working())
+            || self.gallery.moving()
+            || self.cleaning.is_some()
     }
 
     pub fn settings_dirty(&self) -> bool {
@@ -292,7 +342,7 @@ impl ScApp {
     }
 
     fn save_now(&mut self) {
-        match config_io::save(&self.cfg) {
+        match self.config.save(&self.cfg) {
             Ok(()) => {
                 self.saved_cfg = self.cfg.clone();
                 self.autosave.saved_at = Some(Instant::now());
@@ -304,8 +354,23 @@ impl ScApp {
         self.autosave.attempted = Some(self.cfg.clone());
     }
 
+    /// Takes over what the tray icon changed, unless something here is about
+    /// to be saved.
+    fn follow_config(&mut self) {
+        let busy = self.screen == Screen::Wizard || self.cfg != self.saved_cfg;
+        let soon = self.config_read.is_some_and(|t| t.elapsed() < CONFIG_EVERY);
+        if busy || soon || self.shot.is_some() {
+            return;
+        }
+        self.config_read = Some(Instant::now());
+        if let Some(cfg) = self.config.changed() {
+            self.saved_cfg = cfg.clone();
+            self.cfg = cfg;
+        }
+    }
+
     fn autosave(&mut self, ctx: &egui::Context) {
-        if self.screen != Screen::Settings || self.cfg == self.saved_cfg {
+        if self.screen == Screen::Wizard || self.cfg == self.saved_cfg {
             self.autosave.dirty_since = None;
             return;
         }
@@ -323,6 +388,20 @@ impl ScApp {
 
 impl eframe::App for ScApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.draw(ctx);
+    }
+
+    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        self.pages.close();
+        let _ = self.library.save();
+        self.follow_config();
+        self.flush_config();
+        let _ = self.settings.addon.flush_now();
+    }
+}
+
+impl ScApp {
+    fn draw(&mut self, ctx: &egui::Context) {
         if self.screen != Screen::Settings {
             widgets::set_search_query(ctx, "");
         }
@@ -346,13 +425,21 @@ impl eframe::App for ScApp {
         while let Ok(link) = self.link_rx.try_recv() {
             if matches!(self.link, Link::Disconnected) && matches!(link, Link::Connected(_)) {
                 self.thumbs.retry_failed();
+                self.start = Default::default();
             }
             self.link = link;
         }
         self.thumbs.poll();
-        if ctx.input(|i| i.viewport().minimized) == Some(true) {
+        self.thumbs.asleep = ctx.input(|i| i.viewport().minimized) == Some(true);
+        if self.thumbs.asleep {
             self.thumbs.trim_to(0);
         }
+        let dirs = screens::gallery::library_dirs(self);
+        self.gallery.tick(ctx, dirs, self.shot.is_some());
+        screens::gallery::poll_moves(self, ctx);
+        crate::dupes::poll(self);
+        screens::dashboard::take_answer(self);
+        self.follow_config();
         self.autosave(ctx);
         if !self.fitted {
             self.fitted = fit_screen(ctx);
@@ -424,11 +511,13 @@ impl eframe::App for ScApp {
             ctx,
             self.cfg.general.update_check && self.shot.is_none(),
             self.screen == Screen::Wizard,
+            self.at_work(),
         );
         if let Some((text, ok)) = self.updater.take_notice() {
             self.toast(text, if ok { ToastKind::Ok } else { ToastKind::Warn });
         }
         screens::sheet::show(self, ctx);
+        screens::gallery::ask_no_bin(self, ctx);
         // A button pressed on any screen gets its answer.
         screens::dashboard::addon_replies(self);
         screens::share::show(self, ctx);
@@ -439,21 +528,22 @@ impl eframe::App for ScApp {
         }
         self.take_clip_tags();
         self.library.flush_if_due();
+        if let Some(text) = self.library.problem.take() {
+            self.toast(text, ToastKind::Error);
+        }
         if self.library.is_dirty() {
             ctx.request_repaint_after(Duration::from_millis(600));
         }
+        // Everything else asks for its own frames. This is for what only time
+        // changes, and for what Settings shows of other programs.
+        let live = self.screen == Screen::Settings && !self.thumbs.asleep;
+        ctx.request_repaint_after(if live { SETTINGS_EVERY } else { IDLE_EVERY });
         if self.gallery.opened != self.shown_opened {
             self.shown_opened = self.gallery.opened.clone();
             ctx.request_repaint();
         }
         self.show_toast(ctx);
         self.drive_shot(ctx);
-    }
-
-    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
-        self.pages.close();
-        let _ = self.library.save();
-        self.flush_config();
     }
 }
 
@@ -478,7 +568,7 @@ impl ScApp {
             (Screen::Gallery, icon::CLIPS, "Clips"),
             (Screen::Settings, icon::SETTINGS, "Settings"),
         ];
-        let clip_count = self.gallery.originals_count(&self.library);
+        let clip_count = screens::gallery::summary(self).originals;
         for (screen, glyph, label) in items {
             let selected = self.screen == screen
                 || matches!((&self.screen, &screen), (Screen::Edit(_), Screen::Gallery));
@@ -572,6 +662,7 @@ impl ScApp {
             || self.sheet.ask.is_some()
             || self.sheet.folder_dialog.is_some()
             || self.share.is_some()
+            || self.gallery.no_bin.is_some()
             || self.updater.open
             || self.star.is_showing()
     }
@@ -648,11 +739,14 @@ impl ScApp {
         self.asks_read = Some(Instant::now());
         self.settings.addon.refresh();
         let folders = self.settings.addon.folders();
+        self.watch
+            .set(folders.iter().map(|(_, d)| d.clone()).collect(), ctx);
         if folders.is_empty() {
             return;
         }
-        // Badges and requests have to arrive while the app is sitting idle.
-        ctx.request_repaint_after(ASKS_EVERY);
+        if self.pages.running().is_some() {
+            ctx.request_repaint_after(ASKS_EVERY);
+        }
         for (id, dir) in folders {
             for ask in crate::hostapi::take(&dir) {
                 use crate::hostapi::Ask;
@@ -744,23 +838,23 @@ impl ScApp {
         let p = theme::pal_ui(ui);
         let (color, word, sub, fill) = match &self.link {
             Link::Connected(s) => {
-                use sc_core::capture::CaptureState::*;
-                let (c, w) = match s.state {
-                    Active if s.waiting => (p.orange, "Waiting for a game"),
-                    Active => (p.red, "Recording"),
-                    Paused => (p.orange, "Paused"),
-                    Stopped => (p.text_3, "Stopped"),
+                use screens::dashboard::{standing, Standing};
+                let now = standing(s);
+                let (c, w) = match now {
+                    Standing::Covered => (p.red, "Recording"),
+                    Standing::Waiting => (p.orange, "Waiting for a game"),
+                    Standing::Paused => (p.orange, "Paused"),
+                    Standing::NotRecording(_) => (p.orange, "Not recording"),
                 };
                 let fill = s.buffer_fill.clamp(0.0, 1.0);
                 let ready = (fill * s.buffer_secs as f32).round() as u32;
-                let sub = if s.state == Paused {
-                    "Clipping is off".to_string()
-                } else if fill >= 0.995 {
-                    format!("{} s ready", s.buffer_secs)
-                } else {
-                    format!("{ready} of {} s ready", s.buffer_secs)
+                let sub = match now {
+                    Standing::Paused => "Clipping is off".to_string(),
+                    Standing::NotRecording(_) => "See Home for why".to_string(),
+                    _ if fill >= 0.995 => format!("{} s ready", s.buffer_secs),
+                    _ => format!("{ready} of {} s ready", s.buffer_secs),
                 };
-                (c, w, sub, Some((fill, s.state == Active && !s.waiting)))
+                (c, w, sub, Some((fill, now == Standing::Covered)))
             }
             Link::Disconnected => (p.text_3, "Not running", "Start from Home".to_string(), None),
         };
@@ -792,10 +886,11 @@ impl ScApp {
 
     fn show_toast(&mut self, ctx: &egui::Context) {
         let Some(t) = &self.toast else { return };
-        if t.born.elapsed() > Duration::from_secs(4) {
+        let stays = if t.kind == ToastKind::Error { 10 } else { 4 };
+        let Some(left) = Duration::from_secs(stays).checked_sub(t.born.elapsed()) else {
             self.toast = None;
             return;
-        }
+        };
         let p = theme::pal(ctx);
         let kind = t.kind;
         let text = t.text.clone();
@@ -837,7 +932,7 @@ impl ScApp {
                         });
                     });
             });
-        ctx.request_repaint_after(Duration::from_millis(250));
+        ctx.request_repaint_after(left);
     }
 }
 
@@ -892,6 +987,9 @@ struct Shot {
     requested: bool,
 }
 
+const CONFIG_EVERY: Duration = Duration::from_secs(1);
+const SETTINGS_EVERY: Duration = Duration::from_millis(1500);
+const IDLE_EVERY: Duration = Duration::from_secs(30);
 const TAGS_EVERY: Duration = Duration::from_secs(2);
 const ASKS_EVERY: Duration = Duration::from_millis(700);
 
@@ -1252,5 +1350,267 @@ mod fit_tests {
             fitting_size(window, egui::vec2(1280.0, 720.0)),
             Some(egui::vec2(1080.0, 620.0))
         );
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod headless {
+    use super::*;
+    use std::path::Path;
+
+    /// The whole window without a window, away from the real settings, clips
+    /// and service.
+    pub struct Window {
+        pub ctx: egui::Context,
+        pub app: ScApp,
+        pub tx: crossbeam_channel::Sender<Link>,
+        pub home: PathBuf,
+        pub time: f64,
+        pub texts: Vec<String>,
+        spots: Vec<egui::Pos2>,
+        /// How soon the last frame asked for the next one.
+        pub next: Duration,
+        pub commands: Vec<egui::ViewportCommand>,
+        pub minimized: bool,
+        pub closing: bool,
+    }
+
+    static SETUP: std::sync::Once = std::sync::Once::new();
+
+    pub fn sandbox() -> PathBuf {
+        let base = std::env::temp_dir().join(format!("sc-gui-headless-{}", std::process::id()));
+        SETUP.call_once(|| {
+            let _ = std::fs::remove_dir_all(&base);
+            std::fs::create_dir_all(&base).unwrap();
+            std::env::set_var("SC_HOME", base.join("home"));
+            std::env::set_var("SC_SOCKET", format!("sc-headless-{}", std::process::id()));
+        });
+        base
+    }
+
+    fn texts(shape: &egui::Shape, out: &mut Vec<(String, egui::Pos2)>) {
+        match shape {
+            egui::Shape::Text(t) => out.push((
+                t.galley.text().to_string(),
+                t.pos + t.galley.rect.center().to_vec2(),
+            )),
+            egui::Shape::Vec(v) => v.iter().for_each(|s| texts(s, out)),
+            _ => {}
+        }
+    }
+
+    impl Window {
+        pub fn new(name: &str) -> Self {
+            let home = sandbox().join(name);
+            let _ = std::fs::remove_dir_all(&home);
+            std::fs::create_dir_all(home.join("clips")).unwrap();
+            let mut cfg = Config::default();
+            cfg.save.directory = Some(home.join("clips"));
+            cfg.general.update_check = false;
+            cfg.general.star_prompt_done = true;
+            cfg.general.setup_complete = true;
+            let ctx = egui::Context::default();
+            theme::apply(&ctx);
+            let (tx, rx) = crossbeam_channel::unbounded();
+            let mut app = ScApp::assemble(&ctx, cfg, rx, None);
+            app.library = crate::library::Library::load_from(home.join("library.json"));
+            app.config = config_io::File::new(home.join("config.toml"));
+            app.icon_stale = false;
+            app.fitted = true;
+            Self {
+                ctx,
+                app,
+                tx,
+                home,
+                time: 0.0,
+                texts: Vec::new(),
+                spots: Vec::new(),
+                next: Duration::ZERO,
+                commands: Vec::new(),
+                minimized: false,
+                closing: false,
+            }
+        }
+
+        pub fn connect(&self, state: sc_core::capture::CaptureState) {
+            let status = serde_json::json!({
+                "state": state, "recording": false, "buffer_secs": 30, "buffer_fill": 1.0,
+                "monitor": null, "encoder": null, "drift_ms": 0.0, "daemon_version": "0",
+            });
+            let status = serde_json::from_value(status).unwrap();
+            self.tx.send(Link::Connected(status)).unwrap();
+        }
+
+        pub fn clips(&self) -> PathBuf {
+            self.home.join("clips")
+        }
+
+        pub fn clip(&self, name: &str) -> PathBuf {
+            let path = self.clips().join(name);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(&path, b"clip").unwrap();
+            path
+        }
+
+        pub fn frame(&mut self, events: Vec<egui::Event>) -> Duration {
+            self.time += 0.05;
+            let mut input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    vec2(1080.0, 720.0),
+                )),
+                time: Some(self.time),
+                events,
+                ..Default::default()
+            };
+            let view = input.viewports.entry(egui::ViewportId::ROOT).or_default();
+            view.minimized = Some(self.minimized);
+            if self.closing {
+                view.events.push(egui::ViewportEvent::Close);
+            }
+            let since = Instant::now();
+            let app = &mut self.app;
+            let mut out = self.ctx.run(input, |ctx| app.draw(ctx));
+            let took = since.elapsed();
+            let mut seen = Vec::new();
+            for s in &out.shapes {
+                texts(&s.shape, &mut seen);
+            }
+            (self.texts, self.spots) = seen.into_iter().unzip();
+            if let Some(v) = out.viewport_output.remove(&egui::ViewportId::ROOT) {
+                self.next = v.repaint_delay;
+                self.commands = v.commands;
+            }
+            took
+        }
+
+        pub fn has(&self, text: &str) -> bool {
+            self.texts.iter().any(|t| t.contains(text))
+        }
+
+        /// Presses the last thing drawn with exactly this text.
+        pub fn click(&mut self, text: &str) {
+            let i = self.texts.iter().rposition(|t| t == text);
+            let pos = self.spots[i.unwrap_or_else(|| panic!("no \"{text}\": {:?}", self.texts))];
+            let press = |pressed| egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: Default::default(),
+            };
+            self.frame(vec![egui::Event::PointerMoved(pos)]);
+            self.frame(vec![press(true)]);
+            self.frame(vec![press(false)]);
+        }
+
+        /// Draws until something is on screen, for what arrives from a thread.
+        pub fn until(&mut self, text: &str) {
+            for _ in 0..200 {
+                self.frame(Vec::new());
+                if self.has(text) {
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            panic!("\"{text}\" never showed: {:?}", self.texts);
+        }
+    }
+
+    #[test]
+    fn what_the_tray_changed_is_taken_over_and_never_put_back() {
+        let mut w = Window::new("tray");
+        let file = w.home.join("config.toml");
+        w.app.save_now();
+        let was = w.app.cfg.general.autostart;
+        let mut tray = w.app.cfg.clone();
+        tray.general.autostart = !was;
+        std::thread::sleep(Duration::from_millis(20));
+        tray.save(&file).unwrap();
+        w.frame(Vec::new());
+        assert_eq!(w.app.cfg.general.autostart, !was);
+        assert!(!w.app.settings_dirty());
+        w.app.cfg.buffer.replay_duration_secs = 45;
+        w.app.goto(Screen::Gallery);
+        let saved = Config::load(&file).unwrap();
+        assert_eq!(saved.general.autostart, !was);
+        assert_eq!(saved.buffer.replay_duration_secs, 45);
+    }
+
+    #[test]
+    fn an_edit_not_saved_yet_is_not_replaced_by_the_file() {
+        let mut w = Window::new("tray-edit");
+        w.app.save_now();
+        let tray = w.app.cfg.clone();
+        std::thread::sleep(Duration::from_millis(20));
+        tray.save(&w.home.join("config.toml")).unwrap();
+        w.app.cfg.buffer.replay_duration_secs = 45;
+        w.frame(Vec::new());
+        assert_eq!(w.app.cfg.buffer.replay_duration_secs, 45);
+    }
+
+    #[test]
+    fn a_window_nobody_touches_hardly_draws() {
+        let mut w = Window::new("idle");
+        w.connect(sc_core::capture::CaptureState::Active);
+        for (screen, minimized) in [
+            (Screen::Dashboard, false),
+            (Screen::Gallery, false),
+            (Screen::Dashboard, true),
+            (Screen::Gallery, true),
+        ] {
+            if minimized {
+                w.clip("Ace.mp4");
+            }
+            w.app.screen = screen;
+            w.minimized = minimized;
+            for _ in 0..40 {
+                w.frame(Vec::new());
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            assert!(w.next >= Duration::from_secs(10), "{:?}", w.next);
+        }
+    }
+
+    pub fn many(dir: &Path, n: usize) {
+        for i in 0..n {
+            let game = ["apex", "cs2", "valorant", "rainbowsix"][i % 4];
+            let kind = ["", "", "", "-trim", "-10mb"][i % 5];
+            let folder = dir.join(format!("day{}", i % 60));
+            if i < 60 {
+                std::fs::create_dir_all(&folder).unwrap();
+            }
+            std::fs::write(folder.join(format!("sc-{game}-{i}{kind}.mp4")), b"x").unwrap();
+        }
+    }
+
+    /// Run with: cargo test --release -p sc-gui frame_times -- --ignored --nocapture
+    #[test]
+    #[ignore = "a measurement"]
+    fn frame_times_with_5000_clips() {
+        let mut w = Window::new("speed");
+        many(&w.clips(), 5000);
+        w.connect(sc_core::capture::CaptureState::Active);
+        for screen in [Screen::Dashboard, Screen::Gallery] {
+            let name = if screen == Screen::Gallery {
+                "Clips"
+            } else {
+                "Home"
+            };
+            w.app.screen = screen;
+            for _ in 0..40 {
+                w.frame(Vec::new());
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            let mut took: Vec<f64> = Vec::new();
+            for _ in 0..60 {
+                took.push(w.frame(Vec::new()).as_secs_f64() * 1e3);
+                std::thread::sleep(Duration::from_millis(100));
+            }
+            took.sort_by(f64::total_cmp);
+            println!(
+                "{name}: median {:.2} ms, worst {:.2} ms, next frame in {:?}",
+                took[30], took[59], w.next
+            );
+        }
     }
 }

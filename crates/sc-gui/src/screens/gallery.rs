@@ -5,10 +5,14 @@ use crate::widgets;
 use egui::{
     pos2, vec2, Align, Align2, Color32, FontId, Layout, Rect, RichText, Rounding, Sense, Ui,
 };
-use std::path::{Path, PathBuf};
+use std::collections::{HashMap, HashSet};
+use std::path::{Component, Path, PathBuf, Prefix};
+use std::rc::Rc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime};
 
-#[derive(Clone)]
+#[derive(Clone, PartialEq)]
 pub struct Clip {
     pub path: PathBuf,
     pub name: String,
@@ -22,7 +26,7 @@ pub struct Clip {
 enum ViewKind {
     #[default]
     Originals,
-    Trimmed,
+    Edited,
     Compressed,
     All,
 }
@@ -44,32 +48,102 @@ pub struct Spot {
     pub scrolled: bool,
 }
 
+/// What is in the clip folders.
+#[derive(Default, Clone, PartialEq)]
+struct Found {
+    clips: Vec<Clip>,
+    folders: Vec<PathBuf>,
+    /// The main folder is on a drive that isn't there, or can't be opened.
+    lost: bool,
+}
+
+/// Looks through the folders on its own thread and speaks up when something
+/// changed.
+struct Scanner {
+    ask: crossbeam_channel::Sender<(u64, Vec<PathBuf>)>,
+    got: crossbeam_channel::Receiver<(u64, Found)>,
+    every_ms: Arc<AtomicU64>,
+}
+
+impl Scanner {
+    fn start(ctx: egui::Context) -> Self {
+        let (ask, asked) = crossbeam_channel::unbounded::<(u64, Vec<PathBuf>)>();
+        let (tx, got) = crossbeam_channel::unbounded();
+        let every_ms = Arc::new(AtomicU64::new(LOOK_EVERY_MS));
+        let wait = every_ms.clone();
+        std::thread::spawn(move || {
+            let Ok((mut nth, mut dirs)) = asked.recv() else {
+                return;
+            };
+            let mut told = (0, Found::default());
+            loop {
+                while let Ok(newer) = asked.try_recv() {
+                    (nth, dirs) = newer;
+                }
+                let now = (nth, look(&dirs));
+                if now != told {
+                    told = now;
+                    if tx.send(told.clone()).is_err() {
+                        return;
+                    }
+                    ctx.request_repaint();
+                }
+                match asked.recv_timeout(Duration::from_millis(wait.load(Ordering::Relaxed))) {
+                    Ok(newer) => (nth, dirs) = newer,
+                    Err(crossbeam_channel::RecvTimeoutError::Timeout) => {}
+                    Err(crossbeam_channel::RecvTimeoutError::Disconnected) => return,
+                }
+            }
+        });
+        Self { ask, got, every_ms }
+    }
+}
+
+const LOOK_EVERY_MS: u64 = 3_000;
+const LOOK_AWAY_MS: u64 = 10_000;
+const LOOK_HIDDEN_MS: u64 = 3_600_000;
+
+struct Moving {
+    from: PathBuf,
+    dest: PathBuf,
+    made: bool,
+    since: Instant,
+    told: bool,
+    rx: crossbeam_channel::Receiver<Result<PathBuf, String>>,
+}
+
 #[derive(Default)]
 pub struct Cache {
     pub opened: Option<PathBuf>,
-    clips: Vec<Clip>,
+    clips: Rc<Vec<Clip>>,
+    folders: Vec<PathBuf>,
+    lost: bool,
     dirs: Vec<PathBuf>,
-    scanned: Option<Instant>,
+    scanner: Option<Scanner>,
+    /// Counts the questions put to the scanner. Answers to older ones are
+    /// from before something was deleted, renamed or moved.
+    asked: u64,
+    stale: bool,
+    loaded: bool,
+    version: u64,
+    summary: Option<(SummaryKey, Rc<Summary>)>,
+    shown: Option<(ViewKey, Rc<View>)>,
+    rows: Rows,
+    moving: Vec<Moving>,
+    /// A clip on a drive without a Recycle Bin, waiting for a yes or no.
+    pub no_bin: Option<PathBuf>,
     search: String,
     kind: ViewKind,
     group: GroupBy,
     only: Option<String>,
-    folders: Vec<PathBuf>,
     spot: Option<Spot>,
     /// Clips picked with Ctrl or Shift, for an add-on that takes several.
     picked: std::collections::BTreeSet<PathBuf>,
 }
 
 impl Cache {
-    pub fn originals_count(&self, lib: &crate::library::Library) -> usize {
-        self.clips
-            .iter()
-            .filter(|c| !lib.is_trimmed(&c.path) && !lib.is_compressed(&c.path))
-            .count()
-    }
-
     pub fn rescan(&mut self) {
-        self.scanned = None;
+        self.stale = true;
     }
 
     pub fn reset_view(&mut self) {
@@ -80,7 +154,7 @@ impl Cache {
     }
 
     pub fn show_trimmed(&mut self) {
-        self.kind = ViewKind::Trimmed;
+        self.kind = ViewKind::Edited;
         self.only = None;
     }
 
@@ -89,8 +163,13 @@ impl Cache {
         self.only = None;
     }
 
+    /// A clip by its path. One made a moment ago may not be in the list yet.
     pub fn find(&self, path: &Path) -> Option<Clip> {
-        self.clips.iter().find(|c| c.path == path).cloned()
+        self.clips
+            .iter()
+            .find(|c| c.path.as_os_str() == path.as_os_str())
+            .cloned()
+            .or_else(|| clip_of(path.to_path_buf(), &path.metadata().ok()?))
     }
 
     pub fn folder_choices(&self, root: &Path) -> Vec<PathBuf> {
@@ -118,25 +197,73 @@ impl Cache {
             .map(|c| c.path.clone())
     }
 
-    fn refresh(&mut self, dirs: &[PathBuf], lib: &crate::library::Library) {
-        let stale = self.dirs != dirs || self.scanned.is_none_or(|t| t.elapsed() > RESCAN_EVERY);
-        if stale {
-            let mut seen = std::collections::HashSet::new();
-            let mut clips: Vec<Clip> = dirs
-                .iter()
-                .flat_map(|d| scan(d))
-                .filter(|c| seen.insert(c.path.clone()))
-                .collect();
-            clips.sort_by_key(|c| std::cmp::Reverse(c.modified));
-            for c in &mut clips {
-                if let Some(g) = lib.game(&c.path) {
-                    c.game = g.to_string();
-                }
+    /// Whether a clip is on its way to another folder.
+    pub fn moving(&self) -> bool {
+        !self.moving.is_empty()
+    }
+
+    pub fn renamed(&mut self, old: &Path, new: &Path) {
+        let mut clips = (*self.clips).clone();
+        for c in clips.iter_mut().filter(|c| c.path == old) {
+            c.path = new.to_path_buf();
+            c.name = name_of(new);
+        }
+        self.show(clips);
+    }
+
+    fn removed(&mut self, path: &Path) {
+        let mut clips = (*self.clips).clone();
+        clips.retain(|c| c.path != path);
+        self.show(clips);
+    }
+
+    /// Shows a change right away and has the folders looked at again.
+    fn show(&mut self, clips: Vec<Clip>) {
+        self.clips = Rc::new(clips);
+        self.version += 1;
+        self.rescan();
+    }
+
+    fn take(&mut self, found: Found) {
+        self.clips = Rc::new(found.clips);
+        self.folders = found.folders;
+        self.lost = found.lost;
+        self.loaded = true;
+        self.version += 1;
+    }
+
+    /// Keeps the list in step with the folders. `wait` looks right here.
+    pub fn tick(&mut self, ctx: &egui::Context, dirs: Vec<PathBuf>, wait: bool) {
+        self.stale |= self.dirs != dirs;
+        self.dirs = dirs;
+        if wait {
+            if std::mem::take(&mut self.stale) {
+                let found = look(&self.dirs);
+                self.take(found);
             }
-            self.clips = clips;
-            self.folders = dirs.first().map(|d| list_folders(d)).unwrap_or_default();
-            self.dirs = dirs.to_vec();
-            self.scanned = Some(Instant::now());
+            return;
+        }
+        let scanner = self
+            .scanner
+            .get_or_insert_with(|| Scanner::start(ctx.clone()));
+        let (hidden, focused) = ctx.input(|i| (i.viewport().minimized == Some(true), i.focused));
+        let every = match (hidden, focused) {
+            (true, _) => LOOK_HIDDEN_MS,
+            (_, false) => LOOK_AWAY_MS,
+            _ => LOOK_EVERY_MS,
+        };
+        if every < scanner.every_ms.swap(every, Ordering::Relaxed) {
+            self.stale = true;
+        }
+        if std::mem::take(&mut self.stale) {
+            self.asked += 1;
+            let _ = scanner.ask.send((self.asked, self.dirs.clone()));
+        }
+        let got: Vec<(u64, Found)> = scanner.got.try_iter().collect();
+        for (nth, found) in got {
+            if nth == self.asked {
+                self.take(found);
+            }
         }
     }
 }
@@ -162,38 +289,107 @@ pub fn merge_dirs<'a>(main: PathBuf, extra: impl IntoIterator<Item = &'a PathBuf
     std::iter::once(main).chain(rest).collect()
 }
 
-const RESCAN_EVERY: Duration = Duration::from_secs(3);
-
+/// Every video in the library, read from the folders right now.
 pub fn video_files(app: &mut ScApp) -> Vec<(PathBuf, u64)> {
-    let dirs = library_dirs(app);
-    app.gallery.refresh(&dirs, &app.library);
-    app.gallery
+    look(&library_dirs(app))
         .clips
-        .iter()
+        .into_iter()
         .filter(|c| !c.is_image)
-        .map(|c| (c.path.clone(), c.bytes))
+        .map(|c| (c.path, c.bytes))
         .collect()
+}
+
+/// Whether a file is in a folder SimpleClip saves to. Other folders added to
+/// the library hold your own things, also when one is inside the other.
+fn is_own(save: &sc_core::config::SaveSettings, path: &Path) -> bool {
+    let depth = |d: &Path| path.starts_with(d).then(|| d.components().count());
+    let own = depth(&save.resolve_dir()).max(save.trim_directory.as_deref().and_then(depth));
+    let other = save.library_folders.iter().filter_map(|d| depth(d)).max();
+    own.is_some() && own >= other
 }
 
 /// Space taken by what SimpleClip saved. Extra folders added to the library
 /// hold other things, so they are not counted.
 pub fn own_bytes(app: &mut ScApp) -> u64 {
-    let dirs = library_dirs(app);
-    app.gallery.refresh(&dirs, &app.library);
-    let save = &app.cfg.save;
-    let main = save.resolve_dir();
-    app.gallery
-        .clips
-        .iter()
-        .filter(|c| {
-            c.path.starts_with(&main)
-                || save
-                    .trim_directory
-                    .as_ref()
-                    .is_some_and(|d| c.path.starts_with(d))
-        })
-        .map(|c| c.bytes)
-        .sum()
+    summary(app).own_bytes
+}
+
+#[derive(PartialEq)]
+struct SummaryKey {
+    version: u64,
+    revision: u64,
+    day: time::Date,
+    save: sc_core::config::SaveSettings,
+}
+
+/// What Home and the sidebar show, worked out once for every change.
+pub struct Summary {
+    pub originals: usize,
+    edited: usize,
+    compressed: usize,
+    own_bytes: u64,
+    pub recent: Vec<Clip>,
+    pub stats: crate::stats::Stats,
+}
+
+const RECENT: usize = 4;
+
+pub fn summary(app: &mut ScApp) -> Rc<Summary> {
+    let key = SummaryKey {
+        version: app.gallery.version,
+        revision: app.library.revision,
+        day: local(SystemTime::now()).date(),
+        save: app.cfg.save.clone(),
+    };
+    if let Some((k, s)) = &app.gallery.summary {
+        if *k == key {
+            return s.clone();
+        }
+    }
+    let (clips, lib) = (app.gallery.clips.clone(), &app.library);
+    let offset = time::UtcOffset::current_local_offset().unwrap_or(time::UtcOffset::UTC);
+    let mut s = Summary {
+        originals: 0,
+        edited: 0,
+        compressed: 0,
+        own_bytes: 0,
+        recent: Vec::new(),
+        stats: crate::stats::Stats::compute(&clips, lib, SystemTime::now(), offset),
+    };
+    for c in clips.iter() {
+        if is_own(&key.save, &c.path) {
+            s.own_bytes += c.bytes;
+        }
+        match kind_of(lib, &c.path) {
+            ViewKind::Compressed => s.compressed += 1,
+            ViewKind::Edited => s.edited += 1,
+            _ => {
+                s.originals += 1;
+                if s.recent.len() < RECENT {
+                    let game = game(lib, c).to_string();
+                    s.recent.push(Clip { game, ..c.clone() });
+                }
+            }
+        }
+    }
+    let s = Rc::new(s);
+    app.gallery.summary = Some((key, s.clone()));
+    s
+}
+
+fn kind_of(lib: &crate::library::Library, path: &Path) -> ViewKind {
+    if lib.is_compressed(path) {
+        ViewKind::Compressed
+    } else if lib.is_trimmed(path) {
+        ViewKind::Edited
+    } else {
+        ViewKind::Originals
+    }
+}
+
+/// The game a clip belongs to: what is known about it, else its file name.
+pub fn game<'a>(lib: &'a crate::library::Library, c: &'a Clip) -> &'a str {
+    lib.game(&c.path).unwrap_or(&c.game)
 }
 
 /// Whether clips taking `used` bytes are past a limit of `warn_at_gb`, where
@@ -202,26 +398,7 @@ pub fn over_limit(used: u64, warn_at_gb: u32) -> bool {
     warn_at_gb > 0 && used > u64::from(warn_at_gb) * 1_000_000_000
 }
 
-pub fn recent_clips(app: &mut ScApp, n: usize) -> Vec<Clip> {
-    let dirs = library_dirs(app);
-    app.gallery.refresh(&dirs, &app.library);
-    app.gallery
-        .clips
-        .iter()
-        .filter(|c| !app.library.is_trimmed(&c.path) && !app.library.is_compressed(&c.path))
-        .take(n)
-        .cloned()
-        .collect()
-}
-
-pub fn stats(app: &mut ScApp) -> crate::stats::Stats {
-    let dirs = library_dirs(app);
-    app.gallery.refresh(&dirs, &app.library);
-    let off = time::UtcOffset::current_local_offset().unwrap_or(time::UtcOffset::UTC);
-    crate::stats::Stats::compute(&app.gallery.clips, &app.library, SystemTime::now(), off)
-}
-
-fn game_of(path: &Path, _root: &Path) -> String {
+fn game_of(path: &Path) -> String {
     let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("");
     if !(stem == "sc" || stem.starts_with("sc-")) {
         return "Other".to_string();
@@ -257,80 +434,81 @@ fn pretty(s: &str) -> String {
     }
 }
 
-fn scan(dir: &Path) -> Vec<Clip> {
-    let mut clips = Vec::new();
-    for path in walkdir(dir) {
-        let ext = path
-            .extension()
-            .and_then(|e| e.to_str())
-            .unwrap_or("")
-            .to_lowercase();
-        if !matches!(ext.as_str(), "mp4" | "mkv" | "png") {
-            continue;
-        }
-        let meta = path.metadata().ok();
-        clips.push(Clip {
-            game: game_of(&path, dir),
-            name: path
-                .file_name()
-                .and_then(|n| n.to_str())
-                .unwrap_or("clip")
-                .to_string(),
-            modified: meta
-                .as_ref()
-                .and_then(|m| m.modified().ok())
-                .unwrap_or(SystemTime::UNIX_EPOCH),
-            bytes: meta.map(|m| m.len()).unwrap_or(0),
-            is_image: ext == "png",
-            path,
+fn name_of(path: &Path) -> String {
+    path.file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("clip")
+        .to_string()
+}
+
+fn clip_of(path: PathBuf, meta: &std::fs::Metadata) -> Option<Clip> {
+    let ext = path.extension()?.to_str()?.to_lowercase();
+    if !matches!(ext.as_str(), "mp4" | "mkv" | "png") {
+        return None;
+    }
+    Some(Clip {
+        game: game_of(&path),
+        name: name_of(&path),
+        modified: meta.modified().unwrap_or(SystemTime::UNIX_EPOCH),
+        bytes: meta.len(),
+        is_image: ext == "png",
+        path,
+    })
+}
+
+/// Everything in the clip folders, and the folders inside the main one.
+fn look(dirs: &[PathBuf]) -> Found {
+    let mut found = Found::default();
+    for (i, dir) in dirs.iter().enumerate() {
+        let opened = walk(dir, 0, &mut |path, meta| match meta {
+            None if i == 0 => found.folders.push(path),
+            None => {}
+            Some(meta) => found.clips.extend(clip_of(path, &meta)),
         });
+        if i == 0 {
+            // A folder that was never made is only empty. A missing drive is not.
+            found.lost = opened.is_err_and(|e| {
+                e.kind() != std::io::ErrorKind::NotFound
+                    || dir.ancestors().last().is_some_and(|root| !root.exists())
+            });
+        }
     }
-    clips.sort_by_key(|c| std::cmp::Reverse(c.modified));
-    clips
+    let mut seen = HashSet::new();
+    found.clips.retain(|c| seen.insert(c.path.clone()));
+    found
+        .clips
+        .sort_by(|a, b| (b.modified, &a.path).cmp(&(a.modified, &b.path)));
+    found.folders.sort();
+    found
 }
 
-fn walkdir(root: &Path) -> Vec<PathBuf> {
-    fn go(dir: &Path, depth: u8, out: &mut Vec<PathBuf>) {
-        if depth > 3 {
-            return;
-        }
-        let Ok(entries) = std::fs::read_dir(dir) else {
-            return;
+/// Hands over every folder and file, with what Windows already said about
+/// the files while listing them.
+fn walk(
+    dir: &Path,
+    depth: u8,
+    each: &mut dyn FnMut(PathBuf, Option<std::fs::Metadata>),
+) -> std::io::Result<()> {
+    for entry in std::fs::read_dir(dir)?.flatten() {
+        let path = entry.path();
+        // A link says nothing about what it leads to.
+        let meta = match entry.metadata() {
+            Ok(m) if !m.file_type().is_symlink() => m,
+            _ => match path.metadata() {
+                Ok(m) => m,
+                Err(_) => continue,
+            },
         };
-        for entry in entries.flatten() {
-            let path = entry.path();
-            if path.is_dir() {
-                go(&path, depth + 1, out);
-            } else {
-                out.push(path);
+        if !meta.is_dir() {
+            each(path, Some(meta));
+        } else {
+            each(path.clone(), None);
+            if depth < 3 {
+                let _ = walk(&path, depth + 1, each);
             }
         }
     }
-    let mut out = Vec::new();
-    go(root, 0, &mut out);
-    out
-}
-
-fn list_folders(root: &Path) -> Vec<PathBuf> {
-    fn go(dir: &Path, depth: u8, out: &mut Vec<PathBuf>) {
-        if depth > 3 {
-            return;
-        }
-        let Ok(entries) = std::fs::read_dir(dir) else {
-            return;
-        };
-        for entry in entries.flatten() {
-            let path = entry.path();
-            if path.is_dir() {
-                out.push(path.clone());
-                go(&path, depth + 1, out);
-            }
-        }
-    }
-    let mut out = Vec::new();
-    go(root, 0, &mut out);
-    out.sort();
-    out
+    Ok(())
 }
 
 pub fn folder_label(dir: &Path, root: &Path) -> String {
@@ -406,14 +584,7 @@ pub fn size_label(bytes: u64) -> String {
 }
 
 pub fn spotlight(app: &mut ScApp, path: &Path) {
-    let lib = &app.library;
-    app.gallery.kind = if lib.is_compressed(path) {
-        ViewKind::Compressed
-    } else if lib.is_trimmed(path) {
-        ViewKind::Trimmed
-    } else {
-        ViewKind::Originals
-    };
+    app.gallery.kind = kind_of(&app.library, path);
     app.gallery.search.clear();
     app.gallery.only = None;
     if !app.gallery.clips.iter().any(|c| c.path == path) {
@@ -501,18 +672,190 @@ pub fn reveal(path: &Path) {
         .spawn();
 }
 
-pub fn delete(path: &Path) -> bool {
-    if trash::delete(path).is_ok() {
-        return true;
+pub const NOT_DELETED: &str = "Couldn’t move it to the Recycle Bin. It was not deleted.";
+
+/// Network folders and USB sticks have no Recycle Bin: Windows would delete
+/// for good there.
+fn has_bin(path: &Path) -> bool {
+    use std::os::windows::ffi::OsStrExt;
+    use windows::core::PCWSTR;
+    use windows::Win32::Storage::FileSystem::{GetDriveTypeW, GetVolumePathNameW};
+    const DRIVE_FIXED: u32 = 3;
+    if let Some(Component::Prefix(p)) = path.components().next() {
+        if matches!(p.kind(), Prefix::UNC(..) | Prefix::VerbatimUNC(..)) {
+            return false;
+        }
     }
-    std::fs::remove_file(path).is_ok()
+    let wide: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
+    let mut root = [0u16; 512];
+    unsafe {
+        GetVolumePathNameW(PCWSTR(wide.as_ptr()), &mut root).is_ok()
+            && GetDriveTypeW(PCWSTR(root.as_ptr())) == DRIVE_FIXED
+    }
+}
+
+/// Moves a file to the Recycle Bin. When that can't be done the file stays.
+pub fn delete(path: &Path) -> bool {
+    has_bin(path) && trash::delete(path).is_ok()
+}
+
+fn gone(app: &mut ScApp, path: &Path) {
+    app.library.forget(path);
+    app.thumbs.forget(path);
+    app.gallery.removed(path);
+}
+
+/// Deletes one clip and says how it went, or asks first where there is no
+/// Recycle Bin.
+pub fn delete_clip(app: &mut ScApp, path: &Path) {
+    if !path.exists() {
+        app.gallery.rescan();
+        app.toast("That clip is no longer there", ToastKind::Warn);
+    } else if delete(path) {
+        gone(app, path);
+        app.toast("Moved to the Recycle Bin", ToastKind::Ok);
+    } else if !has_bin(path) {
+        app.gallery.no_bin = Some(path.to_path_buf());
+    } else {
+        app.toast(NOT_DELETED, ToastKind::Error);
+    }
+}
+
+/// The question for a clip on a drive without a Recycle Bin.
+pub fn ask_no_bin(app: &mut ScApp, ctx: &egui::Context) {
+    let Some(path) = app.gallery.no_bin.clone() else {
+        return;
+    };
+    let (mut go, mut keep) = (false, false);
+    let away = sheet::modal(ctx, "no-recycle-bin", 420.0, |ui| {
+        let p = pal_ui(ui);
+        ui.spacing_mut().item_spacing.y = 10.0;
+        ui.label(
+            RichText::new("This drive has no Recycle Bin")
+                .font(FontId::new(20.0, theme::semibold()))
+                .color(p.text),
+        );
+        widgets::secondary(
+            ui,
+            format!(
+                "“{}” can only be deleted for good. It can’t be brought back.",
+                name_of(&path)
+            ),
+        );
+        ui.add_space(4.0);
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 10.0;
+            keep = widgets::quiet_button(ui, None, "Keep it").clicked();
+            go = widgets::quiet_button(ui, Some(icon::DELETE), "Delete for good").clicked();
+        });
+    });
+    if go {
+        match std::fs::remove_file(&path) {
+            Ok(()) => {
+                gone(app, &path);
+                app.toast("Deleted for good", ToastKind::Ok);
+            }
+            Err(e) => app.toast(format!("Couldn’t delete it: {e}"), ToastKind::Error),
+        }
+    }
+    if go || keep || away {
+        app.gallery.no_bin = None;
+    }
+}
+
+/// Moves a clip to a folder. `made` says the folder was made for it just now.
+pub fn move_to(app: &mut ScApp, path: &Path, dest: &Path, made: bool) {
+    if app.gallery.moving.iter().any(|m| m.from == path) {
+        return;
+    }
+    let (tx, rx) = crossbeam_channel::bounded(1);
+    let ctx = app.thumbs.ctx.clone();
+    let (from, to) = (path.to_path_buf(), dest.to_path_buf());
+    std::thread::spawn(move || {
+        let _ = tx.send(crate::library::move_clip(&from, &to));
+        ctx.request_repaint();
+    });
+    app.gallery.moving.push(Moving {
+        from: path.to_path_buf(),
+        dest: dest.to_path_buf(),
+        made,
+        since: Instant::now(),
+        told: false,
+        rx,
+    });
+}
+
+pub fn poll_moves(app: &mut ScApp, ctx: &egui::Context) {
+    use crossbeam_channel::TryRecvError;
+    let root = app.cfg.save.resolve_dir();
+    for mut m in std::mem::take(&mut app.gallery.moving) {
+        let got = match m.rx.try_recv() {
+            Ok(got) => got,
+            Err(TryRecvError::Empty) => {
+                if !m.told && m.since.elapsed() > Duration::from_millis(400) {
+                    m.told = true;
+                    app.toast("Moving the clip to another drive…", ToastKind::Warn);
+                }
+                ctx.request_repaint_after(Duration::from_millis(200));
+                app.gallery.moving.push(m);
+                continue;
+            }
+            Err(TryRecvError::Disconnected) => Err("Couldn’t move the clip".to_string()),
+        };
+        match got {
+            Ok(new) => {
+                sheet::after_file_change(app, &m.from, &new);
+                app.toast(
+                    if m.made {
+                        "Created the folder and moved the clip".to_string()
+                    } else {
+                        format!("Moved to {}", folder_label(&m.dest, &root))
+                    },
+                    ToastKind::Ok,
+                );
+            }
+            Err(e) if m.made => app.toast(
+                format!("The folder was made, but the clip is still where it was. {e}"),
+                ToastKind::Error,
+            ),
+            Err(e) => app.toast(e, ToastKind::Error),
+        }
+    }
 }
 
 struct Group {
     label: String,
     color: Option<[u8; 3]>,
     folder: Option<PathBuf>,
-    items: Vec<Clip>,
+    bytes: u64,
+    items: Vec<usize>,
+}
+
+struct Chip {
+    label: String,
+    color: Option<[u8; 3]>,
+    count: usize,
+}
+
+#[derive(PartialEq)]
+struct ViewKey {
+    version: u64,
+    revision: u64,
+    day: time::Date,
+    root: PathBuf,
+    kind: ViewKind,
+    group: GroupBy,
+    only: Option<String>,
+    search: String,
+}
+
+/// The clips on the page, worked out once for every change. `items` point
+/// into the list of clips.
+struct View {
+    count: usize,
+    bytes: u64,
+    chips: Vec<Chip>,
+    groups: Vec<Group>,
 }
 
 fn keys_of(
@@ -522,7 +865,7 @@ fn keys_of(
     lib: &crate::library::Library,
 ) -> Vec<(String, Option<[u8; 3]>)> {
     match by {
-        GroupBy::Game => vec![(c.game.clone(), None)],
+        GroupBy::Game => vec![(game(lib, c).to_string(), None)],
         GroupBy::Date => vec![(day_label(c.modified), None)],
         GroupBy::Folder => {
             let dir = c.path.parent().unwrap_or(root);
@@ -544,41 +887,39 @@ fn keys_of(
 
 fn build_groups(
     clips: &[Clip],
+    picks: impl Iterator<Item = usize>,
     by: GroupBy,
     root: &Path,
     lib: &crate::library::Library,
-    folders: &[PathBuf],
-    with_empty: bool,
+    empty_folders: &[PathBuf],
 ) -> Vec<Group> {
     let mut groups: Vec<Group> = Vec::new();
-    for c in clips {
-        for (label, color) in keys_of(c, by, root, lib) {
-            match groups.iter_mut().find(|g| g.label == label) {
-                Some(g) => g.items.push(c.clone()),
-                None => groups.push(Group {
+    let mut at: HashMap<String, usize> = HashMap::new();
+    for i in picks {
+        for (label, color) in keys_of(&clips[i], by, root, lib) {
+            let g = *at.entry(label.clone()).or_insert_with(|| {
+                groups.push(Group {
                     label,
                     color,
                     folder: None,
-                    items: vec![c.clone()],
-                }),
-            }
+                    bytes: 0,
+                    items: Vec::new(),
+                });
+                groups.len() - 1
+            });
+            groups[g].items.push(i);
+            groups[g].bytes += clips[i].bytes;
         }
     }
     match by {
         GroupBy::Folder => {
-            for f in folders {
-                let label = folder_label(f, root);
-                match groups.iter_mut().find(|g| g.label == label) {
-                    Some(g) => g.folder = Some(f.clone()),
-                    None if with_empty => groups.push(Group {
-                        label,
-                        color: None,
-                        folder: Some(f.clone()),
-                        items: Vec::new(),
-                    }),
-                    None => {}
-                }
-            }
+            groups.extend(empty_folders.iter().map(|f| Group {
+                label: folder_label(f, root),
+                color: None,
+                folder: Some(f.clone()),
+                bytes: 0,
+                items: Vec::new(),
+            }));
             groups.sort_by(|a, b| {
                 (a.label != "Main folder", a.label.to_lowercase())
                     .cmp(&(b.label != "Main folder", b.label.to_lowercase()))
@@ -595,6 +936,79 @@ fn build_groups(
         _ => {}
     }
     groups
+}
+
+fn matches(c: &Clip, needle: &str, lib: &crate::library::Library) -> bool {
+    let has = |text: &str| text.to_lowercase().contains(needle);
+    needle.is_empty()
+        || has(&c.name)
+        || has(game(lib, c))
+        || lib.meta(&c.path).is_some_and(|m| {
+            has(&m.note)
+                || m.tag.as_deref().is_some_and(has)
+                || m.from.as_deref().is_some_and(has)
+                || lib.bookmarks_of(&c.path).iter().any(|b| has(&b.name))
+        })
+}
+
+fn current_view(app: &mut ScApp) -> Rc<View> {
+    let g = &app.gallery;
+    let key = ViewKey {
+        version: g.version,
+        revision: app.library.revision,
+        day: local(SystemTime::now()).date(),
+        root: app.cfg.save.resolve_dir(),
+        kind: g.kind,
+        group: g.group,
+        only: g.only.clone(),
+        search: g.search.trim().to_lowercase(),
+    };
+    if let Some((k, v)) = &g.shown {
+        if *k == key {
+            return v.clone();
+        }
+    }
+    let (clips, lib, by, root) = (&g.clips, &app.library, g.group, &key.root);
+    let in_kind: Vec<usize> = (0..clips.len())
+        .filter(|i| g.kind == ViewKind::All || kind_of(lib, &clips[*i].path) == g.kind)
+        .collect();
+    let mut chips: Vec<Chip> = Vec::new();
+    if by != GroupBy::Date {
+        chips = build_groups(clips, in_kind.iter().copied(), by, root, lib, &[])
+            .into_iter()
+            .map(|g| Chip {
+                label: g.label,
+                color: g.color,
+                count: g.items.len(),
+            })
+            .collect();
+        if by == GroupBy::Game {
+            chips.sort_by_key(|c| std::cmp::Reverse(c.count));
+        }
+    }
+    let picks = in_kind.iter().copied().filter(|i| {
+        let c = &clips[*i];
+        let in_category = key
+            .only
+            .as_ref()
+            .is_none_or(|o| keys_of(c, by, root, lib).iter().any(|(k, _)| k == o));
+        in_category && matches(c, &key.search, lib)
+    });
+    let mut empty = Vec::new();
+    if by == GroupBy::Folder && key.search.is_empty() && key.only.is_none() {
+        let used: HashSet<&Path> = clips.iter().filter_map(|c| c.path.parent()).collect();
+        empty = g.folders.clone();
+        empty.retain(|f| !used.contains(f.as_path()));
+    }
+    let view = Rc::new(View {
+        count: in_kind.len(),
+        bytes: in_kind.iter().map(|i| clips[*i].bytes).sum(),
+        groups: build_groups(clips, picks, by, root, lib, &empty),
+        chips,
+    });
+    app.gallery.shown = Some((key, view.clone()));
+    app.gallery.rows = Rows::default();
+    view
 }
 
 fn addon_buttons(app: &mut ScApp, ui: &mut Ui) {
@@ -631,56 +1045,75 @@ fn addon_buttons(app: &mut ScApp, ui: &mut Ui) {
     }
 }
 
+/// Says that the folder clips are saved to can't be opened, and what to do.
+pub fn lost_folder(app: &mut ScApp, ui: &mut Ui) -> bool {
+    if !app.gallery.lost {
+        return false;
+    }
+    let p = pal_ui(ui);
+    widgets::card(ui, |ui| {
+        ui.label(
+            RichText::new("Your clips folder can’t be opened")
+                .font(FontId::new(15.0, theme::semibold()))
+                .color(p.text),
+        );
+        ui.add_space(4.0);
+        widgets::secondary(
+            ui,
+            format!(
+                "It is set to {}. If that is on another drive, connect it, or choose another folder.",
+                app.cfg.save.resolve_dir().display()
+            ),
+        );
+        ui.add_space(8.0);
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 10.0;
+            if widgets::quiet_button(ui, Some(icon::REFRESH), "Try again").clicked() {
+                app.gallery.rescan();
+            }
+            if widgets::quiet_button(ui, None, "Choose another folder").clicked() {
+                crate::screens::settings::open_storage(app);
+            }
+        });
+    });
+    ui.add_space(14.0);
+    true
+}
+
+pub fn loading(app: &ScApp) -> bool {
+    !app.gallery.loaded
+}
+
+/// How to get a clip, with the keys as they are set now.
+pub fn how_to_clip(app: &ScApp, end: &str) -> String {
+    let keys = &app.cfg.hotkeys.save;
+    if keys.is_empty() {
+        format!("Choose Save clip on Home to {end}")
+    } else {
+        format!("Press {} in a game to {end}", widgets::pretty_combo(keys))
+    }
+}
+
 pub fn view(app: &mut ScApp, ui: &mut Ui) {
     crate::screens::dashboard::addon_replies(app);
     let p = pal_ui(ui);
     let dir = app.cfg.save.resolve_dir();
-    let dirs = library_dirs(app);
-    app.gallery.refresh(&dirs, &app.library);
-
-    let compressed_count = app
-        .gallery
-        .clips
-        .iter()
-        .filter(|c| app.library.is_compressed(&c.path))
-        .count();
-    let trimmed_count = app
-        .gallery
-        .clips
-        .iter()
-        .filter(|c| app.library.is_trimmed(&c.path) && !app.library.is_compressed(&c.path))
-        .count();
-    let originals_count = app.gallery.clips.len() - trimmed_count - compressed_count;
     let kind = app.gallery.kind;
-    let in_kind: Vec<Clip> = app
-        .gallery
-        .clips
-        .iter()
-        .filter(|c| match kind {
-            ViewKind::All => true,
-            ViewKind::Trimmed => {
-                app.library.is_trimmed(&c.path) && !app.library.is_compressed(&c.path)
-            }
-            ViewKind::Compressed => app.library.is_compressed(&c.path),
-            ViewKind::Originals => {
-                !app.library.is_trimmed(&c.path) && !app.library.is_compressed(&c.path)
-            }
-        })
-        .cloned()
-        .collect();
-
-    let total: u64 = in_kind.iter().map(|c| c.bytes).sum();
-    let count = in_kind.len();
+    let sum = summary(app);
+    let shown = current_view(app);
     widgets::page_title(
         ui,
         "Clips",
-        Some(&if count == 0 {
+        Some(&if loading(app) {
+            "Looking for your clips…".to_string()
+        } else if shown.count == 0 {
             "Nothing here yet".to_string()
         } else {
             format!(
-                "{count} {} \u{2022} {}",
-                if count == 1 { "item" } else { "items" },
-                size_label(total)
+                "{} {} • {}",
+                shown.count,
+                if shown.count == 1 { "item" } else { "items" },
+                size_label(shown.bytes)
             )
         }),
     );
@@ -690,11 +1123,11 @@ pub fn view(app: &mut ScApp, ui: &mut Ui) {
             ui,
             &mut app.gallery.kind,
             &[
-                (ViewKind::Originals, &format!("Clips  {originals_count}")),
-                (ViewKind::Trimmed, &format!("Edited  {trimmed_count}")),
+                (ViewKind::Originals, &format!("Clips  {}", sum.originals)),
+                (ViewKind::Edited, &format!("Edited  {}", sum.edited)),
                 (
                     ViewKind::Compressed,
-                    &format!("Compressed  {compressed_count}"),
+                    &format!("Compressed  {}", sum.compressed),
                 ),
                 (ViewKind::All, "All"),
             ],
@@ -702,7 +1135,11 @@ pub fn view(app: &mut ScApp, ui: &mut Ui) {
     });
     ui.add_space(10.0);
 
+    let lost = lost_folder(app, ui);
     if app.gallery.clips.is_empty() && app.gallery.folders.is_empty() {
+        if lost || loading(app) {
+            return;
+        }
         widgets::card(ui, |ui| {
             ui.add_space(18.0);
             ui.vertical_centered(|ui| {
@@ -720,13 +1157,7 @@ pub fn view(app: &mut ScApp, ui: &mut Ui) {
                         .color(p.text),
                 );
                 ui.add_space(4.0);
-                widgets::secondary(
-                    ui,
-                    format!(
-                        "Press {} during a session to keep the last moments.",
-                        widgets::pretty_combo(&app.cfg.hotkeys.save)
-                    ),
-                );
+                widgets::secondary(ui, how_to_clip(app, "keep the last moments."));
                 ui.add_space(14.0);
                 if widgets::quiet_button(ui, Some(icon::FOLDER), "Open folder").clicked() {
                     let _ = std::fs::create_dir_all(&dir);
@@ -740,82 +1171,38 @@ pub fn view(app: &mut ScApp, ui: &mut Ui) {
 
     addon_buttons(app, ui);
 
-    if in_kind.is_empty() {
+    if shown.count == 0 {
         ui.add_space(24.0);
-        ui.vertical_centered(|ui| {
-            widgets::secondary(
-                ui,
-                if kind == ViewKind::Trimmed {
-                    "No edited clips yet. Open a clip and choose Edit."
-                } else if kind == ViewKind::Compressed {
-                    "No compressed clips yet. Open a clip and choose Compress for Discord."
-                } else {
-                    "Nothing here yet."
-                },
-            )
-        });
+        let text = match kind {
+            ViewKind::Edited => "No edited clips yet. Open a clip and choose Edit.".to_string(),
+            ViewKind::Compressed => {
+                "No compressed clips yet. Open a clip and choose Compress for Discord.".to_string()
+            }
+            _ => how_to_clip(app, "save a clip."),
+        };
+        ui.vertical_centered(|ui| widgets::secondary(ui, text));
         return;
     }
-    toolbar(app, ui, &dir, &in_kind);
+    toolbar(app, ui, &dir, &shown);
     picked_bar(app, ui);
     ui.add_space(8.0);
 
-    let by = app.gallery.group;
-    let needle = app.gallery.search.trim().to_lowercase();
-    let only = app.gallery.only.clone();
-    let visible: Vec<Clip> = in_kind
-        .iter()
-        .filter(|c| {
-            let in_category = only.as_ref().is_none_or(|o| {
-                keys_of(c, by, &dir, &app.library)
-                    .iter()
-                    .any(|(k, _)| k == o)
-            });
-            let matches_search = needle.is_empty()
-                || c.name.to_lowercase().contains(&needle)
-                || c.game.to_lowercase().contains(&needle)
-                || app.library.note(&c.path).to_lowercase().contains(&needle)
-                || app
-                    .library
-                    .tag(&c.path)
-                    .is_some_and(|t| t.to_lowercase().contains(&needle))
-                || app
-                    .library
-                    .source(&c.path)
-                    .is_some_and(|f| f.to_lowercase().contains(&needle))
-                || app
-                    .library
-                    .bookmarks_of(&c.path)
-                    .iter()
-                    .any(|b| b.name.to_lowercase().contains(&needle));
-            in_category && matches_search
-        })
-        .cloned()
-        .collect();
-
-    let show_empty = needle.is_empty() && only.is_none();
-    let empty_folders: Vec<PathBuf> = app
-        .gallery
-        .folders
-        .iter()
-        .filter(|f| {
-            !app.gallery
-                .clips
-                .iter()
-                .any(|c| c.path.parent() == Some(f.as_path()))
-        })
-        .cloned()
-        .collect();
-    let groups = build_groups(&visible, by, &dir, &app.library, &empty_folders, show_empty);
-    if groups.is_empty() {
+    if shown.groups.is_empty() {
         ui.add_space(30.0);
-        ui.vertical_centered(|ui| widgets::secondary(ui, "Nothing matches."));
+        ui.vertical_centered(|ui| {
+            widgets::secondary(ui, "Nothing matches.");
+            ui.add_space(10.0);
+            if widgets::quiet_button(ui, None, "Show all").clicked() {
+                app.gallery.search.clear();
+                app.gallery.only = None;
+            }
+        });
         return;
     }
-    render_groups(app, ui, groups, by);
+    render_groups(app, ui, &shown);
 }
 
-fn toolbar(app: &mut ScApp, ui: &mut Ui, dir: &Path, clips: &[Clip]) {
+fn toolbar(app: &mut ScApp, ui: &mut Ui, dir: &Path, shown: &View) {
     let p = pal_ui(ui);
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = 10.0;
@@ -867,7 +1254,7 @@ fn toolbar(app: &mut ScApp, ui: &mut Ui, dir: &Path, clips: &[Clip]) {
                 open_path(dir);
             }
             if widgets::icon_button(ui, icon::REFRESH, "Refresh", "Refresh", false).clicked() {
-                app.gallery.scanned = None;
+                app.gallery.rescan();
             }
             if widgets::icon_button(ui, icon::TAG, "Tags", "Manage bookmarks", false).clicked() {
                 app.sheet.manage = true;
@@ -881,27 +1268,18 @@ fn toolbar(app: &mut ScApp, ui: &mut Ui, dir: &Path, clips: &[Clip]) {
         });
     });
 
-    let by = app.gallery.group;
-    if by == GroupBy::Date {
-        return;
-    }
-    let all = build_groups(clips, by, dir, &app.library, &app.gallery.folders, false);
-    if all.len() > 1 {
+    if shown.chips.len() > 1 {
         ui.add_space(10.0);
         ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing = vec2(8.0, 8.0);
             let none = app.gallery.only.is_none();
-            if chip(ui, &format!("All  {}", clips.len()), none, None) {
+            if chip(ui, &format!("All  {}", shown.count), none, None) {
                 app.gallery.only = None;
             }
-            let mut sorted: Vec<&Group> = all.iter().collect();
-            if by == GroupBy::Game {
-                sorted.sort_by_key(|g| std::cmp::Reverse(g.items.len()));
-            }
-            for g in sorted {
-                let on = app.gallery.only.as_deref() == Some(g.label.as_str());
-                if chip(ui, &format!("{}  {}", g.label, g.items.len()), on, g.color) {
-                    app.gallery.only = if on { None } else { Some(g.label.clone()) };
+            for c in &shown.chips {
+                let on = app.gallery.only.as_deref() == Some(c.label.as_str());
+                if chip(ui, &format!("{}  {}", c.label, c.count), on, c.color) {
+                    app.gallery.only = if on { None } else { Some(c.label.clone()) };
                 }
             }
         });
@@ -952,78 +1330,162 @@ fn chip(ui: &mut Ui, label: &str, on: bool, dot: Option<[u8; 3]>) -> bool {
     resp.clicked()
 }
 
-fn render_groups(app: &mut ScApp, ui: &mut Ui, groups: Vec<Group>, by: GroupBy) {
-    let p = pal_ui(ui);
-    for g in groups {
-        let total: u64 = g.items.iter().map(|c| c.bytes).sum();
-        ui.add_space(14.0);
-        ui.horizontal(|ui| {
-            if let Some(c) = g.color {
-                let (rect, _) = ui.allocate_exact_size(vec2(12.0, 12.0), Sense::hover());
-                ui.painter()
-                    .circle_filled(rect.center(), 6.0, Color32::from_rgb(c[0], c[1], c[2]));
-            }
-            ui.label(
-                RichText::new(&g.label)
-                    .font(FontId::new(20.0, theme::semibold()))
-                    .color(p.text),
-            );
-            if !g.items.is_empty() {
-                ui.label(
-                    RichText::new(format!(
-                        "{} \u{2022} {}",
-                        if g.items.len() == 1 {
-                            "1 item".to_string()
-                        } else {
-                            format!("{} items", g.items.len())
-                        },
-                        size_label(total)
-                    ))
-                    .size(13.0)
-                    .color(p.text_2),
-                );
-            }
-        });
-        ui.add_space(6.0);
+/// Heights of the rows of cards, so that only those in sight are laid out.
+#[derive(Default)]
+struct Rows {
+    card: f32,
+    heights: Vec<Vec<f32>>,
+}
 
-        if g.items.is_empty() {
-            ui.horizontal(|ui| {
-                ui.label(
-                    RichText::new("Empty. Move clips here from a clip’s details.")
-                        .size(13.0)
-                        .color(p.text_2),
-                );
-                if let Some(f) = &g.folder {
-                    if widgets::quiet_button(ui, None, "Remove folder").clicked() {
-                        match std::fs::remove_dir(f) {
-                            Ok(()) => {
-                                app.gallery.rescan();
-                                app.toast("Folder removed", ToastKind::Ok);
-                            }
-                            Err(e) => {
-                                app.toast(format!("Couldn’t remove it: {e}"), ToastKind::Error)
-                            }
-                        }
-                    }
-                }
-            });
-            continue;
+const CARD_GAP: f32 = 14.0;
+const ROW_GAP: f32 = 16.0;
+const CARD_SPACING: f32 = 5.0;
+const HEADER_SIZE: f32 = 20.0;
+
+/// How tall a card will be. Rows are measured once they are drawn.
+fn guess_height(ui: &Ui, app: &ScApp, clip: &Clip, w: f32) -> f32 {
+    let line = |font: FontId| ui.fonts(|f| f.row_height(&font)) + CARD_SPACING;
+    let plain = |size: f32| line(FontId::new(size, egui::FontFamily::Proportional));
+    let mut h = (w * 9.0 / 16.0).round();
+    h += line(FontId::new(13.5, theme::semibold())) + plain(12.0);
+    if let Some(m) = app.library.meta(&clip.path) {
+        if !m.bookmarks.is_empty() {
+            h += plain(11.5) + 4.0;
         }
-
-        let gap = 14.0;
-        let avail = ui.available_width();
-        let cols = (((avail + gap) / (240.0 + gap)).floor() as usize).max(1);
-        let w = ((avail - gap * (cols as f32 - 1.0)) / cols as f32).floor();
-        for row in g.items.chunks(cols) {
-            ui.horizontal_top(|ui| {
-                ui.spacing_mut().item_spacing.x = gap;
-                for clip in row {
-                    card(app, ui, clip, w, by);
-                }
-            });
-            ui.add_space(16.0);
+        if !m.note.trim().is_empty() {
+            h += plain(12.0);
         }
     }
+    h
+}
+
+fn render_groups(app: &mut ScApp, ui: &mut Ui, shown: &View) {
+    let by = app.gallery.group;
+    let clips = app.gallery.clips.clone();
+    let avail = ui.available_width();
+    let cols = (((avail + CARD_GAP) / (240.0 + CARD_GAP)).floor() as usize).max(1);
+    let w = ((avail - CARD_GAP * (cols as f32 - 1.0)) / cols as f32).floor();
+    let spacing = ui.spacing().item_spacing.y;
+
+    let mut rows = std::mem::take(&mut app.gallery.rows);
+    if rows.card != w {
+        let height = |i: &usize| guess_height(ui, app, &clips[*i], w);
+        let of_row = |row: &[usize]| row.iter().map(height).fold(0.0, f32::max);
+        rows.card = w;
+        rows.heights = shown
+            .groups
+            .iter()
+            .map(|g| {
+                g.items
+                    .chunks(cols)
+                    .map(|row| of_row(row) + spacing + ROW_GAP)
+                    .collect()
+            })
+            .collect();
+    }
+    let line = ui.fonts(|f| f.row_height(&FontId::new(HEADER_SIZE, theme::semibold())));
+    let header = line.max(ui.spacing().interact_size.y) + spacing + 20.0;
+    let sight = ui.clip_rect().y_range().expand(120.0);
+    let spot = app
+        .gallery
+        .spot
+        .as_ref()
+        .filter(|s| !s.scrolled)
+        .map(|s| s.path.clone());
+
+    // Rows out of sight become one empty stretch. Their ids are skipped too,
+    // so a card keeps its own while the page scrolls.
+    let mut hidden = (0.0, 0);
+    for (g, heights) in shown.groups.iter().zip(&mut rows.heights) {
+        let top = ui.cursor().top() + hidden.0;
+        if !g.items.is_empty() && !sight.intersects(egui::Rangef::new(top, top + header)) {
+            hidden = (hidden.0 + header, hidden.1 + 1);
+        } else {
+            skip(ui, &mut hidden);
+            group_header(ui, g);
+        }
+        if g.items.is_empty() {
+            empty_folder(app, ui, g.folder.as_deref());
+            continue;
+        }
+        for (row, height) in g.items.chunks(cols).zip(heights) {
+            let top = ui.cursor().top() + hidden.0;
+            let wanted = spot
+                .as_ref()
+                .is_some_and(|s| row.iter().any(|i| clips[*i].path == *s));
+            if !wanted && !sight.intersects(egui::Rangef::new(top, top + *height)) {
+                hidden = (hidden.0 + *height, hidden.1 + 1);
+                continue;
+            }
+            skip(ui, &mut hidden);
+            let top = ui.cursor().top();
+            ui.horizontal_top(|ui| {
+                ui.spacing_mut().item_spacing.x = CARD_GAP;
+                for i in row {
+                    card(app, ui, &clips[*i], w, by);
+                }
+            });
+            ui.add_space(ROW_GAP);
+            *height = ui.cursor().top() - top;
+        }
+    }
+    skip(ui, &mut hidden);
+    app.gallery.rows = rows;
+}
+
+fn skip(ui: &mut Ui, (height, ids): &mut (f32, usize)) {
+    ui.add_space(std::mem::take(height));
+    ui.skip_ahead_auto_ids(std::mem::take(ids));
+}
+
+fn group_header(ui: &mut Ui, g: &Group) {
+    let p = pal_ui(ui);
+    ui.add_space(14.0);
+    ui.horizontal(|ui| {
+        if let Some(c) = g.color {
+            let (rect, _) = ui.allocate_exact_size(vec2(12.0, 12.0), Sense::hover());
+            ui.painter()
+                .circle_filled(rect.center(), 6.0, Color32::from_rgb(c[0], c[1], c[2]));
+        }
+        ui.label(
+            RichText::new(&g.label)
+                .font(FontId::new(HEADER_SIZE, theme::semibold()))
+                .color(p.text),
+        );
+        if !g.items.is_empty() {
+            let count = match g.items.len() {
+                1 => "1 item".to_string(),
+                n => format!("{n} items"),
+            };
+            ui.label(
+                RichText::new(format!("{count} \u{2022} {}", size_label(g.bytes)))
+                    .size(13.0)
+                    .color(p.text_2),
+            );
+        }
+    });
+    ui.add_space(6.0);
+}
+
+fn empty_folder(app: &mut ScApp, ui: &mut Ui, folder: Option<&Path>) {
+    let p = pal_ui(ui);
+    ui.horizontal(|ui| {
+        ui.label(
+            RichText::new("Empty. Move clips here from a clip’s details.")
+                .size(13.0)
+                .color(p.text_2),
+        );
+        let Some(folder) = folder else { return };
+        if widgets::quiet_button(ui, None, "Remove folder").clicked() {
+            match std::fs::remove_dir(folder) {
+                Ok(()) => {
+                    app.gallery.rescan();
+                    app.toast("Folder removed", ToastKind::Ok);
+                }
+                Err(e) => app.toast(format!("Couldn’t remove it: {e}"), ToastKind::Error),
+            }
+        }
+    });
 }
 
 pub fn preview(app: &mut ScApp, ui: &mut Ui, clip: &Clip, size: egui::Vec2) -> egui::Response {
@@ -1061,7 +1523,7 @@ pub fn preview(app: &mut ScApp, ui: &mut Ui, clip: &Clip, size: egui::Vec2) -> e
         }
     };
     if !clip.is_image {
-        if let Some(len) = crate::lengths::of(ui.ctx(), &clip.path) {
+        if let Some(len) = crate::lengths::of(ui.ctx(), &clip.path, clip.modified) {
             badge(ui, resp.rect, &len);
         }
     }
@@ -1216,7 +1678,7 @@ fn clip_menu(app: &mut ScApp, ui: &mut Ui, clip: &Clip) {
                 format!("     {label}")
             };
             if item(ui, &text) && !current {
-                sheet::move_clip_to(app, clip, &f);
+                move_to(app, &clip.path, &f, false);
                 ui.close_menu();
             }
         }
@@ -1229,7 +1691,7 @@ fn clip_menu(app: &mut ScApp, ui: &mut Ui, clip: &Clip) {
     addon_items(app, ui, clip);
     ui.separator();
     if item(ui, "Delete") {
-        sheet::delete_clip(app, clip);
+        delete_clip(app, &clip.path);
         ui.close_menu();
     }
 }
@@ -1285,11 +1747,12 @@ fn picked_bar(app: &mut ScApp, ui: &mut Ui) {
         app.gallery.picked.clear();
         return;
     };
+    if app.gallery.picked.is_empty() {
+        return;
+    }
     // Deleted or renamed clips drop out of the selection.
-    let clips = &app.gallery.clips;
-    app.gallery
-        .picked
-        .retain(|p| clips.iter().any(|c| &c.path == p));
+    let there: HashSet<&Path> = app.gallery.clips.iter().map(|c| c.path.as_path()).collect();
+    app.gallery.picked.retain(|p| there.contains(p.as_path()));
     let n = app.gallery.picked.len();
     if n == 0 {
         return;
@@ -1328,7 +1791,7 @@ fn card(app: &mut ScApp, ui: &mut Ui, clip: &Clip, w: f32, by: GroupBy) {
     let h = (w * 9.0 / 16.0).round();
     ui.vertical(|ui| {
         ui.set_width(w);
-        ui.spacing_mut().item_spacing.y = 5.0;
+        ui.spacing_mut().item_spacing.y = CARD_SPACING;
         let resp = preview(app, ui, clip, vec2(w, h));
         let rect = resp.rect;
         spot_card(app, ui, &clip.path, rect);
@@ -1351,7 +1814,7 @@ fn card(app: &mut ScApp, ui: &mut Ui, clip: &Clip, w: f32, by: GroupBy) {
         let badge = if app.library.is_compressed(&clip.path) {
             Some("Compressed")
         } else if app.library.is_trimmed(&clip.path) {
-            Some("Trimmed")
+            Some("Edited")
         } else {
             None
         };
@@ -1453,14 +1916,7 @@ fn card(app: &mut ScApp, ui: &mut Ui, clip: &Clip, w: f32, by: GroupBy) {
                 if widgets::icon_button(ui, icon::DELETE, "Delete", "Move to Recycle Bin", true)
                     .clicked()
                 {
-                    if delete(&clip.path) {
-                        app.library.forget(&clip.path);
-                        app.toast("Moved to the Recycle Bin", ToastKind::Ok);
-                    } else {
-                        app.toast("Couldn’t delete that file", ToastKind::Error);
-                    }
-                    app.thumbs.forget(&clip.path);
-                    app.gallery.rescan();
+                    delete_clip(app, &clip.path);
                 }
                 if widgets::icon_button(ui, icon::FOLDER, "Show", "Show in folder", false).clicked()
                 {
@@ -1479,7 +1935,6 @@ fn card(app: &mut ScApp, ui: &mut Ui, clip: &Clip, w: f32, by: GroupBy) {
                     }
                 }
             });
-            ui.ctx().request_repaint();
         }
 
         let when = format!("{} {}", day_label(clip.modified), time_label(clip.modified));
@@ -1491,14 +1946,12 @@ fn card(app: &mut ScApp, ui: &mut Ui, clip: &Clip, w: f32, by: GroupBy) {
             .to_string();
         let custom = !is_default_name(&clip.path);
         let size = size_label(clip.bytes);
+        let game = game(&app.library, clip);
         let (line1, line2) = match (custom, by) {
             (true, GroupBy::Game) => (stem, format!("{when}  \u{2022}  {size}")),
-            (true, _) => (
-                stem,
-                format!("{}  \u{2022}  {when}  \u{2022}  {size}", clip.game),
-            ),
+            (true, _) => (stem, format!("{game}  \u{2022}  {when}  \u{2022}  {size}")),
             (false, GroupBy::Date) => (
-                clip.game.clone(),
+                game.to_string(),
                 format!("{}  \u{2022}  {size}", time_label(clip.modified)),
             ),
             (false, _) => (when, size),
@@ -1589,8 +2042,168 @@ mod tests {
         let _ = std::fs::remove_file(file);
     }
 
+    use crate::app::headless::{many, Window};
+
+    fn gallery(name: &str) -> Window {
+        let mut w = Window::new(name);
+        w.app.screen = Screen::Gallery;
+        w
+    }
+
+    #[test]
+    fn a_new_clip_shows_up_without_being_asked_for() {
+        let mut w = gallery("new-clip");
+        w.until("No clips yet");
+        assert!(w.has("Press") && w.has("Open folder"));
+        w.clip("Ace.mp4");
+        w.app.gallery.rescan();
+        w.until("Ace");
+        assert!(!w.has("No clips yet"));
+    }
+
+    #[test]
+    fn only_clips_in_sight_are_drawn_and_all_can_be_reached() {
+        let mut w = gallery("scrolling");
+        for i in 0..400 {
+            w.clip(&format!("Clip {i:03}.mp4"));
+        }
+        w.until("400 items");
+        w.frame(Vec::new());
+        let drawn = |w: &Window| {
+            let names = w.texts.iter().filter(|t| t.starts_with("Clip "));
+            names.cloned().collect::<Vec<_>>()
+        };
+        let first = drawn(&w);
+        assert!((3..40).contains(&first.len()), "{first:?}");
+        let mut seen: HashSet<String> = first.iter().cloned().collect();
+        let scroll = |w: &mut Window, y: f32| {
+            w.frame(vec![
+                egui::Event::PointerMoved(pos2(600.0, 500.0)),
+                egui::Event::MouseWheel {
+                    unit: egui::MouseWheelUnit::Point,
+                    delta: vec2(0.0, y),
+                    modifiers: Default::default(),
+                },
+            ]);
+        };
+        for _ in 0..200 {
+            scroll(&mut w, -300.0);
+            seen.extend(drawn(&w));
+        }
+        assert_eq!(seen.len(), 400);
+        for _ in 0..200 {
+            scroll(&mut w, 300.0);
+        }
+        assert_eq!(drawn(&w), first);
+    }
+
+    #[test]
+    fn a_clips_folder_that_cannot_be_opened_is_not_an_empty_library() {
+        let mut w = gallery("lost");
+        let missing = ('E'..='Z')
+            .rev()
+            .map(|c| PathBuf::from(format!("{c}:\\Clips")))
+            .find(|p| !p.ancestors().last().unwrap().exists())
+            .unwrap();
+        w.app.cfg.save.directory = Some(missing);
+        w.until("Your clips folder can’t be opened");
+        assert!(w.has("Try again") && w.has("Choose another folder"));
+        assert!(!w.has("No clips yet"));
+        w.app.screen = Screen::Dashboard;
+        w.connect(sc_core::capture::CaptureState::Active);
+        w.until("Your clips folder can’t be opened");
+    }
+
+    #[test]
+    fn your_own_folders_are_never_counted_as_simpleclips() {
+        let mut save = sc_core::config::SaveSettings {
+            directory: Some(PathBuf::from(r"C:\Videos\SimpleClip")),
+            trim_directory: Some(PathBuf::from(r"D:\Edits")),
+            library_folders: vec![
+                PathBuf::from(r"C:\Videos"),
+                PathBuf::from(r"C:\Videos\SimpleClip\Mine"),
+            ],
+            ..Default::default()
+        };
+        let own = |save: &_, p: &str| is_own(save, Path::new(p));
+        assert!(own(&save, r"C:\Videos\SimpleClip\a.mp4"));
+        assert!(own(&save, r"C:\Videos\SimpleClip\2026-10-01\a.mp4"));
+        assert!(own(&save, r"D:\Edits\a-trim.mp4"));
+        assert!(!own(&save, r"C:\Videos\holiday.mp4"));
+        assert!(!own(&save, r"C:\Videos\SimpleClip\Mine\a.mp4"));
+        save.trim_directory = None;
+        assert!(!own(&save, r"D:\Edits\a-trim.mp4"));
+    }
+
+    #[test]
+    fn a_drive_without_a_bin_is_recognised() {
+        assert!(has_bin(&std::env::temp_dir().join("a.mp4")));
+        assert!(!has_bin(Path::new(r"\\somewhere\share\a.mp4")));
+    }
+
+    #[test]
+    fn a_clip_that_cannot_go_to_the_bin_is_not_deleted() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let mut w = gallery("stuck");
+        let path = w.clip("Ace.mp4");
+        w.until("Ace");
+        // Its length may still be being read.
+        let held = (0..100).find_map(|_| {
+            std::thread::sleep(Duration::from_millis(20));
+            let mut open = std::fs::OpenOptions::new();
+            open.read(true).share_mode(0).open(&path).ok()
+        });
+        assert!(held.is_some());
+        delete_clip(&mut w.app, &path);
+        w.until(NOT_DELETED);
+        assert!(w.has("Ace"));
+        drop(held);
+        assert!(path.exists());
+    }
+
+    #[test]
+    fn deleting_for_good_is_asked_first() {
+        let mut w = gallery("no-bin");
+        let path = w.clip("Ace.mp4");
+        w.until("Ace");
+        for (press, stays) in [("Keep it", true), ("Delete for good", false)] {
+            w.app.gallery.no_bin = Some(path.clone());
+            for _ in 0..3 {
+                w.frame(Vec::new());
+            }
+            assert!(w.has("This drive has no Recycle Bin"));
+            w.click(press);
+            assert_eq!(path.exists(), stays);
+            assert!(w.app.gallery.no_bin.is_none());
+        }
+        w.until("No clips yet");
+    }
+
+    #[test]
+    fn a_folder_made_for_a_clip_that_could_not_move_says_so() {
+        let mut w = gallery("made");
+        let (clip, dest) = (w.clip("Ace.mp4"), w.clips().join("Best"));
+        std::fs::create_dir_all(&dest).unwrap();
+        move_to(&mut w.app, &clip, &dest, true);
+        w.until("Created the folder and moved the clip");
+        assert!(dest.join("Ace.mp4").exists() && !clip.exists());
+        move_to(&mut w.app, &clip, &dest, true);
+        w.until("The folder was made, but the clip is still where it was.");
+    }
+
+    #[test]
+    fn games_and_kinds_are_counted_once_and_kept() {
+        let mut w = gallery("counts");
+        many(&w.clips(), 200);
+        w.until("Clips  120");
+        let before = Rc::as_ptr(&summary(&mut w.app));
+        w.frame(Vec::new());
+        assert_eq!(Rc::as_ptr(&summary(&mut w.app)), before);
+        assert!(w.has("Edited  40") && w.has("Compressed  40"));
+    }
+
     fn g(p: &str) -> String {
-        game_of(Path::new(p), Path::new("V"))
+        game_of(Path::new(p))
     }
 
     #[test]

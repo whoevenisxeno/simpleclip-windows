@@ -2,7 +2,7 @@ use crate::theme::{self, pal};
 use crate::widgets;
 use egui::{Align2, Color32, FontId, RichText, Rounding, Stroke};
 pub use sc_core::update::Release;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -74,7 +74,10 @@ impl Updater {
     }
 
     pub fn check(&mut self, ctx: &egui::Context) {
-        if matches!(self.state(), State::Checking | State::Downloading(_)) {
+        if matches!(
+            self.state(),
+            State::Checking | State::Downloading(_) | State::Ready(_)
+        ) {
             return;
         }
         self.checked = Some(Instant::now());
@@ -88,6 +91,23 @@ impl Updater {
             };
             Self::set(&state, next, &ctx);
         });
+    }
+
+    /// Whether it is time to look on its own, without taking away what the
+    /// person is reading or has already downloaded.
+    fn check_due(&self) -> bool {
+        !self.open
+            && !matches!(
+                self.state(),
+                State::Checking | State::Downloading(_) | State::Ready(_)
+            )
+            && self.started.elapsed() > Duration::from_secs(1)
+            && self.checked.is_none_or(|t| t.elapsed() > RECHECK)
+    }
+
+    /// The last update could not be put in place, so none starts by itself.
+    pub fn after_failure(&mut self) {
+        self.forced_started = true;
     }
 
     pub fn check_now(&mut self, ctx: &egui::Context) {
@@ -150,45 +170,6 @@ impl Updater {
         });
     }
 
-    fn hand_over(staged: &std::path::Path, version: &str) {
-        use std::os::windows::process::CommandExt;
-        let Some(dir) = install_dir() else { return };
-        let logs = sc_core::paths::dirs()
-            .map(|d| d.data_local_dir().join("logs"))
-            .unwrap_or_default();
-        let _ = std::fs::create_dir_all(&logs);
-        let key = r"HKCU\Software\Microsoft\Windows\CurrentVersion\Uninstall\{6C1F2D7E-4A6B-4C55-9E2B-5D3B8A1F0C11}_is1";
-        let script = format!(
-            "@echo off\r\n\
-             ping -n 2 127.0.0.1 >nul\r\n\
-             taskkill /f /im scd.exe >nul 2>&1\r\n\
-             ping -n 2 127.0.0.1 >nul\r\n\
-             robocopy \"{staged}\" \"{dir}\" /E /R:15 /W:1 /XF *.ps1 /NP /NDL > \"{log}\" 2>&1\r\n\
-             if exist \"{uninstaller}\" reg add \"{key}\" /v DisplayVersion /d {version} /f >nul 2>&1\r\n\
-             rmdir /s /q \"{stage_root}\"\r\n\
-             start \"\" \"{scd}\"\r\n\
-             start \"\" \"{gui}\"\r\n",
-            uninstaller = dir.join("unins000.exe").display(),
-            scd = dir.join("scd.exe").display(),
-            gui = dir.join("sc-gui.exe").display(),
-            dir = dir.display(),
-            staged = staged.display(),
-            log = logs.join("update.log").display(),
-            stage_root = update_dir().display(),
-        );
-        let script_path = std::env::temp_dir().join("SimpleClip-update.cmd");
-        if std::fs::write(&script_path, script).is_err() {
-            return;
-        }
-        let _ = std::process::Command::new("cmd")
-            .arg("/C")
-            .raw_arg(format!("\"{}\"", script_path.display()))
-            .env_remove("SC_UPDATE_AUTO")
-            .env_remove("SC_UPDATE_PRETEND_VERSION")
-            .creation_flags(0x0800_0000)
-            .spawn();
-    }
-
     pub fn uninstall_exe() -> Option<PathBuf> {
         std::env::current_exe()
             .ok()
@@ -196,7 +177,7 @@ impl Updater {
             .filter(|p| p.exists())
     }
 
-    pub fn start_uninstall(exe: &std::path::Path) {
+    pub fn start_uninstall(exe: &Path) {
         use std::os::windows::process::CommandExt;
         let script = format!("ping -n 3 127.0.0.1 >nul & \"{}\" /SILENT", exe.display());
         let _ = std::process::Command::new("cmd")
@@ -233,15 +214,15 @@ impl Updater {
         self.open = true;
     }
 
-    pub fn show(&mut self, ctx: &egui::Context, auto_check: bool, wizard: bool) {
-        if auto_check
-            && self.started.elapsed() > Duration::from_secs(1)
-            && self.checked.is_none_or(|t| t.elapsed() > RECHECK)
-        {
+    /// `saving` holds the restart back while a clip is still being written.
+    pub fn show(&mut self, ctx: &egui::Context, auto_check: bool, wizard: bool, saving: bool) {
+        if auto_check && self.check_due() {
             self.check(ctx);
         }
         self.settle_manual();
-        if let State::Ready(p) = self.state() {
+        if saving {
+            self.ready_since = None;
+        } else if let State::Ready(p) = self.state() {
             let since = *self.ready_since.get_or_insert_with(Instant::now);
             if since.elapsed() >= Duration::from_millis(1400) {
                 if !self.handed_over {
@@ -251,7 +232,12 @@ impl Updater {
                         .as_ref()
                         .map(|r| r.version.clone())
                         .unwrap_or_default();
-                    Self::hand_over(&p, &version);
+                    if let Err(e) = hand_over(&p, &version) {
+                        self.handed_over = false;
+                        self.ready_since = None;
+                        Self::set(&self.state, State::Failed(e), ctx);
+                        return;
+                    }
                 }
                 ctx.send_viewport_cmd(egui::ViewportCommand::Close);
                 return;
@@ -392,7 +378,9 @@ impl Updater {
                     ui.add_space(6.0);
                     widgets::secondary(
                         ui,
-                        if finished {
+                        if finished && saving {
+                            "Download finished. It installs as soon as your clip is saved.".to_string()
+                        } else if finished {
                             "Download finished. Installing the update. SimpleClip reopens by itself in a moment.".to_string()
                         } else if pkg > 0 {
                             format!(
@@ -517,7 +505,7 @@ impl Updater {
     }
 }
 
-fn sha256_of(path: &std::path::Path) -> Option<String> {
+fn sha256_of(path: &Path) -> Option<String> {
     use std::os::windows::process::CommandExt;
     let out = std::process::Command::new("certutil")
         .arg("-hashfile")
@@ -552,6 +540,121 @@ pub fn clean_old_downloads() {
     }
 }
 
+/// Swaps the files once the app has closed. The paths arrive as variables:
+/// written into the script, a name with an accent, % or & would break it.
+/// Robocopy says 8 or more when a file could not be copied.
+const SWAP: &str = r#"@echo off
+ping -n 2 127.0.0.1 >nul
+taskkill /f /im "%SCU_SERVICE%" >nul 2>&1
+ping -n 2 127.0.0.1 >nul
+robocopy "%SCU_NEW%" "%SCU_APP%" /E /R:%SCU_TRIES% /W:1 /XF *.ps1 /NP /NDL >"%SCU_LOG%" 2>&1
+if errorlevel 8 goto failed
+if exist "%SCU_APP%\unins000.exe" reg add "%SCU_KEY%" /v DisplayVersion /d %SCU_VERSION% /f >nul 2>&1
+goto start
+:failed
+robocopy "%SCU_OLD%" "%SCU_APP%" /E /R:%SCU_TRIES% /W:1 /NP /NDL >>"%SCU_LOG%" 2>&1
+>"%SCU_FAILED%" echo %SCU_VERSION%
+:start
+rmdir /s /q "%SCU_STAGE%"
+start "" "%SCU_APP%\scd.exe"
+start "" "%SCU_APP%\sc-gui.exe"
+"#;
+
+struct Swap {
+    /// Where the app is.
+    app: PathBuf,
+    /// Where the new files wait, somewhere inside `stage`.
+    new: PathBuf,
+    /// Holds everything the update needs, and is removed at the end.
+    stage: PathBuf,
+    version: String,
+    script: PathBuf,
+    log: PathBuf,
+    failed: PathBuf,
+    service: &'static str,
+    tries: u32,
+}
+
+/// The files about to be replaced, inside the update's own folder.
+fn old_dir(stage: &Path) -> PathBuf {
+    stage.join("old")
+}
+
+impl Swap {
+    fn command(&self) -> std::io::Result<std::process::Command> {
+        use std::os::windows::process::CommandExt;
+        std::fs::write(&self.script, SWAP.replace('\n', "\r\n"))?;
+        let mut cmd = std::process::Command::new("cmd");
+        cmd.args(["/D", "/S", "/C"])
+            .raw_arg("\"\"%SCU_SCRIPT%\"\"")
+            .env("SCU_SCRIPT", &self.script)
+            .env("SCU_SERVICE", self.service)
+            .env("SCU_NEW", &self.new)
+            .env("SCU_APP", &self.app)
+            .env("SCU_OLD", old_dir(&self.stage))
+            .env("SCU_STAGE", &self.stage)
+            .env("SCU_VERSION", &self.version)
+            .env("SCU_LOG", &self.log)
+            .env("SCU_FAILED", &self.failed)
+            .env("SCU_TRIES", self.tries.to_string())
+            .env("SCU_KEY", UNINSTALL_KEY)
+            .env_remove("SC_UPDATE_AUTO")
+            .env_remove("SC_UPDATE_PRETEND_VERSION")
+            .creation_flags(0x0800_0000);
+        Ok(cmd)
+    }
+}
+
+const UNINSTALL_KEY: &str = r"HKCU\Software\Microsoft\Windows\CurrentVersion\Uninstall\{6C1F2D7E-4A6B-4C55-9E2B-5D3B8A1F0C11}_is1";
+
+fn hand_over(staged: &Path, version: &str) -> Result<(), String> {
+    let app = install_dir().ok_or("couldn’t find the SimpleClip folder")?;
+    let logs = crate::report::logs_dir().unwrap_or_else(std::env::temp_dir);
+    let _ = std::fs::create_dir_all(&logs);
+    Swap {
+        app,
+        new: staged.to_path_buf(),
+        stage: update_dir(),
+        version: version.to_string(),
+        script: std::env::temp_dir().join("SimpleClip-update.cmd"),
+        log: logs.join("update.log"),
+        failed: failed_note(),
+        service: "scd.exe",
+        tries: 15,
+    }
+    .command()
+    .and_then(|mut c| c.spawn())
+    .map(|_| ())
+    .map_err(|e| format!("couldn’t start the update: {e}"))
+}
+
+/// Copies the files the update will replace, to put them back if it fails.
+fn keep_old(new: &Path, app: &Path, old: &Path) -> std::io::Result<()> {
+    std::fs::create_dir_all(old)?;
+    for entry in std::fs::read_dir(new)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        let (from, to) = (app.join(&name), old.join(&name));
+        if entry.file_type()?.is_dir() {
+            keep_old(&entry.path(), &from, &to)?;
+        } else if from.exists() {
+            std::fs::copy(from, to)?;
+        }
+    }
+    Ok(())
+}
+
+fn failed_note() -> PathBuf {
+    update_dir().with_file_name("update-failed.txt")
+}
+
+/// The version that could not be put in place when the app closed for it.
+pub fn take_failed() -> Option<String> {
+    let version = std::fs::read_to_string(failed_note()).ok()?;
+    let _ = std::fs::remove_file(failed_note());
+    Some(version.trim().to_string())
+}
+
 fn install_dir() -> Option<PathBuf> {
     std::env::current_exe()
         .ok()?
@@ -565,7 +668,7 @@ fn update_dir() -> PathBuf {
         .unwrap_or_else(|| std::env::temp_dir().join("SimpleClip-update"))
 }
 
-fn libraries_unchanged(r: &Release, dir: &std::path::Path) -> bool {
+fn libraries_unchanged(r: &Release, dir: &Path) -> bool {
     let Some(list) = &r.dlls else {
         return true;
     };
@@ -592,7 +695,7 @@ fn libraries_unchanged(r: &Release, dir: &std::path::Path) -> bool {
 
 pub(crate) fn download_file(
     asset: &sc_core::update::Asset,
-    dest: &std::path::Path,
+    dest: &Path,
     progress: &AtomicU64,
     ctx: &egui::Context,
 ) -> Result<(), String> {
@@ -692,7 +795,7 @@ fn prepare_update(
     download_file(asset, &zip, progress, ctx)?;
 
     let stage = update_dir().join(&r.version);
-    let _ = std::fs::remove_dir_all(&stage);
+    let _ = std::fs::remove_dir_all(update_dir());
     std::fs::create_dir_all(&stage).map_err(|e| format!("couldn’t prepare the update: {e}"))?;
     let unpacked = std::process::Command::new("tar")
         .arg("-xf")
@@ -718,6 +821,9 @@ fn prepare_update(
         let _ = std::fs::remove_dir_all(&stage);
         return Err("the update package was incomplete, so it was not installed".to_string());
     }
+    keep_old(&root, &dir, &old_dir(&update_dir())).map_err(|e| {
+        format!("couldn’t keep a copy of this version, so nothing was changed: {e}")
+    })?;
     Ok(root)
 }
 
@@ -727,7 +833,7 @@ mod tests {
 
     fn settle(u: &mut Updater) {
         let ctx = egui::Context::default();
-        let _ = ctx.run(Default::default(), |ctx| u.show(ctx, false, false));
+        let _ = ctx.run(Default::default(), |ctx| u.show(ctx, false, false, false));
     }
 
     fn with_state(state: State, manual: bool) -> Updater {
@@ -793,5 +899,131 @@ mod tests {
         assert!(u.manual);
         assert!(u.checking());
         assert!(u.take_notice().is_none());
+    }
+
+    fn long_ago(u: &mut Updater) {
+        u.checked = None;
+        u.started = Instant::now()
+            .checked_sub(Duration::from_secs(3600))
+            .unwrap_or(u.started);
+    }
+
+    #[test]
+    fn a_finished_download_is_not_thrown_away_by_the_next_check() {
+        for state in [
+            State::Ready(PathBuf::from("x")),
+            State::Downloading(release()),
+        ] {
+            let mut u = with_state(state.clone(), false);
+            long_ago(&mut u);
+            assert!(!u.check_due());
+            u.check(&egui::Context::default());
+            assert_eq!(u.state(), state);
+        }
+    }
+
+    #[test]
+    fn a_changelog_being_read_stays_open() {
+        let mut u = with_state(State::Available(release()), false);
+        long_ago(&mut u);
+        assert!(u.check_due());
+        u.open = true;
+        assert!(!u.check_due());
+        settle(&mut u);
+        assert!(u.open);
+    }
+
+    #[test]
+    fn an_update_waits_for_a_clip_being_saved() {
+        let mut u = with_state(State::Ready(PathBuf::from("x")), false);
+        u.ready_since = Instant::now().checked_sub(Duration::from_secs(60));
+        let ctx = egui::Context::default();
+        let _ = ctx.run(Default::default(), |ctx| u.show(ctx, false, false, true));
+        assert!(!u.handed_over);
+        assert!(matches!(u.state(), State::Ready(_)));
+    }
+
+    /// A program without a window that only notes that it ran.
+    fn stand_in(dir: &Path) -> PathBuf {
+        let (src, exe) = (dir.join("stand_in.rs"), dir.join("stand_in.exe"));
+        std::fs::write(
+            &src,
+            "#![windows_subsystem = \"windows\"]\nfn main() { let e = std::env::current_exe().unwrap(); \
+             std::fs::write(e.with_extension(\"ran\"), \"\").unwrap(); }",
+        )
+        .unwrap();
+        let built = std::process::Command::new("rustc")
+            .args(["--crate-name", "stand_in", "-o"])
+            .arg(&exe)
+            .arg(&src)
+            .status()
+            .unwrap();
+        assert!(built.success());
+        exe
+    }
+
+    fn put(dir: &Path, what: &str, exe: &Path) {
+        std::fs::create_dir_all(dir.join("sounds")).unwrap();
+        for name in ["scd.exe", "sc-gui.exe"] {
+            std::fs::copy(exe, dir.join(name)).unwrap();
+        }
+        for name in ["a.txt", "sounds/b.txt", "z.dll"] {
+            std::fs::write(dir.join(name), what).unwrap();
+        }
+    }
+
+    #[test]
+    fn the_update_script_works_in_awkward_folders_and_puts_the_old_version_back() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let base = std::env::temp_dir().join(format!("sc-swap-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let odd = base.join("Zoë Åß 日本 100% %TEMP% & (x) ^1");
+        std::fs::create_dir_all(&odd).unwrap();
+        let exe = stand_in(&base);
+        for broken in [false, true] {
+            let home = odd.join(if broken { "bad" } else { "good" });
+            let (app, stage) = (home.join("Simple Clip"), home.join("update"));
+            let new = stage.join("9.0.0");
+            put(&app, "old", &exe);
+            put(&new, "new", &exe);
+            keep_old(&new, &app, &old_dir(&stage)).unwrap();
+            let swap = Swap {
+                app: app.clone(),
+                new,
+                stage: stage.clone(),
+                version: "9.0.0".into(),
+                script: home.join("swap & go.cmd"),
+                log: home.join("update.log"),
+                failed: home.join("failed.txt"),
+                service: "sc-no-such-program.exe",
+                tries: 0,
+            };
+            let hold = broken.then(|| {
+                std::fs::OpenOptions::new()
+                    .read(true)
+                    .share_mode(1)
+                    .open(app.join("z.dll"))
+                    .unwrap()
+            });
+            swap.command().unwrap().status().unwrap();
+            drop(hold);
+            let log = std::fs::read(&swap.log).map(|b| String::from_utf8_lossy(&b).into_owned());
+            let want = if broken { "old" } else { "new" };
+            for name in ["a.txt", "sounds/b.txt", "z.dll"] {
+                let got = std::fs::read_to_string(app.join(name)).unwrap();
+                assert_eq!(got, want, "{name}, broken {broken}: {log:?}");
+            }
+            assert_eq!(swap.failed.exists(), broken);
+            assert!(!stage.exists());
+            for name in ["scd.ran", "sc-gui.ran"] {
+                let ran = (0..100).any(|_| {
+                    std::thread::sleep(Duration::from_millis(50));
+                    app.join(name).exists()
+                });
+                assert!(ran, "{name}, broken {broken}");
+            }
+        }
+        std::thread::sleep(Duration::from_millis(300));
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

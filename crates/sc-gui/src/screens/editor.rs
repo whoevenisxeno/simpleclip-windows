@@ -136,6 +136,11 @@ pub struct EditorState {
 }
 
 impl EditorState {
+    /// Whether an edited clip is still being written.
+    pub fn saving(&self) -> bool {
+        self.job.is_some()
+    }
+
     pub fn stop_player(&mut self) {
         self.player = None;
     }
