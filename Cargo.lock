@@ -3513,7 +3513,7 @@ dependencies = [
 
 [[package]]
 name = "sc-events"
-version = "1.0.1"
+version = "1.0.2"
 dependencies = [
  "anyhow",
  "interprocess",
@@ -3565,7 +3565,7 @@ dependencies = [
 
 [[package]]
 name = "sc-keys"
-version = "2.0.0"
+version = "2.0.1"
 dependencies = [
  "ab_glyph",
  "png",
@@ -3580,7 +3580,7 @@ dependencies = [
 
 [[package]]
 name = "sc-meme"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "ab_glyph",
  "sc-core",
@@ -3598,7 +3598,7 @@ dependencies = [
 
 [[package]]
 name = "sc-voice"
-version = "1.3.0"
+version = "1.3.1"
 dependencies = [
  "anyhow",
  "interprocess",

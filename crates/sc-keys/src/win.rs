@@ -20,7 +20,9 @@ use windows::Win32::Graphics::Gdi::{
     HMONITOR, MONITORINFO, MONITOR_DEFAULTTONULL, MONITOR_DEFAULTTOPRIMARY,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows::Win32::System::Threading::GetCurrentThreadId;
+use windows::Win32::System::Threading::{
+    GetCurrentThread, GetCurrentThreadId, SetThreadPriority, THREAD_PRIORITY_HIGHEST,
+};
 use windows::Win32::UI::HiDpi::{
     GetDpiForMonitor, SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
     MDT_EFFECTIVE_DPI,
@@ -30,14 +32,14 @@ use windows::Win32::UI::WindowsAndMessaging::{
     CallNextHookEx, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW,
     GetClassNameW, GetForegroundWindow, GetMessageW, GetWindowLongW, GetWindowRect, GetWindowTextW,
     GetWindowThreadProcessId, IsIconic, IsZoomed, KillTimer, PeekMessageW, PostMessageW,
-    PostThreadMessageW, RegisterClassExW, SetTimer, SetWindowPos, SetWindowsHookExW, ShowWindow,
-    TranslateMessage, UnhookWindowsHookEx, UpdateLayeredWindow, GWL_STYLE, HC_ACTION, HWND_TOPMOST,
-    KBDLLHOOKSTRUCT, MSG, MSLLHOOKSTRUCT, PM_NOREMOVE, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
-    SW_HIDE, SW_SHOWNOACTIVATE, ULW_ALPHA, WH_KEYBOARD_LL, WH_MOUSE_LL, WM_APP, WM_DISPLAYCHANGE,
-    WM_DPICHANGED, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP,
-    WM_MOUSEWHEEL, WM_QUIT, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SYSKEYDOWN, WM_TIMER, WNDCLASSEXW,
-    WS_CAPTION, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
-    WS_EX_TRANSPARENT, WS_POPUP,
+    PostThreadMessageW, RegisterClassExW, SetTimer, SetWindowDisplayAffinity, SetWindowPos,
+    SetWindowsHookExW, ShowWindow, TranslateMessage, UnhookWindowsHookEx, UpdateLayeredWindow,
+    GWL_STYLE, HC_ACTION, HWND_TOPMOST, KBDLLHOOKSTRUCT, MSG, MSLLHOOKSTRUCT, PM_NOREMOVE,
+    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SW_HIDE, SW_SHOWNOACTIVATE, ULW_ALPHA,
+    WDA_EXCLUDEFROMCAPTURE, WH_KEYBOARD_LL, WH_MOUSE_LL, WM_APP, WM_DISPLAYCHANGE, WM_DPICHANGED,
+    WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEWHEEL, WM_QUIT,
+    WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SYSKEYDOWN, WM_TIMER, WNDCLASSEXW, WS_CAPTION, WS_EX_LAYERED,
+    WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
 };
 
 const POKE: u32 = WM_APP + 1;
@@ -47,6 +49,8 @@ const ANIM: usize = 2;
 
 struct Held {
     hwnd: isize,
+    /// The game's window, or 0 to take keys pressed anywhere.
+    game: isize,
     posted: bool,
     want: [bool; 256],
     mouse: bool,
@@ -57,6 +61,7 @@ impl Held {
     const fn new() -> Self {
         Held {
             hwnd: 0,
+            game: 0,
             posted: false,
             want: [false; 256],
             mouse: false,
@@ -87,7 +92,10 @@ impl Held {
     }
 
     fn key(&mut self, vk: usize, down: bool) {
-        if vk < 256 && self.want[vk] {
+        // Right after switching away from the game the hooks are still on.
+        let elsewhere =
+            || self.game != 0 && unsafe { GetForegroundWindow().0 as isize } != self.game;
+        if vk < 256 && self.want[vk] && !(down && elsewhere()) {
             self.feed(Input::Key(vk as u8), down);
         }
     }
@@ -161,6 +169,8 @@ impl Hooks {
 }
 
 unsafe fn listen(ready: mpsc::Sender<u32>) {
+    // A game that uses every core must not make the mouse wait for this.
+    let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
     let inst = GetModuleHandleW(None).ok().map(|m| m.into());
     let hooks = [
         SetWindowsHookExW(WH_KEYBOARD_LL, Some(kb), inst, 0),
@@ -215,6 +225,14 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         let _ = PostMessageW(Some(hwnd), MOVED, WPARAM(0), LPARAM(0));
     }
     DefWindowProcW(hwnd, msg, wp, lp)
+}
+
+/// The clip gets its keys afterwards, so a recorded overlay would show twice.
+/// Windows 10 before 2004 can't do this.
+unsafe fn leave_out_of_recordings(hwnd: HWND) {
+    if let Err(e) = SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE) {
+        tracing::warn!(error = %e, "the overlay on the screen will be in recordings too");
+    }
 }
 
 struct Surface {
@@ -277,6 +295,7 @@ impl Drop for Surface {
 struct Target {
     work: Rect,
     dpi: f32,
+    game: isize,
 }
 
 fn rect(r: RECT) -> Rect {
@@ -333,12 +352,16 @@ unsafe fn game_target(parent: Option<u32>) -> Option<Target> {
         framed: IsZoomed(fg).as_bool()
             && GetWindowLongW(fg, GWL_STYLE) as u32 & WS_CAPTION.0 == WS_CAPTION.0,
     };
-    place::is_game(&front).then_some(Target { work, dpi })
+    place::is_game(&front).then_some(Target {
+        work,
+        dpi,
+        game: fg.0 as isize,
+    })
 }
 
 unsafe fn primary_target() -> Option<Target> {
     let m = MonitorFromPoint(POINT { x: 0, y: 0 }, MONITOR_DEFAULTTOPRIMARY);
-    monitor(m).map(|(_, work, dpi)| Target { work, dpi })
+    monitor(m).map(|(_, work, dpi)| Target { work, dpi, game: 0 })
 }
 
 struct App {
@@ -350,6 +373,7 @@ struct App {
     font: Option<FontVec>,
     hwnd: HWND,
     hooks: Option<Hooks>,
+    deaf: bool,
     target: Option<Target>,
     shown: Option<(Target, Settings)>,
     surface: Option<Surface>,
@@ -410,7 +434,8 @@ impl App {
             }
         };
         self.target = target;
-        if target.is_some() {
+        if let Some(t) = target {
+            with(|h| h.game = t.game);
             self.hook();
             with(|h| h.unstick());
         }
@@ -457,8 +482,10 @@ impl App {
         self.hooks = Hooks::start();
         match self.hooks {
             Some(_) => tracing::info!("hooks installed"),
-            None => tracing::warn!("could not install the hooks"),
+            None if !self.deaf => tracing::warn!("could not install the hooks"),
+            None => {}
         }
+        self.deaf = self.hooks.is_none();
     }
 
     fn unhook(&mut self) {
@@ -544,6 +571,8 @@ impl App {
             note
         } else if self.target.is_none() {
             "Waiting for a game".to_string()
+        } else if self.deaf {
+            "Windows doesn't let it see your keys".to_string()
         } else if self.settings.screen {
             "Showing your keys, and adding them to clips".to_string()
         } else {
@@ -610,6 +639,7 @@ pub fn run(dir: &Path, parent: Option<u32>) {
             tracing::warn!("could not create the overlay window");
             return;
         };
+        leave_out_of_recordings(hwnd);
         with(|h| h.hwnd = hwnd.0 as isize);
         let manifest = settings::manifest();
         let s = Settings::read(&manifest, &store::read_settings(dir));
@@ -623,6 +653,7 @@ pub fn run(dir: &Path, parent: Option<u32>) {
             font: draw::font(),
             hwnd,
             hooks: None,
+            deaf: false,
             target: None,
             shown: None,
             surface: None,
@@ -638,7 +669,7 @@ pub fn run(dir: &Path, parent: Option<u32>) {
         app.arm();
         app.write_preview();
         crate::watch::spawn(dir.to_path_buf());
-        SetTimer(Some(hwnd), TICK, 100, None);
+        SetTimer(Some(hwnd), TICK, 250, None);
         let mut msg = MSG::default();
         let mut alive = app.tick();
         while alive {
@@ -667,6 +698,7 @@ pub fn run(dir: &Path, parent: Option<u32>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use windows::Win32::UI::WindowsAndMessaging::GetWindowDisplayAffinity;
 
     #[test]
     fn the_hooks_come_off_again_and_the_thread_ends() {
@@ -677,5 +709,39 @@ mod tests {
             tape::recorded(0.0, f64::MAX).is_empty(),
             "nothing was wanted"
         );
+        let mut h = Held::new();
+        h.want[b'W' as usize] = true;
+        h.game = 1;
+        h.key(b'W' as usize, true);
+        assert!(!h.state.held(), "typed into something other than the game");
+        h.game = 0;
+        h.key(b'W' as usize, true);
+        assert!(h.state.held());
+    }
+
+    #[test]
+    fn windows_agrees_to_leave_the_overlay_out_of_recordings() {
+        unsafe {
+            let hidden = CreateWindowExW(
+                WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
+                w!("STATIC"),
+                w!(""),
+                WS_POPUP,
+                0,
+                0,
+                1,
+                1,
+                None,
+                None,
+                None,
+                None,
+            )
+            .unwrap();
+            leave_out_of_recordings(hidden);
+            let mut set = 0;
+            let _ = GetWindowDisplayAffinity(hidden, &mut set);
+            let _ = DestroyWindow(hidden);
+            assert_eq!(set, WDA_EXCLUDEFROMCAPTURE.0);
+        }
     }
 }

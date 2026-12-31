@@ -10,7 +10,7 @@ Writes down what is said in every clip, on your own PC. Nothing is sent anywhere
 
 ## Where the text is
 
-`%LOCALAPPDATA%\SimpleClip\data\transcripts\<folder in the library>\<clip file name>.json`, so `waterfox\a.mp4` becomes `waterfox\a.mp4.json`. Clips in an extra library folder are under that folder's name.
+`%LOCALAPPDATA%\SimpleClip\data\transcripts\<folder in the library>\<clip file name>.json`, so `waterfox\a.mp4` becomes `waterfox\a.mp4.json`. Clips in an extra library folder are under that folder's name. Of two clips that end up at the same place, only one is written down.
 
 ```json
 {

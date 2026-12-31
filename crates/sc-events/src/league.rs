@@ -5,50 +5,32 @@ use std::process::Command;
 pub const PROCESS: &str = "league of legends.exe";
 const BASE: &str = "https://127.0.0.1:2999/liveclientdata";
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Deserialize)]
+struct RawEvents {
+    #[serde(rename = "Events")]
+    events: Vec<LolEvent>,
+}
+
+#[derive(Debug, Clone, PartialEq, Deserialize)]
 pub struct LolEvent {
+    #[serde(rename = "EventID", default)]
     pub id: u64,
+    #[serde(rename = "EventName", default)]
     pub name: String,
+    #[serde(rename = "KillerName")]
     pub killer: Option<String>,
+    #[serde(rename = "KillStreak")]
     pub streak: Option<u32>,
 }
 
-#[derive(Deserialize)]
-struct RawEvents {
-    #[serde(rename = "Events", default)]
-    events: Vec<RawEvent>,
-}
-
-#[derive(Deserialize)]
-struct RawEvent {
-    #[serde(rename = "EventID", default)]
-    id: u64,
-    #[serde(rename = "EventName", default)]
-    name: String,
-    #[serde(rename = "KillerName")]
-    killer: Option<String>,
-    #[serde(rename = "KillStreak")]
-    streak: Option<u32>,
-}
-
-pub fn parse_events(json: &str) -> Vec<LolEvent> {
-    serde_json::from_str::<RawEvents>(json)
-        .map(|r| {
-            r.events
-                .into_iter()
-                .map(|e| LolEvent {
-                    id: e.id,
-                    name: e.name,
-                    killer: e.killer,
-                    streak: e.streak,
-                })
-                .collect()
-        })
-        .unwrap_or_default()
+/// None for the error the game answers with while a match loads. Taken for a
+/// match without events, everything after it would count as new.
+pub fn parse_events(json: &str) -> Option<Vec<LolEvent>> {
+    let raw: RawEvents = serde_json::from_str(json).ok()?;
+    Some(raw.events)
 }
 
 pub fn normalize(name: &str) -> String {
-    let name = name.trim().trim_matches('"');
     name.split('#').next().unwrap_or(name).trim().to_lowercase()
 }
 
@@ -60,7 +42,7 @@ pub fn parse_names(active_name: &str, active_player: &str) -> Vec<String> {
             names.push(n);
         }
     };
-    add(&serde_json::from_str::<String>(active_name).unwrap_or_else(|_| active_name.to_string()));
+    add(&serde_json::from_str::<String>(active_name).unwrap_or_default());
     if let Ok(v) = serde_json::from_str::<serde_json::Value>(active_player) {
         for key in ["riotIdGameName", "summonerName", "riotId"] {
             if let Some(n) = v[key].as_str() {
@@ -120,17 +102,14 @@ fn get(path: &str) -> Option<String> {
         .filter(|t| !t.trim().is_empty())
 }
 
-pub struct Snapshot {
-    pub me: Vec<String>,
-    pub events: Vec<LolEvent>,
-}
-
-pub fn poll() -> Option<Snapshot> {
-    let events = parse_events(&get("eventdata")?);
-    let name = get("activeplayername").unwrap_or_default();
-    let player = get("activeplayer").unwrap_or_default();
-    let me = parse_names(&name, &player);
-    (!me.is_empty()).then_some(Snapshot { me, events })
+/// The events of the match, and in `me` the player's names, asked for once.
+pub fn poll(me: &mut Vec<String>) -> Option<Vec<LolEvent>> {
+    let events = parse_events(&get("eventdata")?)?;
+    if me.is_empty() {
+        let name = get("activeplayername").unwrap_or_default();
+        *me = parse_names(&name, &get("activeplayer").unwrap_or_default());
+    }
+    (!me.is_empty()).then_some(events)
 }
 
 #[cfg(test)]
@@ -158,18 +137,18 @@ mod tests {
 
     #[test]
     fn events_are_read_from_the_live_client_reply() {
-        let events = parse_events(SAMPLE);
+        let events = parse_events(SAMPLE).unwrap();
         assert_eq!(events.len(), 4);
         assert_eq!(events[2].name, "ChampionKill");
         assert_eq!(events[2].killer.as_deref(), Some("Zed Main"));
         assert_eq!(events[3].streak, Some(2));
-        assert!(parse_events("not json").is_empty());
-        assert!(parse_events("{}").is_empty());
+        assert_eq!(parse_events("not json"), None);
+        assert_eq!(parse_events("{}"), None);
     }
 
     #[test]
     fn names_ignore_case_quotes_and_the_tag() {
-        assert_eq!(normalize("\"Zed Main#EUW1\""), "zed main");
+        assert_eq!(normalize("Zed Main#EUW1"), "zed main");
         assert_eq!(normalize("  Zed Main "), "zed main");
         let names = parse_names(
             "\"Zed Main#EUW\"",
@@ -181,14 +160,15 @@ mod tests {
     #[test]
     fn history_from_before_we_connected_is_not_a_trigger() {
         let mut t = Tracker::default();
-        assert_eq!(t.feed(&me(), &parse_events(SAMPLE)), None);
-        assert_eq!(t.feed(&me(), &parse_events(SAMPLE)), None);
+        let events = parse_events(SAMPLE).unwrap();
+        assert_eq!(t.feed(&me(), &events), None);
+        assert_eq!(t.feed(&me(), &events), None);
     }
 
     #[test]
     fn a_new_multikill_by_me_reports_its_streak() {
         let mut t = Tracker::default();
-        let mut events = parse_events(SAMPLE);
+        let mut events = parse_events(SAMPLE).unwrap();
         t.feed(&me(), &events);
         events.push(ev(4, "ChampionKill", Some("Zed Main"), None));
         events.push(ev(5, "Multikill", Some("Zed Main"), Some(3)));
@@ -218,9 +198,21 @@ mod tests {
     }
 
     #[test]
+    fn coming_back_to_a_match_does_not_count_its_old_kills() {
+        let mut t = Tracker::default();
+        let loading = r#"{"errorCode":"RESOURCE_NOT_FOUND","httpStatus":404}"#;
+        assert!(parse_names(loading, loading).is_empty());
+        for reply in [loading, SAMPLE] {
+            if let Some(events) = parse_events(reply) {
+                assert_eq!(t.feed(&me(), &events), None);
+            }
+        }
+    }
+
+    #[test]
     fn a_reset_forgets_the_old_game() {
         let mut t = Tracker::default();
-        t.feed(&me(), &parse_events(SAMPLE));
+        t.feed(&me(), &parse_events(SAMPLE).unwrap());
         t.reset();
         let fresh = vec![
             ev(0, "GameStart", None, None),

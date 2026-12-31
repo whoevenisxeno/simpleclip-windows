@@ -4,12 +4,8 @@ use interprocess::local_socket::{prelude::*, GenericNamespaced, Stream};
 use sc_core::ipc::{self, Envelope, Request, Response, IPC_VERSION};
 use std::io::BufReader;
 
-fn socket_name() -> String {
-    std::env::var("SC_SOCKET").unwrap_or_else(|_| ipc::DEFAULT_SOCKET_NAME.to_string())
-}
-
 fn request(req: Request) -> Result<Response> {
-    let ns = socket_name().to_ns_name::<GenericNamespaced>()?;
+    let ns = ipc::socket_name().to_ns_name::<GenericNamespaced>()?;
     let stream = Stream::connect(ns).context("SimpleClip is not running")?;
     let mut writer = &stream;
     let mut reader = BufReader::new(&stream);

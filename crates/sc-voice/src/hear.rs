@@ -456,6 +456,7 @@ mod tests {
     fn settings_use_the_manifest_defaults() {
         let m = manifest();
         assert_eq!(m.name, "voice");
+        assert_eq!(m.version, env!("CARGO_PKG_VERSION"));
         assert_eq!(m.exe_name(), "sc-voice.exe");
         assert_eq!(m.settings.len(), 5);
         let s = Settings::read(&m, &Map::new());

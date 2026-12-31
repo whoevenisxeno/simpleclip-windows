@@ -173,7 +173,10 @@ fn wanted(job: &Job, problems: &Problems, known: &mut Known) -> bool {
     {
         return false;
     }
-    known.clip_of(&job.out).is_none_or(|k| k.1 != job.bytes)
+    // Clips with the same name in two folders of the same name share one file.
+    known
+        .clip_of(&job.out)
+        .is_none_or(|(clip, bytes)| *bytes != job.bytes && (*clip == job.clip || !clip.exists()))
 }
 
 pub fn read(path: &Path) -> Option<Transcript> {
@@ -280,6 +283,22 @@ mod tests {
             .unwrap();
         assert_eq!(library.pending(&Problems::new(), &mut known).len(), 1);
         drop(file);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn two_clips_with_one_place_for_the_text_do_not_take_turns_forever() {
+        let (root, mut library) = library("same");
+        library.extra.push(root.join("other/more"));
+        put(root.join("more/a.mp4"), 10);
+        put(root.join("other/more/a.mp4"), 20);
+        let mut known = Known::default();
+        let job = library.pending(&Problems::new(), &mut known).remove(0);
+        done(&job, Vec::new());
+        assert!(library.pending(&Problems::new(), &mut known).is_empty());
+
+        std::fs::remove_file(&job.clip).unwrap();
+        assert_eq!(library.pending(&Problems::new(), &mut known).len(), 1);
         let _ = std::fs::remove_dir_all(&root);
     }
 
