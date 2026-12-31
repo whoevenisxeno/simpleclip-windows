@@ -132,7 +132,10 @@ pub fn spawn_status_poller(ctx: egui::Context, tx: crossbeam_channel::Sender<Lin
             }
             shown = seen;
             let open = tx.send(link).is_ok();
-            ctx.request_repaint();
+            // A minimised window reads it when it is opened again.
+            if ctx.input(|i| i.viewport().minimized) != Some(true) {
+                ctx.request_repaint();
+            }
             open
         };
         loop {
