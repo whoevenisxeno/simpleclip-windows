@@ -118,9 +118,61 @@ pub fn name_from_vk(vk: u32) -> Option<String> {
     })
 }
 
+/// A shortcut as it reads on a keyboard: `Ctrl+Page up`.
+pub fn pretty(combo: &str) -> String {
+    let parts: Vec<String> = combo
+        .split('+')
+        .map(str::trim)
+        .filter(|p| !p.is_empty())
+        .map(pretty_key)
+        .collect();
+    parts.join("+")
+}
+
+pub fn pretty_key(k: &str) -> String {
+    match k.to_ascii_uppercase().as_str() {
+        "CTRL" | "CONTROL" => "Ctrl".into(),
+        "ALT" => "Alt".into(),
+        "SHIFT" => "Shift".into(),
+        "SUPER" | "WIN" | "META" => "Win".into(),
+        "PAGEUP" => "Page up".into(),
+        "PAGEDOWN" => "Page down".into(),
+        "CAPSLOCK" => "Caps lock".into(),
+        "NUMLOCK" => "Num lock".into(),
+        "SCROLLLOCK" => "Scroll lock".into(),
+        "BACKSPACE" => "Backspace".into(),
+        "APPS" => "Menu".into(),
+        "ESCAPE" => "Esc".into(),
+        "NUMADD" => "Num +".into(),
+        "NUMSUBTRACT" => "Num -".into(),
+        "NUMMULTIPLY" => "Num *".into(),
+        "NUMDIVIDE" => "Num /".into(),
+        "NUMDECIMAL" => "Num .".into(),
+        n if n.len() == 4 && n.starts_with("NUM") => format!("Num {}", &n[3..]),
+        n if n.starts_with("VK_") => format!("Key {}", &n[3..]),
+        other => {
+            let mut c = other.chars();
+            match c.next() {
+                Some(f) if other.len() > 3 => {
+                    f.to_uppercase().collect::<String>() + &c.as_str().to_lowercase()
+                }
+                _ => other.to_string(),
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn shortcuts_read_like_the_keys_on_a_keyboard() {
+        assert_eq!(pretty("ALT+F10"), "Alt+F10");
+        assert_eq!(pretty("ctrl + SHIFT+PAGEUP"), "Ctrl+Shift+Page up");
+        assert_eq!(pretty("SUPER+NUM4"), "Win+Num 4");
+        assert_eq!(pretty(""), "");
+    }
 
     #[test]
     fn every_usable_key_round_trips() {

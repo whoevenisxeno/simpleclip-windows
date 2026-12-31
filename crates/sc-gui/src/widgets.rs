@@ -763,7 +763,7 @@ pub fn keycaps_rtl(ui: &mut Ui, combo: &str) {
 /// A key drawn as a very small version of the stack.
 fn keycap(ui: &mut Ui, part: &str) {
     let p = pal_ui(ui);
-    let label = pretty_key(part);
+    let label = sc_core::keys::pretty_key(part);
     let font = FontId::new(11.5, theme::semibold());
     let galley = ui.painter().layout_no_wrap(label, font, p.bg);
     let size = vec2((galley.size().x + 16.0).max(28.0), 23.0);
@@ -774,39 +774,6 @@ fn keycap(ui: &mut Ui, part: &str) {
     ui.painter().rect_filled(front, 5.0, p.text);
     ui.painter()
         .galley(front.center() - galley.size() / 2.0, galley, p.bg);
-}
-
-fn pretty_key(k: &str) -> String {
-    match k.to_ascii_uppercase().as_str() {
-        "CTRL" | "CONTROL" => "Ctrl".into(),
-        "ALT" => "Alt".into(),
-        "SHIFT" => "Shift".into(),
-        "SUPER" | "WIN" | "META" => "Win".into(),
-        "PAGEUP" => "Page up".into(),
-        "PAGEDOWN" => "Page down".into(),
-        "CAPSLOCK" => "Caps lock".into(),
-        "NUMLOCK" => "Num lock".into(),
-        "SCROLLLOCK" => "Scroll lock".into(),
-        "BACKSPACE" => "Backspace".into(),
-        "APPS" => "Menu".into(),
-        "ESCAPE" => "Esc".into(),
-        "NUMADD" => "Num +".into(),
-        "NUMSUBTRACT" => "Num -".into(),
-        "NUMMULTIPLY" => "Num *".into(),
-        "NUMDIVIDE" => "Num /".into(),
-        "NUMDECIMAL" => "Num .".into(),
-        n if n.len() == 4 && n.starts_with("NUM") => format!("Num {}", &n[3..]),
-        n if n.starts_with("VK_") => format!("Key {}", &n[3..]),
-        other => {
-            let mut c = other.chars();
-            match c.next() {
-                Some(f) if other.len() > 3 => {
-                    f.to_uppercase().collect::<String>() + &c.as_str().to_lowercase()
-                }
-                _ => other.to_string(),
-            }
-        }
-    }
 }
 
 pub fn hotkey_field(ui: &mut Ui, value: &mut String, id: &str) -> bool {
