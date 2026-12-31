@@ -832,6 +832,26 @@ mod tests {
     }
 
     #[test]
+    fn a_still_picture_or_a_broken_clip_asks_for_no_more_frames() {
+        let Some(path) = clip("still", 2) else {
+            return;
+        };
+        let rests = |mut p: Player| {
+            let ctx = egui::Context::default();
+            (0..200).any(|_| {
+                let _ = ctx.run(Default::default(), |ctx| p.tick(ctx));
+                std::thread::sleep(Duration::from_millis(10));
+                !ctx.has_requested_repaint()
+            })
+        };
+        assert!(rests(Player::open_paused(&path, 0.5)));
+        let info = sc_ffmpeg::media_info(&path).map_err(|e| e.to_string());
+        let broken = path.with_file_name("broken.mp4");
+        std::fs::write(&broken, b"not a clip").unwrap();
+        assert!(rests(Player::with_info(&broken, info, 0.0)));
+    }
+
+    #[test]
     fn it_ends_with_the_clip_and_plays_again_from_the_start() {
         let Some(path) = clip("end", 2) else {
             return;
