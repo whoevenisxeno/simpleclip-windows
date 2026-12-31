@@ -313,7 +313,7 @@ mod tests {
         let next = || free_name(&dir, |n| format!("a{n}.mp4"));
         assert_eq!(next(), dir.join("a1.mp4"));
         std::fs::write(dir.join("a1.mp4"), b"x").unwrap();
-        std::fs::write(dir.join("a2.mp4.part"), b"x").unwrap();
+        std::fs::write(dir.join("a2.mp4.scpart"), b"x").unwrap();
         assert_eq!(next(), dir.join("a3.mp4"));
         let _ = std::fs::remove_dir_all(&dir);
     }

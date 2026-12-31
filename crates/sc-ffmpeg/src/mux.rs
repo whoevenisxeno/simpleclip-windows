@@ -16,7 +16,7 @@ pub(crate) const NO_MEMORY: i32 = -12;
 /// Where `write_whole` keeps the file until it is complete.
 pub fn part_path(dst: &Path) -> PathBuf {
     let mut name = dst.file_name().unwrap_or_default().to_os_string();
-    name.push(".part");
+    name.push(".scpart");
     dst.with_file_name(name)
 }
 
@@ -323,7 +323,7 @@ mod tests {
         let dst = dir.join("clip.mp4");
         let bad: Result<()> = write_whole(&dst, |p| {
             std::fs::write(p, b"half").unwrap();
-            assert_eq!(names(&dir), ["clip.mp4.part"]);
+            assert_eq!(names(&dir), ["clip.mp4.scpart"]);
             Err(Error::Ffmpeg("stopped".into()))
         });
         assert!(bad.is_err());
@@ -359,7 +359,7 @@ mod tests {
             why(&dir.join("gone").join("a.mp4")),
             "the folder is missing"
         );
-        std::fs::create_dir(dir.join("b.mp4.part")).unwrap();
+        std::fs::create_dir(dir.join("b.mp4.scpart")).unwrap();
         assert_eq!(
             why(&dir.join("b.mp4")),
             "Windows doesn't allow writing there"

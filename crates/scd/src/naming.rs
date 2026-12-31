@@ -40,7 +40,7 @@ fn media_path(cfg: &Config, app: Option<&str>, ext: &str) -> PathBuf {
         .unwrap_or(timed)
 }
 
-/// Leaves room for what is added to it: `-235959-2`, `-trim2`, `.mp4.part`.
+/// Leaves room for what is added to it: `-235959-2`, `-trim2`, `.mp4.scpart`.
 const LONGEST: usize = 100;
 
 /// `clean`, made into something Windows will take as a file name.
@@ -154,7 +154,7 @@ mod tests {
         for letter in ["a", "原", "𝒜"] {
             let name = named(&letter.repeat(400), None);
             let stem = name.strip_suffix(".mp4").unwrap();
-            std::fs::write(dir.join(format!("{stem}-235959-12-trim2.mp4.part")), b"x").unwrap();
+            std::fs::write(dir.join(format!("{stem}-235959-12-trim2.mp4.scpart")), b"x").unwrap();
         }
         let _ = std::fs::remove_dir_all(&dir);
     }
