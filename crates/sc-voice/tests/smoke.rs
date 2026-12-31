@@ -94,6 +94,13 @@ fn feed(root: &Path, name: &str, wav: &Path, settings: &str) -> Fed {
     }
 }
 
+fn logged(root: &Path, name: &str) -> String {
+    std::fs::read_dir(root.join(name).join("logs"))
+        .unwrap()
+        .map(|e| std::fs::read_to_string(e.unwrap().path()).unwrap())
+        .collect()
+}
+
 fn wavs(root: &Path) -> Option<Vec<PathBuf>> {
     common::speak(
         root,
@@ -158,6 +165,10 @@ fn hearing_the_phrase_asks_simpleclip_for_one_clip() {
     let fed = feed(&root, "other", &w[3], r#"{"beep":false}"#);
     assert!(fed.calls.is_empty(), "{:?}", fed.saves);
     assert_eq!(fed.status, "Listening for \"simple clip that\"");
+    assert!(logged(&root, "once").contains("simple clip that"));
+    let log = logged(&root, "other");
+    assert!(log.contains("sc-voice stopping"), "{log}");
+    assert!(!log.contains("weather") && !log.contains("great"), "{log}");
 
     let fed = feed(&root, "off", &w[1], r#"{"enabled":false,"beep":false}"#);
     assert!(fed.saves.is_empty(), "{:?}", fed.saves);
