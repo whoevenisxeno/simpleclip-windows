@@ -29,7 +29,7 @@ fn file_name(path: &Path) -> &str {
 pub fn clip_saved(c: &SavedClip, cfg: &Config) {
     if cfg.general.notify {
         let bytes = std::fs::metadata(c.path).map(|m| m.len()).unwrap_or(0);
-        let mb = bytes as f64 / (1024.0 * 1024.0);
+        let mb = bytes as f64 / 1_000_000.0;
         let mbps = if c.secs > 0.0 {
             bytes as f64 * 8.0 / c.secs / 1_000_000.0
         } else {
@@ -78,7 +78,7 @@ pub fn buffering_paused(cfg: &Config) {
     crate::popup::show(crate::popup::Popup {
         kind: crate::popup::Kind::Paused,
         compact: minimal,
-        title: "Buffering paused".into(),
+        title: "Recording paused".into(),
         lines: if minimal {
             Vec::new()
         } else {
@@ -103,7 +103,7 @@ pub fn screenshot_saved(path: &Path, width: u32, height: u32, cfg: &Config) {
                     file_name(path).to_string(),
                     format!(
                         "{width}x{height}  \u{2022}  {:.1} MB",
-                        bytes as f64 / (1024.0 * 1024.0)
+                        bytes as f64 / 1_000_000.0
                     ),
                 ]
             },

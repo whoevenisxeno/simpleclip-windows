@@ -4,14 +4,15 @@ use sc_core::look::{look, Look};
 use std::sync::mpsc::{channel, Sender};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
-use windows::core::{w, PCWSTR};
+use windows::core::{w, BOOL, PCWSTR};
 use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM};
 use windows::Win32::Graphics::Gdi::{
     CreateCompatibleDC, CreateDIBSection, CreateFontW, CreateSolidBrush, DeleteDC, DeleteObject,
     DrawTextW, FillRect, GdiFlush, GetDC, ReleaseDC, SelectObject, SetBkMode, SetTextColor,
     AC_SRC_ALPHA, AC_SRC_OVER, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, BLENDFUNCTION,
-    CLEARTYPE_QUALITY, DIB_RGB_COLORS, DT_CALCRECT, DT_END_ELLIPSIS, DT_LEFT, DT_NOPREFIX,
-    DT_SINGLELINE, DT_VCENTER, FF_DONTCARE, FW_NORMAL, FW_SEMIBOLD, HDC, HGDIOBJ, TRANSPARENT,
+    CLEARTYPE_QUALITY, DIB_RGB_COLORS, DT_CALCRECT, DT_EDITCONTROL, DT_END_ELLIPSIS, DT_LEFT,
+    DT_NOPREFIX, DT_SINGLELINE, DT_VCENTER, DT_WORDBREAK, FF_DONTCARE, FW_NORMAL, FW_SEMIBOLD, HDC,
+    HFONT, HGDIOBJ, TRANSPARENT,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Registry::{RegGetValueW, HKEY_CURRENT_USER, RRF_RT_REG_DWORD};
@@ -19,9 +20,9 @@ use windows::Win32::UI::HiDpi::GetDpiForSystem;
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, PeekMessageW,
     RegisterClassExW, ShowWindow, SystemParametersInfoW, TranslateMessage, UpdateLayeredWindow,
-    CS_HREDRAW, CS_VREDRAW, MSG, PM_REMOVE, SPI_GETWORKAREA, SW_SHOWNOACTIVATE,
-    SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, ULW_ALPHA, WNDCLASSEXW, WS_EX_LAYERED, WS_EX_NOACTIVATE,
-    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
+    CS_HREDRAW, CS_VREDRAW, MSG, PM_REMOVE, SPI_GETCLIENTAREAANIMATION, SPI_GETWORKAREA,
+    SW_SHOWNOACTIVATE, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, ULW_ALPHA, WNDCLASSEXW, WS_EX_LAYERED,
+    WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
 };
 
 #[derive(Clone, Copy, PartialEq)]
@@ -155,11 +156,96 @@ fn size_of(popup: &Popup, s: f32) -> (i32, i32) {
     if popup.compact {
         ((COMPACT_WIDTH as f32 * s) as i32, (52.0 * s) as i32)
     } else {
+        let lines: f32 = (unsafe { line_heights(popup, s) }).iter().sum();
         (
             (WIDTH as f32 * s) as i32,
-            ((18.0 + 30.0 + 21.0 * popup.lines.len() as f32 + 16.0) * s) as i32,
+            ((18.0 + 30.0 + lines + 16.0) * s) as i32,
         )
     }
+}
+
+const LINE: f32 = 21.0;
+const SECOND_LINE: f32 = 18.0;
+
+/// How far right the text starts, and the space left of the card's right edge.
+fn text_edges(s: f32) -> (i32, i32) {
+    let pad = (18.0 * s) as i32;
+    (pad + (BADGE * s) as i32 + (14.0 * s) as i32, pad)
+}
+
+/// File names and figures keep to one line. Anything said to the user may take
+/// two, so that what to do next is never cut off.
+fn wraps(popup: &Popup) -> bool {
+    popup.kind != Kind::Saved
+}
+
+/// The height of every line of text before scaling.
+unsafe fn line_heights(popup: &Popup, s: f32) -> Vec<f32> {
+    if !wraps(popup) {
+        return vec![LINE; popup.lines.len()];
+    }
+    let (left, right) = text_edges(s);
+    let hdc = CreateCompatibleDC(None);
+    let font = make_font(s, 10.0, FW_NORMAL.0 as i32);
+    let old = SelectObject(hdc, HGDIOBJ(font.0));
+    let height = |text: &str, flags| {
+        let mut text: Vec<u16> = text.encode_utf16().collect();
+        let mut r = RECT {
+            right: (WIDTH as f32 * s) as i32 - left - right,
+            ..Default::default()
+        };
+        DrawTextW(hdc, &mut text, &mut r, DT_CALCRECT | DT_NOPREFIX | flags);
+        r.bottom
+    };
+    let one = height("X", DT_SINGLELINE);
+    let heights = popup
+        .lines
+        .iter()
+        .map(|l| {
+            if height(l, DT_WORDBREAK) > one {
+                LINE + SECOND_LINE
+            } else {
+                LINE
+            }
+        })
+        .collect();
+    SelectObject(hdc, old);
+    let _ = DeleteObject(HGDIOBJ(font.0));
+    let _ = DeleteDC(hdc);
+    heights
+}
+
+unsafe fn make_font(s: f32, pt: f32, weight: i32) -> HFONT {
+    CreateFontW(
+        -((pt * s * 96.0 / 72.0) as i32),
+        0,
+        0,
+        0,
+        weight,
+        0,
+        0,
+        0,
+        Default::default(),
+        Default::default(),
+        Default::default(),
+        CLEARTYPE_QUALITY,
+        FF_DONTCARE.0 as u32,
+        w!("Segoe UI"),
+    )
+}
+
+/// Whether Windows is set to show animations.
+fn windows_animates() -> bool {
+    let mut on = BOOL(1);
+    let read = unsafe {
+        SystemParametersInfoW(
+            SPI_GETCLIENTAREAANIMATION,
+            0,
+            Some(&mut on as *mut BOOL as *mut _),
+            SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0),
+        )
+    };
+    read.is_err() || on.as_bool()
 }
 
 fn ease_out(p: f32) -> f32 {
@@ -302,32 +388,12 @@ unsafe fn paint_card(popup: &Popup, look: &Look, s: f32, width: i32, height: i32
     let _ = DeleteObject(HGDIOBJ(bg.0));
 
     SetBkMode(hdc, TRANSPARENT);
-    let font = |face: PCWSTR, pt: f32, weight: i32| {
-        CreateFontW(
-            -((pt * s * 96.0 / 72.0) as i32),
-            0,
-            0,
-            0,
-            weight,
-            0,
-            0,
-            0,
-            Default::default(),
-            Default::default(),
-            Default::default(),
-            CLEARTYPE_QUALITY,
-            FF_DONTCARE.0 as u32,
-            face,
-        )
-    };
-    let title_font = font(w!("Segoe UI"), 12.0, FW_SEMIBOLD.0 as i32);
-    let body_font = font(w!("Segoe UI"), 10.0, FW_NORMAL.0 as i32);
+    let title_font = make_font(s, 12.0, FW_SEMIBOLD.0 as i32);
+    let body_font = make_font(s, 10.0, FW_NORMAL.0 as i32);
     let flags = DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX;
 
-    let pad = (18.0 * s) as i32;
-    let badge = (BADGE * s) as i32;
     let old = SelectObject(hdc, HGDIOBJ(title_font.0));
-    let text_x = pad + badge + (14.0 * s) as i32;
+    let (text_x, pad) = text_edges(s);
     let first = mix(look.text, look.text_2, 0.35);
     let rest = mix(look.text_3, look.text_2, 0.55);
     if popup.compact {
@@ -376,12 +442,18 @@ unsafe fn paint_card(popup: &Popup, look: &Look, s: f32, width: i32, height: i32
         y += (32.0 * s) as i32;
 
         SelectObject(hdc, HGDIOBJ(body_font.0));
-        for (i, line) in popup.lines.iter().enumerate() {
+        let heights = line_heights(popup, s);
+        for (i, (line, high)) in popup.lines.iter().zip(heights).enumerate() {
             SetTextColor(hdc, rgb(if i == 0 { first } else { rest }));
             let mut text: Vec<u16> = line.encode_utf16().collect();
-            let mut r = row(y, 22.0);
+            let mut r = row(y, high + 1.0);
+            let flags = if high > LINE {
+                DT_LEFT | DT_WORDBREAK | DT_EDITCONTROL | DT_END_ELLIPSIS | DT_NOPREFIX
+            } else {
+                flags
+            };
             DrawTextW(hdc, &mut text, &mut r, flags);
-            y += (21.0 * s) as i32;
+            y += (high * s) as i32;
         }
     }
 
@@ -392,7 +464,7 @@ unsafe fn paint_card(popup: &Popup, look: &Look, s: f32, width: i32, height: i32
 }
 
 /// The logo where the badge goes: a tick once something was saved, a cross
-/// when it was not, pause bars while buffering is paused.
+/// when it was not, pause bars while recording is paused.
 fn draw_mark(card: &mut [u8], popup: &Popup, look: &Look, s: f32, width: i32, height: i32) {
     let size = ((BADGE + 6.0) * s) as i32;
     let badge = (BADGE * s) as i32;
@@ -519,7 +591,8 @@ unsafe fn run_one(
     present(hwnd, &surface, x + dx, y + dy, 0);
     let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
 
-    let (fade_in, fade_out) = if place.animate {
+    let animate = place.animate && windows_animates();
+    let (fade_in, fade_out) = if animate {
         (Duration::from_millis(340), Duration::from_millis(280))
     } else {
         (Duration::from_millis(90), Duration::from_millis(160))
@@ -534,6 +607,7 @@ unsafe fn run_one(
     let started = Instant::now();
     let total = fade_in + hold + fade_out;
     let mut msg = MSG::default();
+    let mut shown = None;
     loop {
         let t = started.elapsed();
         if t >= total || rx.try_recv().map(restash).unwrap_or(false) {
@@ -548,14 +622,15 @@ unsafe fn run_one(
             let p = (t - fade_in - hold).as_secs_f32() / fade_out.as_secs_f32();
             (1.0 - ease_in(p), 1.0 - ease_in(p))
         };
-        let k = if place.animate { k } else { 1.0 };
-        present(
-            hwnd,
-            &surface,
+        let k = if animate { k } else { 1.0 };
+        let now = (
             x + ((1.0 - k) * dx as f32) as i32,
             y + ((1.0 - k) * dy as f32) as i32,
             (alpha * 255.0) as u8,
         );
+        if shown.replace(now) != Some(now) {
+            present(hwnd, &surface, now.0, now.1, now.2);
+        }
         while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
             let _ = TranslateMessage(&msg);
             DispatchMessageW(&msg);
@@ -590,7 +665,10 @@ mod card_pictures {
         let saved = Popup {
             kind: Kind::Saved,
             title: "Clip saved".into(),
-            lines: vec!["sc-apex.mp4".into(), "45 s, 11 MB".into()],
+            lines: vec![
+                "sc-a-very-long-file-name-that-does-not-fit-20261231-120000.mp4".into(),
+                "Apex  \u{2022}  45s  \u{2022}  11.2 MB".into(),
+            ],
             compact: false,
         };
         let line = Popup {
@@ -603,9 +681,20 @@ mod card_pictures {
             lines: vec!["The disk is full.".into()],
             ..saved.clone()
         };
+        let refused = Popup {
+            title: "Couldn't use Alt+F10".into(),
+            lines: vec!["Another app has it. Change it in Settings.".into()],
+            ..failed.clone()
+        };
+        let long = Popup {
+            lines: vec![
+                "This length and quality need more memory. Raise Memory limit in System.".into(),
+            ],
+            ..failed.clone()
+        };
         let paused = Popup {
             kind: Kind::Paused,
-            title: "Buffering paused".into(),
+            title: "Recording paused".into(),
             lines: vec!["No clips until you resume.".into()],
             ..saved.clone()
         };
@@ -613,12 +702,25 @@ mod card_pictures {
             ("detailed", saved),
             ("minimal", line),
             ("failed", failed),
+            ("refused", refused),
+            ("long", long),
             ("paused", paused),
         ] {
-            let (w, h) = size_of(&popup, 1.0);
-            let mut card = unsafe { paint_card(&popup, &look, 1.0, w, h) };
-            draw_mark(&mut card, &popup, &look, 1.0, w, h);
-            std::fs::write(dir.join(format!("{name}-{w}x{h}.bgra")), card).unwrap();
+            for s in [1.0, 1.5] {
+                let (w, h) = size_of(&popup, s);
+                let mut card = unsafe { paint_card(&popup, &look, s, w, h) };
+                draw_mark(&mut card, &popup, &look, s, w, h);
+                std::fs::write(dir.join(format!("{name}-{w}x{h}.bgra")), card).unwrap();
+            }
         }
+    }
+
+    #[test]
+    fn long_advice_takes_a_second_line_and_file_names_do_not() {
+        let long = "This length and quality need more memory. Raise Memory limit in System.";
+        let rows = |kind, line| unsafe { line_heights(&Popup::simple(kind, "x", line), 1.0) };
+        assert_eq!(rows(Kind::Error, "The disk is full."), [LINE]);
+        assert_eq!(rows(Kind::Error, long), [LINE + SECOND_LINE]);
+        assert_eq!(rows(Kind::Saved, long), [LINE]);
     }
 }
