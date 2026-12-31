@@ -55,7 +55,7 @@ pub fn clip_saved(c: &SavedClip, cfg: &Config) {
                 "Clip saved".into()
             },
             lines: if minimal && c.elsewhere {
-                vec!["Your clip folder can't be used".into()]
+                vec!["Clip folder not reachable".into()]
             } else if minimal {
                 vec![format!("{:.0}s", c.secs)]
             } else {

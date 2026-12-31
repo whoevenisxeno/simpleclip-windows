@@ -147,12 +147,12 @@ impl Daemon {
 
     fn not_running(&self) -> String {
         let problem = self.problem.lock().unwrap().clone();
-        problem.unwrap_or_else(|| "capture is not running".into())
+        problem.unwrap_or_else(|| "SimpleClip is not recording right now".into())
     }
 
     pub fn save_clip(&self, last_secs: Option<u32>) -> Result<(PathBuf, f64), String> {
         if self.capture_state() == CaptureState::Paused {
-            return Err("buffering is paused".into());
+            return Err("recording is paused".into());
         }
         let _saving = self.saves.begin();
         let started = Instant::now();

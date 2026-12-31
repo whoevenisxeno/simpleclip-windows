@@ -253,8 +253,7 @@ pub fn scan(folders: &[PathBuf], library: &Library) -> Vec<LocalClip> {
 /// own library. None when the service isn't running.
 pub fn preview_file(clip: &Path) -> Option<PathBuf> {
     use interprocess::local_socket::{prelude::*, GenericNamespaced, Stream};
-    let socket =
-        std::env::var("SC_SOCKET").unwrap_or_else(|_| ipc::DEFAULT_SOCKET_NAME.to_string());
+    let socket = ipc::socket_name();
     let name = socket.to_ns_name::<GenericNamespaced>().ok()?;
     let stream = Stream::connect(name).ok()?;
     let mut writer = &stream;
@@ -275,8 +274,7 @@ pub fn preview_file(clip: &Path) -> Option<PathBuf> {
 /// saved. False when it isn't running.
 pub fn popup(title: &str, line: &str) -> bool {
     use interprocess::local_socket::{prelude::*, GenericNamespaced, Stream};
-    let socket =
-        std::env::var("SC_SOCKET").unwrap_or_else(|_| ipc::DEFAULT_SOCKET_NAME.to_string());
+    let socket = ipc::socket_name();
     let Ok(name) = socket.to_ns_name::<GenericNamespaced>() else {
         return false;
     };

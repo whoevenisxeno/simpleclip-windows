@@ -575,7 +575,7 @@ fn write_clip(
     path: &Path,
 ) -> Result<f64> {
     let (Some(first), Some(last)) = (video.first(), video.last()) else {
-        bail!("replay buffer is empty");
+        bail!("nothing is held yet, try again in a moment");
     };
     let params: Vec<(&CodecParams, i32)> =
         audio.iter().map(|(m, _)| (&*m.params, m.rate)).collect();
@@ -628,11 +628,7 @@ pub fn sweep_unfinished(dir: &Path) {
         .flat_map(|p| files(p))
         .collect();
     for p in top.iter().chain(&below) {
-        // Browsers call a download the same, but keep its real name beside it.
-        let whole = p.with_extension("");
-        let ours = whole.extension().is_some_and(|e| e == "mp4")
-            && p.extension().is_some_and(|e| e == "part")
-            && !whole.exists();
+        let ours = p.extension().is_some_and(|e| e == "scpart");
         let changed = std::fs::metadata(p).and_then(|m| m.modified()).ok();
         let age = changed.and_then(|t| t.elapsed().ok());
         // A new one may be in use, perhaps by another PC sharing the folder.
@@ -667,16 +663,18 @@ pub fn write_png(frame: &VideoFrame, path: &Path) -> Result<()> {
             rgb.extend_from_slice(&[px[2], px[1], px[0]]);
         }
     }
-    let file = std::io::BufWriter::new(std::fs::File::create(path).context("create png")?);
-    let mut enc = png::Encoder::new(file, frame.width, frame.height);
-    enc.set_color(png::ColorType::Rgb);
-    enc.set_depth(png::BitDepth::Eight);
-    enc.set_compression(png::Compression::Fast);
-    enc.write_header()
-        .context("png header")?
-        .write_image_data(&rgb)
-        .context("png data")?;
-    Ok(())
+    sc_ffmpeg::write_whole(path, |part| {
+        let mut file = std::io::BufWriter::new(std::fs::File::create(part)?);
+        let mut enc = png::Encoder::new(&mut file, frame.width, frame.height);
+        enc.set_color(png::ColorType::Rgb);
+        enc.set_depth(png::BitDepth::Eight);
+        enc.set_compression(png::Compression::Fast);
+        let mut writer = enc.write_header()?;
+        writer.write_image_data(&rgb)?;
+        writer.finish()?;
+        std::io::Write::flush(&mut file)?;
+        Ok(())
+    })
 }
 
 impl Pipeline {
@@ -688,7 +686,7 @@ impl Pipeline {
     pub fn clip(&self, secs: u32) -> Result<Clip> {
         let video = self.video_ring.lock().unwrap().snapshot(secs);
         if video.is_empty() {
-            bail!("replay buffer is empty");
+            bail!("nothing is held yet, try again in a moment");
         }
         let start = video.first().unwrap().timestamp.as_nanos();
         let offset = self.sync_ns.load(Ordering::Relaxed);
@@ -867,12 +865,11 @@ mod tests {
         std::fs::create_dir_all(&day).unwrap();
         let old = std::time::SystemTime::now() - std::time::Duration::from_secs(25 * 3600);
         for (path, stale) in [
-            (dir.join("a.mp4.part"), true),
-            (day.join("b.mp4.part"), true),
-            (dir.join("new.mp4.part"), false),
+            (dir.join("a.mp4.scpart"), true),
+            (day.join("b.mp4.scpart"), true),
+            (dir.join("new.mp4.scpart"), false),
             (dir.join("old.mp4"), true),
-            (dir.join("old.mp4.part"), true),
-            (dir.join("other.zip.part"), true),
+            (dir.join("other.mp4.part"), true),
         ] {
             let file = std::fs::File::create(&path).unwrap();
             if stale {
@@ -883,13 +880,7 @@ mod tests {
         assert!(names(&day).is_empty());
         let mut left = names(&dir);
         left.sort();
-        let kept = [
-            "2026-01-01",
-            "new.mp4.part",
-            "old.mp4",
-            "old.mp4.part",
-            "other.zip.part",
-        ];
+        let kept = ["2026-01-01", "new.mp4.scpart", "old.mp4", "other.mp4.part"];
         assert_eq!(left, kept);
         let _ = std::fs::remove_dir_all(&dir);
     }
