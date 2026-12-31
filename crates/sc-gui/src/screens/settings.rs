@@ -9,6 +9,7 @@ use sc_core::config::{
     MAX_VOLUME_PERCENT, SAVE_LAST_CHOICES,
 };
 use sc_core::encode::Codec;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 #[derive(Default, Clone, Copy, PartialEq, Eq)]
@@ -65,7 +66,7 @@ const TABS: [(Tab, &str, &str); 9] = [
     (
         Tab::System,
         "System",
-        "Startup, sharing, updates and housekeeping.",
+        "Startup, updates, help and uninstalling.",
     ),
 ];
 
@@ -83,7 +84,7 @@ pub fn view(app: &mut ScApp, ui: &mut Ui) {
 
     ui.horizontal(|ui| {
         ui.vertical(|ui| {
-            widgets::page_title(ui, "Settings", Some("Changes are saved automatically."));
+            widgets::page_title(ui, "Settings", None);
         });
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
             ui.add_space(4.0);
@@ -93,6 +94,10 @@ pub fn view(app: &mut ScApp, ui: &mut Ui) {
         });
     });
     ui.add_space(4.0);
+    if let Some(e) = &app.autosave.error {
+        widgets::notice(ui, p.red, &not_saved(e));
+        ui.add_space(8.0);
+    }
 
     widgets::set_search_query(ui.ctx(), &app.settings.query);
     widgets::reset_rows(ui.ctx());
@@ -200,9 +205,7 @@ fn tab_chip(ui: &mut Ui, label: &str, selected: bool) -> egui::Response {
     let (rect, resp) = ui.allocate_exact_size(galley.size() + vec2(24.0, 14.0), Sense::click());
     let round = egui::Rounding::same(rect.height() / 2.0);
     if selected {
-        ui.painter().rect_filled(rect, round, p.card);
-        ui.painter()
-            .rect_stroke(rect, round, egui::Stroke::new(1.0_f32, p.line));
+        ui.painter().rect_filled(rect, round, p.accent);
     } else if resp.hovered() {
         ui.painter()
             .rect_filled(rect, round, p.text.linear_multiply(0.06));
@@ -210,12 +213,38 @@ fn tab_chip(ui: &mut Ui, label: &str, selected: bool) -> egui::Response {
     ui.painter().galley_with_override_text_color(
         rect.center() - galley.size() / 2.0,
         galley,
-        if selected { p.text } else { p.text_2 },
+        if selected {
+            theme::on_accent(&p)
+        } else {
+            p.text_2
+        },
     );
-    if resp.hovered() {
-        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
-    }
+    tab_control(ui, &resp, rect.height() / 2.0, label, selected);
     resp
+}
+
+fn tab_control(ui: &Ui, resp: &egui::Response, round: f32, label: &str, selected: bool) {
+    widgets::control(ui, resp, round, || {
+        egui::WidgetInfo::selected(
+            egui::WidgetType::SelectableLabel,
+            ui.is_enabled(),
+            selected,
+            label,
+        )
+    });
+}
+
+/// Why the settings could not be saved, and what to do about it.
+pub fn not_saved(error: &str) -> String {
+    if error.contains("ram-cap-mb") {
+        "Not saved. A replay this long needs more memory than the limit allows. Shorten it, lower the quality, or raise Memory limit in System."
+            .into()
+    } else {
+        format!(
+            "Your changes aren\u{2019}t saved. {}",
+            widgets::sentence(error)
+        )
+    }
 }
 
 fn pane(app: &mut ScApp, ui: &mut Ui, tab: Tab) {
@@ -238,8 +267,9 @@ fn pane(app: &mut ScApp, ui: &mut Ui, tab: Tab) {
         }
         Tab::System => {
             general(app, ui);
+            updates(app, ui);
+            help(app, ui);
             advanced(app, ui);
-            debugging(app, ui);
             reset_section(app, ui);
             uninstall_section(app, ui);
         }
@@ -279,22 +309,22 @@ fn results(app: &mut ScApp, ui: &mut Ui) {
 
 fn status_pill(app: &ScApp, ui: &mut Ui) {
     let p = pal_ui(ui);
-    let (color, text) = if let Some(err) = &app.autosave.error {
-        (p.red, format!("Not saved: {err}"))
+    let (color, text) = if app.autosave.error.is_some() {
+        (p.red, "Not saved")
     } else if app.settings_dirty() {
-        (p.orange, "Saving\u{2026}".to_string())
+        (p.orange, "Saving\u{2026}")
     } else {
-        (p.green, "All changes saved".to_string())
+        (p.green, "All changes saved")
     };
     egui::Frame::none()
-        .fill(color.linear_multiply(0.14))
+        .fill(color.gamma_multiply(0.14))
         .rounding(egui::Rounding::same(14.0))
         .inner_margin(egui::Margin::symmetric(12.0, 6.0))
         .show(ui, |ui| {
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 7.0;
                 widgets::dot(ui, color);
-                ui.label(RichText::new(text).size(12.5).color(color));
+                ui.label(RichText::new(text).size(12.5).color(p.text));
             });
         });
 }
@@ -332,12 +362,12 @@ fn rail_item(ui: &mut Ui, label: &str, selected: bool, icon: Icon) -> egui::Resp
     let p = pal_ui(ui);
     let w = ui.available_width();
     let (rect, resp) = ui.allocate_exact_size(vec2(w, 36.0), Sense::click());
-    let hover = ui
-        .ctx()
-        .animate_bool_with_time(resp.id.with("hover"), resp.hovered(), 0.12);
+    let hover =
+        ui.ctx()
+            .animate_bool_with_time(resp.id.with("hover"), resp.hovered(), theme::motion(0.12));
     let on = ui
         .ctx()
-        .animate_bool_with_time(resp.id.with("on"), selected, 0.16);
+        .animate_bool_with_time(resp.id.with("on"), selected, theme::motion(0.16));
     let round = egui::Rounding::same(theme::radius::CONTROL - 1.0);
     if on < 1.0 {
         ui.painter().rect_filled(
@@ -383,9 +413,7 @@ fn rail_item(ui: &mut Ui, label: &str, selected: bool, icon: Icon) -> egui::Resp
         ),
         if selected { p.text } else { p.text_2 },
     );
-    if resp.hovered() {
-        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
-    }
+    tab_control(ui, &resp, theme::radius::CONTROL - 1.0, label, selected);
     resp
 }
 
@@ -871,6 +899,23 @@ fn saving(app: &mut ScApp, ui: &mut Ui) {
         if let Some(i) = gone {
             app.cfg.save.library_folders.remove(i);
         }
+        s.row("Organize into folders", None, |ui| {
+            widgets::segmented(
+                ui,
+                &mut app.cfg.save.folder_policy,
+                &[
+                    (FolderPolicy::PerDay, "By day"),
+                    (FolderPolicy::PerApp, "By game"),
+                    (FolderPolicy::Flat, "One folder"),
+                ],
+            );
+        });
+        s.row("File name", Some("Use {app}, {date} and {time}"), |ui| {
+            ui.add(
+                egui::TextEdit::singleline(&mut app.cfg.save.filename_template)
+                    .desired_width(250.0),
+            );
+        });
         s.row(
             "Storage warning",
             Some(&format!("Using {used} now")),
@@ -889,17 +934,6 @@ fn saving(app: &mut ScApp, ui: &mut Ui) {
                 );
             },
         );
-        s.row("Organize into folders", None, |ui| {
-            widgets::segmented(
-                ui,
-                &mut app.cfg.save.folder_policy,
-                &[
-                    (FolderPolicy::PerDay, "By day"),
-                    (FolderPolicy::PerApp, "By game"),
-                    (FolderPolicy::Flat, "One folder"),
-                ],
-            );
-        });
     });
 }
 
@@ -1465,58 +1499,50 @@ fn events_options(
 fn events_dialog(ui: &mut Ui) -> Option<bool> {
     let p = pal_ui(ui);
     let mut answer = None;
-    egui::Window::new("addon-window")
-        .title_bar(false)
-        .collapsible(false)
-        .resizable(false)
-        .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
-        .auto_sized()
-        .frame(
-            egui::Frame::none()
-                .fill(p.card)
-                .rounding(egui::Rounding::same(theme::radius::SHEET))
-                .stroke(egui::Stroke::new(1.0_f32, p.line))
-                .inner_margin(egui::Margin::same(20.0))
-                .shadow(theme::float_shadow(&p)),
-        )
-        .show(ui.ctx(), |ui| {
-            ui.set_width(460.0);
-            ui.label(
-                RichText::new("Turn on game events?")
-                    .font(egui::FontId::new(18.0, theme::semibold()))
-                    .color(p.text),
-            );
-            ui.add_space(6.0);
-            widgets::secondary(
+    let away = crate::screens::sheet::modal(ui.ctx(), "addon-window", 460.0, |ui| {
+        ui.label(
+            RichText::new("Turn on game events?")
+                .font(egui::FontId::new(18.0, theme::semibold()))
+                .color(p.text),
+        );
+        ui.add_space(6.0);
+        widgets::secondary(
                 ui,
                 "This is an optional add-on, so it is not part of SimpleClip until you choose it. SimpleClip will download it from the SimpleClip add-on list on GitHub, check its checksum, and install it in your SimpleClip data folder.",
             );
-            ui.add_space(8.0);
-            widgets::secondary(
+        ui.add_space(8.0);
+        widgets::secondary(
                 ui,
                 "It saves a clip by itself when you get a multi-kill in Rainbow Six Siege, Counter-Strike 2, Dota 2 or League of Legends. For CS2 and Dota 2 it adds one small file to the game's cfg folder. For Rainbow Six Siege it reads the kill feed on your screen, and only looks for your own kills. It only talks to your own computer. You can turn it off or remove it here at any time.",
             );
-            ui.add_space(8.0);
-            widgets::secondary(
-                ui,
-                "It is experimental, so it may miss a kill or save one you did not expect.",
-            );
-            ui.add_space(16.0);
-            ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = 10.0;
-                if widgets::primary_button(ui, None, "Download and turn on").clicked() {
-                    answer = Some(true);
-                }
-                if widgets::quiet_button(ui, None, "Not now").clicked() {
-                    answer = Some(false);
-                }
-            });
+        ui.add_space(8.0);
+        widgets::secondary(
+            ui,
+            "It is experimental, so it may miss a kill or save one you did not expect.",
+        );
+        ui.add_space(16.0);
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 10.0;
+            if widgets::primary_button(ui, None, "Download and turn on").clicked() {
+                answer = Some(true);
+            }
+            if widgets::quiet_button(ui, None, "Not now").clicked() {
+                answer = Some(false);
+            }
         });
-    answer
+    });
+    answer.or(away.then_some(false))
 }
 
 fn general(app: &mut ScApp, ui: &mut Ui) {
     section(ui, None, |s| {
+        s.row(
+            "Open at login",
+            Some("Runs quietly in the background, so it is always ready to save"),
+            |ui| {
+                widgets::toggle(ui, &mut app.cfg.general.autostart);
+            },
+        );
         s.row(
             "Ask about sharing after trimming",
             Some("Offers to copy the clip or compress it for Discord"),
@@ -1531,13 +1557,6 @@ fn general(app: &mut ScApp, ui: &mut Ui) {
                 widgets::toggle(ui, &mut app.cfg.general.discord_presence);
             },
         );
-        s.row(
-            "Open at login",
-            Some("Runs quietly in the background so the buffer is always ready"),
-            |ui| {
-                widgets::toggle(ui, &mut app.cfg.general.autostart);
-            },
-        );
     });
 }
 
@@ -1547,7 +1566,7 @@ fn position_label(p: PopupPosition) -> &'static str {
         PopupPosition::TopLeft => "Top left",
         PopupPosition::BottomRight => "Bottom right",
         PopupPosition::BottomLeft => "Bottom left",
-        PopupPosition::Center => "Center",
+        PopupPosition::Center => "Centre",
     }
 }
 
@@ -1657,12 +1676,6 @@ fn notifications(app: &mut ScApp, ui: &mut Ui) {
 
 fn advanced(app: &mut ScApp, ui: &mut Ui) {
     section(ui, Some("Advanced"), |s| {
-        s.row("File name", Some("Use {app}, {date} and {time}"), |ui| {
-            ui.add(
-                egui::TextEdit::singleline(&mut app.cfg.save.filename_template)
-                    .desired_width(250.0),
-            );
-        });
         s.row(
             "Keyframe interval",
             Some("Time between full pictures; shorter makes cuts more exact"),
@@ -1693,6 +1706,17 @@ fn advanced(app: &mut ScApp, ui: &mut Ui) {
                 );
             },
         );
+    });
+}
+
+fn updates(app: &mut ScApp, ui: &mut Ui) {
+    section(ui, Some("Updates"), |s| {
+        let status = app.updater.status_text();
+        s.row("Version", Some(&status), |ui| {
+            if widgets::quiet_button(ui, None, "Check now").clicked() {
+                app.updater.check_now(ui.ctx());
+            }
+        });
         s.row(
             "Check for updates",
             Some("Looks on GitHub every 6 minutes for a newer version"),
@@ -1710,39 +1734,15 @@ fn advanced(app: &mut ScApp, ui: &mut Ui) {
                 }
             },
         );
-        let status = app.updater.status_text();
-        s.row("Version", Some(&status), |ui| {
-            if widgets::quiet_button(ui, None, "Check now").clicked() {
-                app.updater.check_now(ui.ctx());
-            }
-        });
     });
 }
 
-fn debugging(app: &mut ScApp, ui: &mut Ui) {
+fn help(app: &mut ScApp, ui: &mut Ui) {
     let said_id = egui::Id::new("report-said");
     let said: Option<String> = ui.data(|d| d.get_temp(said_id));
-    section(ui, Some("Debugging"), |s| {
-        s.row(
-            "Detailed log",
-            Some("Writes much more into the log. Takes effect the next time SimpleClip starts"),
-            |ui| {
-                widgets::toggle(ui, &mut app.cfg.general.debug_logging);
-            },
-        );
-        s.row(
-            "Logs folder",
-            Some("Where the service writes what it is doing"),
-            |ui| {
-                if widgets::quiet_button(ui, None, "Open folder").clicked() {
-                    if let Some(dir) = crate::report::logs_dir() {
-                        crate::report::open_folder(&dir);
-                    }
-                }
-            },
-        );
+    section(ui, Some("Help"), |s| {
         let hint = said.clone().unwrap_or_else(|| {
-            "One text file with the version, settings and recent logs, to send to whoever is              helping. Your name and folders are hidden"
+            "One text file with the version, settings and recent logs, to send to whoever is helping. Your name and folders are hidden"
                 .into()
         });
         s.row("Report for help", Some(&hint), |ui| {
@@ -1757,129 +1757,157 @@ fn debugging(app: &mut ScApp, ui: &mut Ui) {
                 ui.data_mut(|d| d.insert_temp(said_id, note));
             }
         });
+        s.row(
+            "Detailed log",
+            Some("Writes down much more. Starts the next time SimpleClip does"),
+            |ui| {
+                widgets::toggle(ui, &mut app.cfg.general.debug_logging);
+            },
+        );
+        s.row(
+            "Logs folder",
+            Some("Where SimpleClip writes down what it does"),
+            |ui| {
+                if widgets::quiet_button(ui, None, "Open folder").clicked() {
+                    if let Some(dir) = crate::report::logs_dir() {
+                        crate::report::open_folder(&dir);
+                    }
+                }
+            },
+        );
     });
 }
 
-fn uninstall_section(app: &mut ScApp, ui: &mut Ui) {
-    let p = pal_ui(ui);
-    let exe = crate::update::Updater::uninstall_exe()
-        .or_else(|| std::env::var_os("SC_GUI_SHOTS").map(std::path::PathBuf::from));
-    let ask_id = egui::Id::new("uninstall-ask");
-    let wipe_id = egui::Id::new("uninstall-wipe");
-    let mut asking: bool = ui.data(|d| d.get_temp(ask_id)).unwrap_or(false);
-    let mut wipe: bool = ui.data(|d| d.get_temp(wipe_id)).unwrap_or(false);
+/// The clips in SimpleClip's own folders. One that sits deeper inside another
+/// folder of yours belongs to that folder.
+fn own_clips(all: Vec<PathBuf>, save: &sc_core::config::SaveSettings) -> Vec<PathBuf> {
+    let main = save.resolve_dir();
+    let depth = |clip: &Path, dirs: &mut dyn Iterator<Item = &PathBuf>| {
+        dirs.filter(|d| !d.as_os_str().is_empty() && clip.starts_with(d))
+            .map(|d| d.components().count())
+            .max()
+    };
+    all.into_iter()
+        .filter(|c| {
+            let own = depth(c, &mut std::iter::once(&main).chain(&save.trim_directory));
+            own.is_some() && own >= depth(c, &mut save.library_folders.iter())
+        })
+        .collect()
+}
 
+/// Stops at the first clip that cannot be moved, and says which.
+fn bin_all(clips: &[PathBuf], bin: impl Fn(&Path) -> bool) -> Result<(), String> {
+    for (done, clip) in clips.iter().enumerate() {
+        if clip.exists() && !bin(clip) {
+            let name = clip.file_name().unwrap_or_default().to_string_lossy();
+            return Err(format!(
+                "{name} couldn\u{2019}t be moved to the Recycle Bin. It may be open in another app. {done} of {} were moved, and SimpleClip is still installed.",
+                clips.len()
+            ));
+        }
+    }
+    Ok(())
+}
+
+#[derive(Clone, Default)]
+struct Leaving {
+    asking: bool,
+    wipe: bool,
+    error: Option<String>,
+}
+
+fn uninstall_section(app: &mut ScApp, ui: &mut Ui) {
+    let exe = crate::update::Updater::uninstall_exe()
+        .or_else(|| std::env::var_os("SC_GUI_SHOTS").map(PathBuf::from));
+    let id = egui::Id::new("uninstall");
+    let mut leaving: Leaving = ui.data(|d| d.get_temp(id)).unwrap_or_default();
     section(ui, Some("Uninstall"), |s| {
         let hint = if exe.is_none() {
             "This copy was not installed, so delete its folder to remove it."
         } else {
-            "Removes the app and the background service."
+            "Removes SimpleClip. You choose what happens to your clips."
         };
         s.row("Uninstall SimpleClip", Some(hint), |ui| {
             if exe.is_some() && widgets::quiet_button(ui, None, "Uninstall\u{2026}").clicked() {
-                asking = true;
+                leaving.asking = true;
             }
         });
     });
-
-    let (mut go, mut cancel) = (false, false);
-    if asking && exe.is_some() {
-        let clips = app.gallery.all_paths().len();
-        egui::Window::new("uninstall-window")
-            .title_bar(false)
-            .collapsible(false)
-            .resizable(false)
-            .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
-            .auto_sized()
-            .frame(
-                egui::Frame::none()
-                    .fill(p.card)
-                    .rounding(egui::Rounding::same(theme::radius::SHEET))
-                    .stroke(egui::Stroke::new(1.0_f32, p.line))
-                    .inner_margin(egui::Margin::same(20.0))
-                    .shadow(theme::float_shadow(&p)),
-            )
-            .show(ui.ctx(), |ui| {
-                ui.set_width(440.0);
-                ui.label(
-                    RichText::new("Are you sure you want to uninstall SimpleClip?")
-                        .font(egui::FontId::new(18.0, theme::semibold()))
-                        .color(p.text),
-                );
-                ui.add_space(4.0);
-                widgets::secondary(
-                    ui,
-                    "The app and the background service will be removed. Your settings stay in case you come back.",
-                );
-                ui.add_space(14.0);
-                widgets::card(ui, |ui| {
-                    ui.horizontal(|ui| {
-                        ui.vertical(|ui| {
-                            ui.label(
-                                RichText::new("Also delete my clips")
-                                    .font(egui::FontId::new(14.0, theme::semibold()))
-                                    .color(p.text),
-                            );
-                            widgets::secondary(
-                                ui,
-                                if clips == 0 {
-                                    "No clips found. They would go to the Recycle Bin.".to_string()
-                                } else {
-                                    format!(
-                                        "Moves {clips} clips and screenshots to the Recycle Bin."
-                                    )
-                                },
-                            );
-                        });
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            widgets::toggle(ui, &mut wipe);
-                        });
-                    });
-                });
-                ui.add_space(14.0);
-                ui.horizontal_wrapped(|ui| {
-                    ui.spacing_mut().item_spacing.x = 4.0;
-                    ui.label(
-                        RichText::new("If you enjoyed SimpleClip, a star on GitHub helps a lot:")
-                            .size(13.0)
-                            .color(p.text_2),
-                    );
-                    ui.hyperlink_to(
-                        "star the project",
-                        "https://github.com/whoevenisxeno/simpleclip-windows",
-                    );
-                });
-                ui.add_space(16.0);
-                ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = 10.0;
-                    if widgets::primary_button(ui, None, "Uninstall").clicked() {
-                        go = true;
+    if let Some(exe) = exe.filter(|_| leaving.asking) {
+        let clips = own_clips(app.gallery.all_paths(), &app.cfg.save);
+        match uninstall_dialog(ui.ctx(), clips.len(), &mut leaving) {
+            Some(true) => {
+                let moved = if leaving.wipe {
+                    bin_all(&clips, |p| trash::delete(p).is_ok())
+                } else {
+                    Ok(())
+                };
+                match moved {
+                    Ok(()) => {
+                        app.editor = Default::default();
+                        crate::update::Updater::start_uninstall(&exe);
+                        ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
                     }
-                    if widgets::quiet_button(ui, None, "Cancel").clicked() {
-                        cancel = true;
-                    }
-                });
-            });
-    }
-    if cancel {
-        asking = false;
-        wipe = false;
-    }
-    ui.data_mut(|d| {
-        d.insert_temp(ask_id, asking);
-        d.insert_temp(wipe_id, wipe);
-    });
-    if go {
-        if wipe {
-            for path in app.gallery.all_paths() {
-                let _ = trash::delete(&path);
+                    Err(e) => leaving.error = Some(e),
+                }
+                app.gallery.rescan();
             }
-        }
-        if let Some(exe) = exe {
-            crate::update::Updater::start_uninstall(&exe);
-            ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
+            Some(false) => leaving = Leaving::default(),
+            None => {}
         }
     }
+    ui.data_mut(|d| d.insert_temp(id, leaving));
+}
+
+fn uninstall_dialog(ctx: &egui::Context, clips: usize, leaving: &mut Leaving) -> Option<bool> {
+    let p = theme::pal(ctx);
+    let mut answer = None;
+    let away = crate::screens::sheet::modal(ctx, "uninstall-window", 440.0, |ui| {
+        ui.label(
+            RichText::new("Uninstall SimpleClip?")
+                .font(egui::FontId::new(18.0, theme::semibold()))
+                .color(p.text),
+        );
+        ui.add_space(4.0);
+        widgets::secondary(ui, "Your settings stay in case you come back.");
+        ui.add_space(14.0);
+        section(ui, None, |s| {
+            let hint = match clips {
+                0 => "There are no clips in your clips folder.".to_string(),
+                1 => "Moves 1 clip or screenshot from your clips folder to the Recycle Bin. Other clip folders are left alone.".to_string(),
+                n => format!("Moves {n} clips and screenshots from your clips folder to the Recycle Bin. Other clip folders are left alone."),
+            };
+            s.row("Also delete my clips", Some(&hint), |ui| {
+                ui.add_enabled_ui(clips > 0, |ui| widgets::toggle(ui, &mut leaving.wipe));
+            });
+        });
+        if let Some(e) = &leaving.error {
+            widgets::notice(ui, p.red, e);
+            ui.add_space(14.0);
+        }
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing.x = 4.0;
+            widgets::secondary(
+                ui,
+                "If you enjoyed SimpleClip, a star on GitHub helps a lot:",
+            );
+            ui.hyperlink_to(
+                "star the project",
+                "https://github.com/whoevenisxeno/simpleclip-windows",
+            );
+        });
+        ui.add_space(16.0);
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 10.0;
+            if widgets::primary_button(ui, None, "Uninstall").clicked() {
+                answer = Some(true);
+            }
+            if widgets::quiet_button(ui, None, "Cancel").clicked() {
+                answer = Some(false);
+            }
+        });
+    });
+    answer.or(away.then_some(false))
 }
 
 fn reset_section(app: &mut ScApp, ui: &mut Ui) {
@@ -1924,7 +1952,7 @@ fn appearance(app: &mut ScApp, ui: &mut Ui) {
             let accent = app.cfg.general.accent.clone();
             widgets::theme_picker(ui, &mut app.cfg.general.theme, false, accent.as_deref());
         });
-        s.row("Accent color", Some("Laid over any theme"), |ui| {
+        s.row("Accent colour", Some("Laid over any theme"), |ui| {
             widgets::accent_picker(ui, &mut app.cfg.general.accent);
         });
     });
@@ -1980,10 +2008,12 @@ fn presets_section(app: &mut ScApp, ui: &mut Ui) {
             Some("Keeps frame rate, quality, sound and length"),
             |ui| {
                 let mut name: String = ui.data(|d| d.get_temp(name_id)).unwrap_or_default();
-                if widgets::quiet_button(ui, None, "Save").clicked() && !name.trim().is_empty() {
-                    save_as = Some(name.trim().to_string());
-                    name.clear();
-                }
+                ui.add_enabled_ui(!name.trim().is_empty(), |ui| {
+                    if widgets::quiet_button(ui, None, "Save").clicked() {
+                        save_as = Some(name.trim().to_string());
+                        name.clear();
+                    }
+                });
                 ui.add(
                     egui::TextEdit::singleline(&mut name)
                         .hint_text(
@@ -2360,6 +2390,7 @@ fn dupes_body(ui: &mut Ui, plan: &crate::dupes::Plan, row: &mut DupeRow) -> Opti
 
 fn stat_tile(ui: &mut Ui, width: f32, label: &str, value: &str, color: egui::Color32) {
     let p = pal_ui(ui);
+    let color = theme::readable(color, p.text, &[p.card_hi]);
     egui::Frame::none()
         .fill(p.card_hi)
         .rounding(egui::Rounding::same(theme::radius::CONTROL))
@@ -2442,21 +2473,94 @@ fn dupe_row(
             );
         });
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            let galley = ui.painter().layout_no_wrap(
-                tag.to_string(),
-                egui::FontId::new(11.5, theme::semibold()),
-                color,
-            );
-            let (rect, _) = ui.allocate_exact_size(galley.size() + vec2(20.0, 8.0), Sense::hover());
-            ui.painter().rect_filled(
-                rect,
-                egui::Rounding::same(rect.height() / 2.0),
-                color.linear_multiply(0.16),
-            );
+            let font = egui::FontId::new(11.5, theme::semibold());
+            let galley = ui.painter().layout_no_wrap(tag.to_string(), font, p.text);
+            let (rect, _) = ui.allocate_exact_size(galley.size() + vec2(32.0, 8.0), Sense::hover());
             ui.painter()
-                .galley(rect.center() - galley.size() / 2.0, galley, color);
+                .rect_filled(rect, rect.height() / 2.0, color.gamma_multiply(0.14));
+            ui.painter()
+                .circle_filled(rect.left_center() + vec2(13.0, 0.0), 3.0, color);
+            let at = egui::pos2(rect.left() + 22.0, rect.center().y - galley.size().y / 2.0);
+            ui.painter().galley(at, galley, p.text);
         });
     });
+}
+
+#[cfg(test)]
+mod uninstall_tests {
+    use super::*;
+    use crate::testkit::Harness;
+
+    #[test]
+    fn only_clips_in_simpleclip_s_own_folders_are_deleted() {
+        let mut save = sc_core::config::Config::default().save;
+        save.directory = Some("C:/Videos/SimpleClip".into());
+        save.trim_directory = Some("D:/Edits".into());
+        save.library_folders = vec![
+            "C:/Videos".into(),
+            "E:/Friends".into(),
+            "C:/Videos/SimpleClip/Shared".into(),
+        ];
+        let all = [
+            "C:/Videos/SimpleClip/a.mp4",
+            "C:/Videos/SimpleClip/Apex/b.mp4",
+            "D:/Edits/c-trim.mp4",
+            "C:/Videos/holiday.mp4",
+            "E:/Friends/d.mp4",
+            "C:/Videos/SimpleClip/Shared/e.mp4",
+        ];
+        let own = own_clips(all.iter().map(PathBuf::from).collect(), &save);
+        assert_eq!(own, all[..3].iter().map(PathBuf::from).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn a_clip_that_cannot_be_moved_stops_everything() {
+        let dir = std::env::temp_dir().join("sc-uninstall-bin");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let clips: Vec<PathBuf> = ["a.mp4", "locked.mp4", "z.mp4"].map(|n| dir.join(n)).into();
+        for c in &clips {
+            std::fs::write(c, b"x").unwrap();
+        }
+        let bin = |p: &Path| !p.ends_with("locked.mp4") && std::fs::remove_file(p).is_ok();
+        let said = bin_all(&clips, bin).unwrap_err();
+        assert!(
+            said.starts_with("locked.mp4") && said.contains("1 of 3"),
+            "{said}"
+        );
+        assert!(!clips[0].exists() && clips[2].exists());
+        assert!(bin_all(&clips[2..], bin).is_ok());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_uninstall_box_says_what_goes_and_escape_closes_it() {
+        let mut h = Harness::new().sized(900.0, 640.0);
+        let mut leaving = Leaving::default();
+        let mut answer = None;
+        let mut f = |ui: &mut Ui| {
+            answer = answer.or(uninstall_dialog(ui.ctx(), 12, &mut leaving));
+        };
+        for _ in 0..3 {
+            h.frame(Vec::new(), egui::Modifiers::NONE, &mut f);
+        }
+        assert!(h.has("Moves 12 clips and screenshots from your clips folder to the Recycle Bin. Other clip folders are left alone."));
+        h.key(egui::Key::Escape, egui::Modifiers::NONE, &mut f);
+        assert_eq!(answer, Some(false));
+    }
+
+    #[test]
+    fn a_memory_limit_problem_says_what_to_change() {
+        let mut cfg = sc_core::config::Config::default();
+        cfg.buffer.replay_duration_secs = 300;
+        cfg.encode.bitrate_kbps = 40_000;
+        cfg.buffer.ram_cap_mb = 512;
+        let said = not_saved(&cfg.validate().unwrap_err().to_string());
+        assert!(
+            said.contains("Memory limit") && !said.contains("ram-cap"),
+            "{said}"
+        );
+    }
 }
 
 #[cfg(test)]
