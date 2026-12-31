@@ -1830,6 +1830,9 @@ fn uninstall_section(app: &mut ScApp, ui: &mut Ui) {
         s.row("Uninstall SimpleClip", Some(hint), |ui| {
             if exe.is_some() && widgets::quiet_button(ui, None, "Uninstall\u{2026}").clicked() {
                 leaving.asking = true;
+                // A search would filter the rows of the box it opens too.
+                app.settings.query.clear();
+                app.settings.tab = Tab::System;
             }
         });
     });
