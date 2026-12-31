@@ -1,4 +1,3 @@
-
 #ifndef AppVersion
   #define AppVersion "0.0.0"
 #endif
@@ -60,8 +59,16 @@ Root: HKCU; Subkey: "{#RunKey}"; ValueType: string; ValueName: "SimpleClip"; Val
 Root: HKCU; Subkey: "Software\Classes\AppUserModelId\SimpleClip"; Flags: deletekey
 
 [Run]
-Filename: "{app}\scd.exe"; Description: "Start the SimpleClip daemon"; Flags: nowait runhidden skipifsilent postinstall
+Filename: "{app}\scd.exe"; Description: "Start recording in the background"; Flags: nowait runhidden skipifsilent postinstall
 Filename: "{app}\sc-gui.exe"; Description: "Open SimpleClip"; Flags: nowait postinstall skipifsilent
+
+[UninstallDelete]
+; An update inside the app can bring newer FFmpeg files than Setup knows about.
+Type: files; Name: "{app}\avcodec-*.dll"
+Type: files; Name: "{app}\avformat-*.dll"
+Type: files; Name: "{app}\avutil-*.dll"
+Type: files; Name: "{app}\swresample-*.dll"
+Type: files; Name: "{app}\swscale-*.dll"
 
 [Code]
 const
@@ -78,14 +85,21 @@ end;
 procedure StopApp;
 var
   Sc: String;
-  ResultCode: Integer;
+  ResultCode, Waits: Integer;
 begin
   Sc := ExpandConstant('{app}\sc.exe');
   if not FileExists(Sc) then
     Exit;
-  Exec(Sc, 'quit', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
   TaskKill('/IM sc-gui.exe');
+  Exec(Sc, 'quit', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
   Sleep(1500);
+  // Older versions of sc don't wait for a clip that is still being saved.
+  Waits := 0;
+  while CheckForMutexes('Local\SimpleClipDaemon') and (Waits < 100) do
+  begin
+    Sleep(250);
+    Waits := Waits + 1;
+  end;
   TaskKill('/F /IM sc-gui.exe /IM scd.exe');
 end;
 
@@ -143,9 +157,9 @@ begin
     end;
     if WizardIsTaskSelected('addpath') then
     begin
-      if not RegQueryStringValue(HKCU, EnvKey, 'Path', Paths) then
-        Paths := '';
-      if not PathHasDir(Paths, ExpandConstant('{app}')) then
+      // A PATH that is there but can't be read is left alone.
+      if (RegQueryStringValue(HKCU, EnvKey, 'Path', Paths) or not RegValueExists(HKCU, EnvKey, 'Path'))
+        and not PathHasDir(Paths, ExpandConstant('{app}')) then
       begin
         if (Paths <> '') and (Copy(Paths, Length(Paths), 1) <> ';') then
           Paths := Paths + ';';

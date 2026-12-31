@@ -12,8 +12,11 @@ if (-not (Test-Path "$src\scd.exe")) { throw "scd.exe not found next to install.
 $ErrorActionPreference = 'Continue'
 if (Test-Path "$InstallDir\sc.exe") { & "$InstallDir\sc.exe" quit 2>$null | Out-Null }
 $ErrorActionPreference = 'Stop'
-Get-Process scd, sc-gui -ErrorAction SilentlyContinue |
-    Where-Object { $_.Path -like "$InstallDir\*" } | Stop-Process -Force
+$running = { Get-Process scd, sc-gui -ErrorAction SilentlyContinue | Where-Object { $_.Path -like "$InstallDir\*" } }
+& $running | Where-Object Name -eq 'sc-gui' | ForEach-Object { [void]$_.CloseMainWindow() }
+# A clip still being saved gets time to finish.
+& $running | Wait-Process -Timeout 25 -ErrorAction SilentlyContinue
+& $running | Stop-Process -Force
 Start-Sleep -Milliseconds 500
 
 New-Item -ItemType Directory -Force $InstallDir | Out-Null
@@ -50,7 +53,7 @@ if ($NoAutostart) {
 }
 else {
     Set-ItemProperty 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run' -Name 'SimpleClip' -Value "`"$InstallDir\scd.exe`""
-    Write-Host 'The daemon will start when you sign in (toggle it from the tray icon).'
+    Write-Host 'SimpleClip will start when you sign in (switch it off from the tray icon).'
 }
 
 if (-not $NoLaunch) {
@@ -58,4 +61,4 @@ if (-not $NoLaunch) {
     Start-Sleep -Seconds 1
     Start-Process "$InstallDir\sc-gui.exe"
 }
-Write-Host 'SimpleClip is installed. Default save hotkey: ALT+F10.' -ForegroundColor Green
+Write-Host 'SimpleClip is installed. Press Alt+F10 to save a clip.' -ForegroundColor Green
