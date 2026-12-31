@@ -42,7 +42,11 @@ const TABS: [(Tab, &str, &str); 9] = [
         "Quality",
         "Sharper looks better and takes more space.",
     ),
-    (Tab::Storage, "Storage", "Where clips and trims are kept."),
+    (
+        Tab::Storage,
+        "Storage",
+        "Where clips and edited copies are kept.",
+    ),
     (
         Tab::Hotkeys,
         "Hotkeys",
@@ -833,7 +837,7 @@ fn saving(app: &mut ScApp, ui: &mut Ui) {
         });
         s.row(
             "Edited clips",
-            Some("Where trimmed copies are saved"),
+            Some("Where edited copies are saved"),
             |ui| {
                 let set = app.cfg.save.trim_directory.clone();
                 if set.is_some() && widgets::quiet_button(ui, None, "Reset").clicked() {
@@ -1544,7 +1548,7 @@ fn general(app: &mut ScApp, ui: &mut Ui) {
             },
         );
         s.row(
-            "Ask about sharing after trimming",
+            "Ask about sharing after editing",
             Some("Offers to copy the clip or compress it for Discord"),
             |ui| {
                 widgets::toggle(ui, &mut app.cfg.general.share_prompt);
@@ -2220,7 +2224,7 @@ fn cleanup(app: &mut ScApp, ui: &mut Ui) {
     section(ui, Some("Clean up"), |s| {
         s.row(
             "Remove duplicate clips",
-            Some("Keeps the compressed copy, else the trimmed, else the original."),
+            Some("Keeps the compressed copy, else the edited one, else the original."),
             |ui| {
                 if widgets::quiet_button(ui, None, "Remove duplicates\u{2026}").clicked() {
                     scan = true;
@@ -2279,7 +2283,7 @@ fn dupes_body(ui: &mut Ui, plan: &crate::dupes::Plan, row: &mut DupeRow) -> Opti
     ui.add_space(2.0);
     widgets::secondary(
         ui,
-        "These are extra versions of clips you also have. For each clip the best version stays: compressed, then trimmed, then the original.",
+        "These are extra versions of clips you also have. For each clip the best version stays: compressed, then edited, then the original.",
     );
     ui.add_space(14.0);
     ui.horizontal(|ui| {
