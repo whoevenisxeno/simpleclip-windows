@@ -1,4 +1,4 @@
-use crate::update::{curl, is_newer};
+use crate::update::{curl, is_newer, version_of};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use std::path::{Path, PathBuf};
@@ -384,6 +384,8 @@ pub fn read_saves(root: &Path) -> Vec<Saved> {
 }
 
 pub fn note_save(root: &Path, saved: Saved) -> std::io::Result<()> {
+    static TURN: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _turn = TURN.lock().unwrap_or_else(|p| p.into_inner());
     std::fs::create_dir_all(root)?;
     let mut list = read_saves(root);
     list.push(saved);
@@ -416,7 +418,7 @@ pub struct Entry {
 impl Entry {
     fn ok(&self) -> bool {
         valid_id(&self.id)
-            && !self.version.is_empty()
+            && version_of(&self.version).is_ok()
             && self.url.starts_with(PACKAGE_PREFIX)
             && self.url.ends_with(".zip")
             && !self.url[PACKAGE_PREFIX.len()..].contains("..")
@@ -764,9 +766,19 @@ mod tests {
         sneaky.url = format!("{PACKAGE_PREFIX}../../main/y.zip");
         let mut bad_id = entry("z", "1.0.0");
         bad_id.id = "../z".into();
+        let mut climbing = entry("w", "1.0.0");
+        climbing.version = "1/../../../w".into();
         let dup = entry("voice", "9.0.0");
         let json = serde_json::to_vec(&Catalog {
-            addons: vec![good.clone(), elsewhere, no_hash, sneaky, bad_id, dup],
+            addons: vec![
+                good.clone(),
+                elsewhere,
+                no_hash,
+                sneaky,
+                bad_id,
+                climbing,
+                dup,
+            ],
         })
         .unwrap();
         let c = parse_catalog(&json).unwrap();
@@ -849,6 +861,31 @@ mod tests {
         update("1.4.0");
         kept();
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn saves_noted_at_the_same_moment_are_all_kept() {
+        let root = temp("saves-together");
+        let savers: Vec<_> = (0..SAVES_KEPT)
+            .map(|i| {
+                let root = root.clone();
+                std::thread::spawn(move || {
+                    let path = PathBuf::from(format!("{i}.mp4"));
+                    note_save(
+                        &root,
+                        Saved {
+                            path,
+                            ..Default::default()
+                        },
+                    )
+                })
+            })
+            .collect();
+        for s in savers {
+            s.join().unwrap().unwrap();
+        }
+        assert_eq!(read_saves(&root).len(), SAVES_KEPT);
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]

@@ -36,7 +36,7 @@ fn parse(v: &str) -> Vec<u64> {
 
 /// A release's version, only if it is one: digits and dots, with or without a
 /// leading v. It goes into file paths and the update script.
-fn version_of(tag: &str) -> Result<String, String> {
+pub(crate) fn version_of(tag: &str) -> Result<String, String> {
     let v = tag.strip_prefix(['v', 'V']).unwrap_or(tag);
     let good = !v.is_empty()
         && v.len() <= 24
