@@ -146,7 +146,7 @@ fn insights(app: &mut ScApp, ui: &mut Ui) {
     let low = ui.clip_rect().bottom() - head.response.rect.top() < PEEK + 40.0;
     let a = ui
         .ctx()
-        .animate_bool_with_time(ui.id().with("stats-peek"), low, 0.25);
+        .animate_bool_with_time(ui.id().with("stats-peek"), low, theme::motion(0.25));
     if a > 0.01 {
         ui.painter().text(
             pos2(ui.max_rect().right(), head.response.rect.center().y),
@@ -523,7 +523,7 @@ fn ring(ui: &mut Ui, fill: f32, secs: u32, paused: bool, waiting: bool) {
     let start = -std::f32::consts::FRAC_PI_2;
     let t = ui
         .ctx()
-        .animate_value_with_time(ui.id().with("ring"), fill, 0.4);
+        .animate_value_with_time(ui.id().with("ring"), fill, theme::motion(0.4));
     for i in 0..60 {
         let a = start + std::f32::consts::TAU * (i as f32 / 60.0);
         let out = if i % 5 == 0 { 11.0 } else { 9.0 };

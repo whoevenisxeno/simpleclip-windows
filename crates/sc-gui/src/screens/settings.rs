@@ -30,7 +30,7 @@ const TABS: [(Tab, &str, &str); 9] = [
     (
         Tab::Capture,
         "Capture",
-        "What gets recorded into the buffer.",
+        "What gets recorded, and how much of it is kept ready.",
     ),
     (
         Tab::Sound,
@@ -1691,7 +1691,7 @@ fn advanced(app: &mut ScApp, ui: &mut Ui) {
         );
         s.row(
             "Memory limit",
-            Some("Most RAM the replay buffer may use"),
+            Some("The most memory the replay may use"),
             |ui| {
                 choice(
                     ui,

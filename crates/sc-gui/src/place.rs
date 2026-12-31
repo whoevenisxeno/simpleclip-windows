@@ -253,7 +253,10 @@ fn screen(
 ) -> bool {
     let p = pal_ui(ui);
     let h = w * 9.0 / 16.0;
-    let (rect, resp) = ui.allocate_exact_size(vec2(w, h), Sense::click_and_drag());
+    let (rect, resp) = ui.allocate_exact_size(
+        vec2(w, h),
+        crate::widgets::pointer_only(Sense::click_and_drag()),
+    );
     let size = vec2(s[0] * w, s[1] * h);
     let tol = [SNAP / w, SNAP / h];
     let start_id = id.with("start");
@@ -341,7 +344,7 @@ fn screen(
             );
         }
     }
-    if over || resp.dragged() || resp.has_focus() {
+    if over || resp.dragged() {
         painter.rect_stroke(
             at.expand(2.5),
             Rounding::same(4.0),
@@ -528,9 +531,9 @@ fn controls(ui: &mut Ui, s: [f32; 2], value: &mut [f32; 2], default: [f32; 2]) -
 fn pad(ui: &mut Ui, c: Corner, label: &str, on: bool) -> egui::Response {
     let p = pal_ui(ui);
     let (rect, resp) = ui.allocate_exact_size(vec2(PAD_W, 30.0), Sense::click());
-    let hover = ui
-        .ctx()
-        .animate_bool_with_time(resp.id.with("hover"), resp.hovered(), 0.12);
+    let hover =
+        ui.ctx()
+            .animate_bool_with_time(resp.id.with("hover"), resp.hovered(), theme::motion(0.12));
     let lift = if p.dark {
         Color32::WHITE
     } else {
@@ -568,9 +571,9 @@ fn pad(ui: &mut Ui, c: Corner, label: &str, on: bool) -> egui::Response {
         FontId::proportional(13.0),
         if on { p.text } else { p.text_2 },
     );
-    if resp.hovered() {
-        ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
-    }
+    crate::widgets::control(ui, &resp, theme::radius::CONTROL - 2.0, || {
+        egui::WidgetInfo::selected(egui::WidgetType::RadioButton, ui.is_enabled(), on, label)
+    });
     resp.on_hover_text(format!("Move it to the {}", label.to_lowercase()))
 }
 
