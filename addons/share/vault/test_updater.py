@@ -6,6 +6,7 @@ import gc
 import hashlib
 import io
 import json
+import os
 import shutil
 import sqlite3
 import subprocess
@@ -165,6 +166,15 @@ class UpdateTest(unittest.TestCase):
         self.assertEqual((code, self.installed()), (1, before), said)
         self.assertEqual(index.read_bytes(), data)
         self.assertEqual(service.log[-1], "start")
+
+    def test_a_copy_does_not_follow_a_link_left_in_its_way(self):
+        folder = Path(self.temp.name)
+        outside, source, to = folder / "outside", folder / "source", folder / "copy"
+        outside.write_text("mine")
+        source.write_text("new")
+        os.link(outside, folder / ".copy.copying")
+        updater.copy_whole(source, to)
+        self.assertEqual((outside.read_text(), to.read_text()), ("mine", "new"))
 
     def test_it_waits_while_someone_uploads(self):
         self.publish()
