@@ -200,7 +200,7 @@ fn run(daemon: Daemon) {
     let mut conn: Option<Conn> = None;
     let mut session: Option<Session> = None;
     let mut shown: Option<Presence> = None;
-    let mut last_sent = Instant::now() - MIN_GAP;
+    let mut last_sent: Option<Instant> = None;
     let mut warned = false;
     loop {
         std::thread::sleep(POLL);
@@ -266,7 +266,7 @@ fn run(daemon: Daemon) {
             }
         }
         let Some(c) = conn.as_mut() else { continue };
-        if shown.as_ref() == Some(&want) || last_sent.elapsed() < MIN_GAP {
+        if shown.as_ref() == Some(&want) || last_sent.is_some_and(|t| t.elapsed() < MIN_GAP) {
             continue;
         }
         match c.set(Some(&want)) {
@@ -276,7 +276,7 @@ fn run(daemon: Daemon) {
                 }
                 tracing::info!(game = %want.game, "discord status shown");
                 shown = Some(want);
-                last_sent = Instant::now();
+                last_sent = Some(Instant::now());
             }
             Err(e) => {
                 tracing::info!(error = %e, "discord connection lost");

@@ -143,11 +143,12 @@ fn ui_thread(rx: std::sync::mpsc::Receiver<Popup>) {
         };
         RegisterClassExW(&wc);
 
-        while let Ok(mut popup) = rx.recv() {
+        let mut next = None;
+        while let Some(mut popup) = next.take().or_else(|| rx.recv().ok()) {
             while let Ok(newer) = rx.try_recv() {
                 popup = newer;
             }
-            run_one(&popup, hinst.into(), class, &rx);
+            next = run_one(&popup, hinst.into(), class, &rx);
         }
     }
 }
@@ -334,10 +335,11 @@ impl Surface {
             ..Default::default()
         };
         let mut bits: *mut std::ffi::c_void = std::ptr::null_mut();
-        let dib = CreateDIBSection(Some(mem), &info, DIB_RGB_COLORS, &mut bits, None, 0).ok()?;
-        if bits.is_null() {
+        let Ok(dib) = CreateDIBSection(Some(mem), &info, DIB_RGB_COLORS, &mut bits, None, 0) else {
+            let _ = DeleteDC(mem);
+            ReleaseDC(None, screen);
             return None;
-        }
+        };
         if let Some(p) = pixels {
             std::ptr::copy_nonoverlapping(p.as_ptr(), bits as *mut u8, p.len());
         }
@@ -525,12 +527,14 @@ unsafe fn present(hwnd: HWND, surface: &Surface, x: i32, y: i32, alpha: u8) {
     );
 }
 
+/// Shows a card for as long as it lasts, or until another one arrives, which
+/// is handed back.
 unsafe fn run_one(
     popup: &Popup,
     hinst: windows::Win32::Foundation::HINSTANCE,
     class: PCWSTR,
     rx: &std::sync::mpsc::Receiver<Popup>,
-) {
+) -> Option<Popup> {
     let place = PLACEMENT.lock().unwrap().clone();
     let look = look(&place.theme, place.accent.as_deref(), system_dark());
     let s = scale();
@@ -567,11 +571,9 @@ unsafe fn run_one(
     let mut card = paint_card(popup, &look, s, cw, ch);
     draw_mark(&mut card, popup, &look, s, cw, ch);
     let pixels = composite(&card, cw, ch, shadow, &look, s);
-    let Some(surface) = Surface::new(w, h, Some(&pixels)) else {
-        return;
-    };
+    let surface = Surface::new(w, h, Some(&pixels))?;
 
-    let hwnd = match CreateWindowExW(
+    let hwnd = CreateWindowExW(
         WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_LAYERED | WS_EX_TRANSPARENT,
         class,
         w!("SimpleClip"),
@@ -584,10 +586,8 @@ unsafe fn run_one(
         None,
         Some(hinst),
         None,
-    ) {
-        Ok(h) => h,
-        Err(_) => return,
-    };
+    )
+    .ok()?;
     present(hwnd, &surface, x + dx, y + dy, 0);
     let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
 
@@ -608,10 +608,11 @@ unsafe fn run_one(
     let total = fade_in + hold + fade_out;
     let mut msg = MSG::default();
     let mut shown = None;
-    loop {
+    let next = loop {
         let t = started.elapsed();
-        if t >= total || rx.try_recv().map(restash).unwrap_or(false) {
-            break;
+        let next = rx.try_recv().ok();
+        if t >= total || next.is_some() {
+            break next;
         }
         let (alpha, k) = if t < fade_in {
             let p = t.as_secs_f32() / fade_in.as_secs_f32();
@@ -636,15 +637,9 @@ unsafe fn run_one(
             DispatchMessageW(&msg);
         }
         std::thread::sleep(Duration::from_millis(10));
-    }
+    };
     let _ = DestroyWindow(hwnd);
-}
-
-fn restash(next: Popup) -> bool {
-    if let Some(tx) = TX.get() {
-        let _ = tx.send(next);
-    }
-    true
+    next
 }
 
 unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
