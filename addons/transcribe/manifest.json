@@ -1,6 +1,6 @@
 {
   "name": "transcribe",
-  "version": "1.1.0",
+  "version": "1.1.1",
   "title": "Transcripts",
   "about": "Writes down what is said in your clips. Runs on this PC and pauses while you play.",
   "exe": "sc-transcribe.exe",

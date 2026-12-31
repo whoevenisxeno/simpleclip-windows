@@ -219,6 +219,8 @@ fn run(dir: PathBuf, parent: Option<u32>) {
         }
         if let Some(e) = &ears {
             attempt(job, e, &mut problems, &file, extra);
+            // One that failed may be in use: it has to settle before the next try.
+            sizes.remove(&job.clip);
         }
     }
 }
