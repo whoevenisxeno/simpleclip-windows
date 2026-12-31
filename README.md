@@ -30,12 +30,11 @@
 
 | 1. It runs quietly | 2. Something happens | 3. You have the clip |
 |---|---|---|
-| A small service holds the last 15 seconds to 5 minutes of your screen and sound, encoded on the GPU, in RAM. | Press <kbd>Alt</kbd> + <kbd>F10</kbd> in any game. Nothing had to be started first. | An MP4 lands in a folder for that game, and a card tells you it worked. |
+| A small service holds the last 15 seconds to 5 minutes of your screen and sound, encoded on the GPU, in RAM. | Press <kbd>Alt</kbd> + <kbd>F10</kbd> in any game. Nothing had to be started first. | An MP4 named after the game lands in your clips folder, and a card tells you it worked. |
 
 <p align="center"><img src="docs/screenshots/save-card.png" alt="The save card: detailed, minimal, and the one for a failed save" width="860"></p>
 
-The mint tick means saved, the red cross means it did not work, and both sit on the same stacked
-frames as the logo. The card can go in any corner or the center, be one line, or be off. The save
+The mint tick means saved. The red cross means it did not work, and the card says why and what to do. The card can go in any corner or the center, be one line, or be off. The save
 sound is a camera shutter, SimpleClip's own three rising notes, or your own WAV file.
 
 ## What you get
@@ -61,7 +60,8 @@ search. Rename, move, bookmark and add notes without leaving the app.
 Split at the playhead, delete any piece, drag the edges, undo as far back as you like. Give each
 piece its own speed from 0.25x to 4x with the pitch kept, change volume, fade in and out, crop to
 16:9, 9:16, 1:1, 4:5, 21:9 or any shape, rotate and flip. The preview plays every change as you
-make it.
+make it. Put text on the picture for as long as you like, save any frame as a picture, and see the
+sound on the timeline so you can find the moment.
 
 <table>
   <tr>
@@ -164,12 +164,11 @@ You can write your own: see [docs/ADDONS.md](docs/ADDONS.md).
 
 SimpleClip is not code signed, so Windows SmartScreen may warn you the first time. There is also a
 plain zip if you would rather not install anything: unpack it and run `scd.exe` (the background
-service), then `sc-gui.exe` (the app). Uninstall from Windows Settings, Apps; your clips are never
-touched.
+service), then `sc-gui.exe` (the app). Uninstall from Windows Settings, Apps: your clips stay.
 
 | What | Where |
 |---|---|
-| Clips | `Videos\SimpleClip`, a folder per game and then per day |
+| Clips | `Videos\SimpleClip`, a folder per day. Settings can make it per game, or one folder |
 | Settings | `%APPDATA%\SimpleClip\config\config.toml` |
 | Bookmarks and notes | `%APPDATA%\SimpleClip\data\library.json` |
 | Logs | `%LOCALAPPDATA%\SimpleClip\data\logs` |
@@ -187,13 +186,13 @@ state:     Active
 buffer:    30s (98% full)
 monitor:   captured display (1920x1080)
 encoder:   Amf
-daemon:    v8.1.0
+daemon:    v9.0.0
 
 > sc save
-saved C:\Users\you\Videos\SimpleClip\rainbowsix\sc-rainbowsix-20261019-182103.mp4 (11.9s)
+saved C:\Users\you\Videos\SimpleClip\2026-10-19\sc-rainbowsix-20261019-182103.mp4 (11.9s)
 
 > sc screenshot
-saved C:\Users\you\Videos\SimpleClip\rainbowsix\sc-rainbowsix-20261019.png (0.0s)
+saved C:\Users\you\Videos\SimpleClip\2026-10-19\sc-rainbowsix-20261019.png (0.0s)
 
 > sc trim <clip> --start 2 --end 6
 saved ...\sc-rainbowsix-20261019-182103-trim.mp4 (4.0s)
@@ -316,7 +315,6 @@ it rests entirely until a game starts.
 Being straight about this so you don't hit it by surprise:
 
 - **MP4 with H.264 or HEVC only.** Edited and compressed copies are always H.264.
-- **`ram-cap-mb` is only used to estimate and validate the buffer size**, it is not a hard limit.
 - **Quick trims and `sc trim` cut on keyframes.** With the default 2 second keyframe spacing at
   60 fps, cuts can land up to about 2 seconds early. The editor avoids this because it re-encodes.
 - **Several audio tracks are mixed into one when you save an edit.**
