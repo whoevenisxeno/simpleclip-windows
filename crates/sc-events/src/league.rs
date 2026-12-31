@@ -1,6 +1,8 @@
 use serde::Deserialize;
 use std::process::Command;
 
+/// The match itself. The client that stays open around it is LeagueClient.exe.
+pub const PROCESS: &str = "league of legends.exe";
 const BASE: &str = "https://127.0.0.1:2999/liveclientdata";
 
 #[derive(Debug, Clone, PartialEq)]

@@ -5,10 +5,13 @@ use std::io::{BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::PathBuf;
 use std::process::{Child, Command};
+use std::sync::atomic::{AtomicU16, Ordering};
 use std::sync::mpsc::{self, Receiver};
 use std::time::{Duration, Instant};
 
 const ME: &str = "76561198000000001";
+/// Only used up when something is wrong: a PC that is busy building can be slow.
+const PATIENCE: Duration = Duration::from_secs(60);
 
 struct Running {
     child: Child,
@@ -26,12 +29,17 @@ impl Drop for Running {
     }
 }
 
+/// Below the range Windows hands out by itself, so nothing takes the port
+/// between here and the add-on opening it.
 fn free_port() -> u16 {
-    TcpListener::bind(("127.0.0.1", 0))
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port()
+    static TRIED: AtomicU16 = AtomicU16::new(0);
+    let first = 20_000 + (std::process::id() % 20_000) as u16;
+    loop {
+        let port = first + TRIED.fetch_add(1, Ordering::Relaxed);
+        if TcpListener::bind(("127.0.0.1", port)).is_ok() {
+            return port;
+        }
+    }
 }
 
 fn start(name: &str, events: &str) -> Running {
@@ -83,6 +91,7 @@ fn start(name: &str, events: &str) -> Running {
         .args(["--port", &port.to_string(), "--no-cfg", "--parent"])
         .arg(std::process::id().to_string())
         .env("SC_SOCKET", socket)
+        .env("SC_HOME", &dir)
         .spawn()
         .unwrap();
     Running {
@@ -98,7 +107,7 @@ fn wait_for_status(
     run: &Running,
     what: impl Fn(&addon::EventsStatus) -> bool,
 ) -> addon::EventsStatus {
-    let until = Instant::now() + Duration::from_secs(15);
+    let until = Instant::now() + PATIENCE;
     loop {
         if let Some(s) = addon::read_status(&run.dir).filter(&what) {
             return s;
@@ -142,7 +151,7 @@ fn a_double_kill_makes_the_running_add_on_ask_simpleclip_for_a_clip() {
     for kills in [0, 1, 2] {
         post(run.port, 3, kills);
     }
-    let asked = run.saves.recv_timeout(Duration::from_secs(15)).unwrap();
+    let asked = run.saves.recv_timeout(PATIENCE).unwrap();
     assert_eq!(asked, Some(12));
     let status = wait_for_status(&run, |s| s.last_event.is_some());
     let event = status.last_event.unwrap();
@@ -155,6 +164,11 @@ fn a_double_kill_makes_the_running_add_on_ask_simpleclip_for_a_clip() {
 fn nothing_is_saved_while_the_add_on_is_switched_off() {
     let run = start("off", "enabled = false");
     wait_for_status(&run, |s| s.cs2 == "off");
+    let logs = run.dir.join("local/SimpleClip/data/logs");
+    assert!(
+        logs.is_dir(),
+        "the test add-on must not use the real folders"
+    );
     for kills in [0, 1, 2, 3] {
         post(run.port, 3, kills);
     }
@@ -179,10 +193,11 @@ fn the_add_on_exits_when_the_program_that_started_it_is_gone() {
         .arg(&config)
         .args(["--port", &free_port().to_string(), "--no-cfg", "--parent"])
         .arg(parent.id().to_string())
+        .env("SC_HOME", &dir)
         .spawn()
         .unwrap();
     parent.wait().unwrap();
-    let until = Instant::now() + Duration::from_secs(10);
+    let until = Instant::now() + PATIENCE;
     let exited = loop {
         if child.try_wait().unwrap().is_some() {
             break true;
@@ -213,7 +228,7 @@ fn a_dota_streak_makes_the_running_add_on_ask_simpleclip_for_a_clip() {
         );
         post_body(run.port, &body);
     }
-    let asked = run.saves.recv_timeout(Duration::from_secs(15)).unwrap();
+    let asked = run.saves.recv_timeout(PATIENCE).unwrap();
     assert_eq!(asked, Some(15));
     let status = wait_for_status(&run, |s| s.last_event.is_some());
     assert!(status.last_event.unwrap().contains("Double kill in Dota 2"));
@@ -229,7 +244,7 @@ fn test_mode_shows_a_notification_and_saves_nothing() {
     for kills in [0, 1, 2] {
         post(run.port, 3, kills);
     }
-    let (title, line) = run.popups.recv_timeout(Duration::from_secs(15)).unwrap();
+    let (title, line) = run.popups.recv_timeout(PATIENCE).unwrap();
     assert_eq!(title, "Game events test");
     assert!(line.contains("Double kill in CS2"), "{line}");
     let status = wait_for_status(&run, |s| s.last_event.is_some());
