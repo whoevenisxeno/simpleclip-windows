@@ -1315,12 +1315,7 @@ pub fn step_slider(ui: &mut Ui, value: &mut u32, max: u32, home: u32) -> Respons
 }
 
 pub fn pretty_combo(combo: &str) -> String {
-    combo
-        .split('+')
-        .filter(|s| !s.is_empty())
-        .map(pretty_key)
-        .collect::<Vec<_>>()
-        .join("+")
+    sc_core::keys::pretty(combo)
 }
 
 pub fn monitor_picker(
