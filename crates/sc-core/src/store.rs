@@ -545,8 +545,16 @@ pub fn apply(root: &Path, id: &str) -> Result<bool, String> {
     }
     let live = dir_of(root, id);
     let old = root.join(format!("{id}.old"));
-    let _ = std::fs::remove_dir_all(&old);
-    let kept = read_settings(&live);
+    if old.exists() {
+        // An earlier update was cut short.
+        if live.exists() {
+            keep_data(&old, &live)
+        } else {
+            std::fs::rename(&old, &live)
+        }
+        .map_err(|e| format!("couldn't finish the last update: {e}"))?;
+        let _ = std::fs::remove_dir_all(&old);
+    }
     if live.exists() {
         std::fs::rename(&live, &old).map_err(|_| "the add-on is still running".to_string())?;
     }
@@ -554,11 +562,32 @@ pub fn apply(root: &Path, id: &str) -> Result<bool, String> {
         let _ = std::fs::rename(&old, &live);
         return Err(format!("couldn't finish the update: {e}"));
     }
-    if !kept.is_empty() {
-        let _ = write_settings(&live, &kept);
+    if old.exists() && keep_data(&old, &live).is_ok() {
+        let _ = std::fs::remove_dir_all(&old);
     }
-    let _ = std::fs::remove_dir_all(&old);
     Ok(true)
+}
+
+/// Moves the settings, and all that the new version doesn't bring itself, out
+/// of the old version's folder.
+fn keep_data(old: &Path, live: &Path) -> std::io::Result<()> {
+    if old.join(SETTINGS).exists() {
+        std::fs::rename(old.join(SETTINGS), live.join(SETTINGS))?;
+    }
+    move_missing(old, live)
+}
+
+fn move_missing(from: &Path, to: &Path) -> std::io::Result<()> {
+    for entry in std::fs::read_dir(from)? {
+        let entry = entry?;
+        let (mine, theirs) = (entry.path(), to.join(entry.file_name()));
+        if !theirs.exists() {
+            std::fs::rename(mine, theirs)?;
+        } else if mine.is_dir() && theirs.is_dir() {
+            move_missing(&mine, &theirs)?;
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -779,6 +808,46 @@ mod tests {
         assert_eq!(read_settings(&dir.join("voice")), v);
         assert!(!staged_of(&dir, "voice").exists());
         assert!(!dir.join("voice.old").exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn what_an_add_on_stored_survives_an_update_even_one_cut_short() {
+        let dir = temp("data");
+        let (live, old) = (dir.join("voice"), dir.join("voice.old"));
+        let manifest = |v: &str| format!(r#"{{"name":"voice","version":"{v}","exe":"v.exe"}}"#);
+        let update = |v: &str| {
+            let new = staged_of(&dir, "voice");
+            put(&new, &manifest(v), "v.exe");
+            std::fs::create_dir_all(new.join("model")).unwrap();
+            std::fs::write(new.join("model/words.txt"), v).unwrap();
+            assert_eq!(apply(&dir, "voice"), Ok(true));
+            assert_eq!(read_manifest(&live).unwrap().version, v);
+            assert!(!old.exists());
+        };
+        let read = |name: &str| std::fs::read_to_string(live.join(name)).unwrap_or_default();
+        put(&live, &manifest("1.0.0"), "v.exe");
+        std::fs::create_dir_all(live.join("model")).unwrap();
+        for name in ["model/big.bin", "model/words.txt", "notes.json", SETTINGS] {
+            std::fs::write(live.join(name), "mine").unwrap();
+        }
+        let kept = || {
+            for name in ["model/big.bin", "notes.json", SETTINGS] {
+                assert_eq!(read(name), "mine", "{name}");
+            }
+        };
+        update("1.1.0");
+        kept();
+        assert_eq!(read("model/words.txt"), "1.1.0");
+
+        std::fs::rename(&live, &old).unwrap();
+        update("1.2.0");
+        kept();
+
+        std::fs::rename(&live, &old).unwrap();
+        put(&live, &manifest("1.3.0"), "v.exe");
+        update("1.4.0");
+        kept();
         let _ = std::fs::remove_dir_all(&dir);
     }
 
