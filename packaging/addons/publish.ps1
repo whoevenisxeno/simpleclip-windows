@@ -64,6 +64,9 @@ foreach ($e in $fresh) {
     if ($have -and ([version]$have.version -gt [version]$e.version)) {
         Write-Warning "$($e.id) $($e.version) is older than the published $($have.version), publishing it anyway."
     }
+    if ($have -and $have.version -eq $e.version -and $have.sha256 -ne $e.sha256) {
+        Write-Warning "$($e.id) $($e.version) is already published with other contents. People who have it won't get this one: raise its version."
+    }
     $merged[$e.id] = $e
     $file = $e.url.Substring($e.url.LastIndexOf('/') + 1)
     Copy-Item (Join-Path $Dist "packages\$file") $packages -Force
