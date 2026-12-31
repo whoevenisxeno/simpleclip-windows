@@ -5,7 +5,7 @@ use sc_core::store::{self, Button, Entry, Manifest, Status};
 use serde_json::{Map, Value};
 use std::collections::{HashMap, HashSet};
 use std::ffi::OsString;
-use std::io::Read;
+use std::io::BufRead;
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -314,14 +314,14 @@ pub fn run_button_with(exe: &Path, args: &[OsString], wait: Duration, context: &
     let Ok(mut child) = cmd.spawn() else {
         return Reply::Error("The add-on could not start".into());
     };
-    let mut out = child.stdout.take();
-    let reader = std::thread::spawn(move || {
-        let mut s = String::new();
-        if let Some(o) = out.as_mut() {
-            let _ = o.read_to_string(&mut s);
-        }
-        s
-    });
+    let (tx, said) = crossbeam_channel::unbounded();
+    if let Some(out) = child.stdout.take() {
+        std::thread::spawn(move || {
+            for line in std::io::BufReader::new(out).lines().map_while(Result::ok) {
+                let _ = tx.send(line);
+            }
+        });
+    }
     let start = Instant::now();
     loop {
         match child.try_wait() {
@@ -334,7 +334,12 @@ pub fn run_button_with(exe: &Path, args: &[OsString], wait: Duration, context: &
             }
         }
     }
-    parse_reply(&reader.join().unwrap_or_default())
+    // Something the add-on opened may hold on to its output long after it is done.
+    let mut lines = Vec::new();
+    while let Ok(line) = said.recv_timeout(Duration::from_millis(500)) {
+        lines.push(line);
+    }
+    parse_reply(&lines.join("\n"))
 }
 
 pub fn wait_of(b: &Button) -> Duration {
@@ -1140,36 +1145,27 @@ pub fn remove_in(root: &Path, m: &Manifest, attempts: u32, pause: Duration) -> R
     }
 }
 
-pub fn cs2_text(status: Option<&EventsStatus>, wanted: bool) -> String {
+fn steam_game_text(state: Option<&str>, wanted: bool) -> String {
     if !wanted {
         return "Off".to_string();
     }
-    match status.map(|s| s.cs2.as_str()) {
-        None => "Starting…".to_string(),
-        Some("connected") => "Connected to the game".to_string(),
-        Some("waiting") => {
-            "Ready. Start the game, or restart it once if it was already open".to_string()
-        }
-        Some("not-found") => "Not found in your Steam folders".to_string(),
-        Some("port-busy") => "Another program is using the port it needs".to_string(),
-        Some(_) => "Off".to_string(),
+    match state {
+        None => "Starting…",
+        Some("connected") => "Connected to the game",
+        Some("waiting") => "Ready. Start the game, or restart it once if it was already open",
+        Some("not-found") => "Not found in your Steam folders",
+        Some("port-busy") => "Another program is using the port it needs",
+        Some(_) => "Off",
     }
+    .to_string()
+}
+
+pub fn cs2_text(status: Option<&EventsStatus>, wanted: bool) -> String {
+    steam_game_text(status.map(|s| s.cs2.as_str()), wanted)
 }
 
 pub fn dota_text(status: Option<&EventsStatus>, wanted: bool) -> String {
-    if !wanted {
-        return "Off".to_string();
-    }
-    match status.map(|s| s.dota2.as_str()) {
-        None => "Starting…".to_string(),
-        Some("connected") => "Connected to the game".to_string(),
-        Some("waiting") => {
-            "Ready. Start the game, or restart it once if it was already open".to_string()
-        }
-        Some("not-found") => "Not found in your Steam folders".to_string(),
-        Some("port-busy") => "Another program is using the port it needs".to_string(),
-        Some(_) => "Off".to_string(),
-    }
+    steam_game_text(status.map(|s| s.dota2.as_str()), wanted)
 }
 
 pub fn r6_text(status: Option<&EventsStatus>, wanted: bool) -> String {
@@ -1449,6 +1445,17 @@ mod tests {
             Duration::from_millis(300),
         );
         assert_eq!(got, Reply::Error(TOO_LONG.into()));
+    }
+
+    #[test]
+    fn a_program_the_add_on_left_open_does_not_hold_up_its_answer() {
+        let since = Instant::now();
+        let bat = temp("left-open").join("go.cmd");
+        let script = "@start /b ping -n 8 127.0.0.1 >nul\r\n@echo {\"toast\":\"Nice\"}\r\n";
+        std::fs::write(&bat, script).unwrap();
+        let got = run_button(&bat, &[], Duration::from_secs(20));
+        assert_eq!(got, Reply::Toast("Nice".into()));
+        assert!(since.elapsed() < Duration::from_secs(5));
     }
 
     #[test]
