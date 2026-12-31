@@ -831,7 +831,7 @@ fn audio_session(
             );
             break;
         }
-        std::thread::sleep(Duration::from_millis(10));
+        std::thread::sleep(Duration::from_millis(20));
         let mut samples: Vec<f32> = Vec::new();
         while let Some(n) = cap.get_next_packet_size()? {
             if n == 0 {
