@@ -962,39 +962,41 @@ fn keycap(ui: &mut Ui, part: &str) {
 
 pub fn hotkey_field(ui: &mut Ui, value: &mut String, id: &str) -> bool {
     let p = pal_ui(ui);
-    let rec_id = ui.make_persistent_id(id);
-    let recording = ui.data(|d| d.get_temp::<bool>(rec_id)).unwrap_or(false);
+    let field = ui.make_persistent_id(id);
+    // One at a time: two fields listening would both take the same keys.
+    let rec_id = Id::new("recording-hotkey");
+    let stop = |ui: &Ui| ui.data_mut(|d| d.remove::<(Id, bool)>(rec_id));
+    let recording = ui
+        .data(|d| d.get_temp::<(Id, bool)>(rec_id))
+        .filter(|(at, _)| *at == field);
     let mut changed = false;
-    if recording {
+    if let Some((_, armed)) = recording {
         if quiet_button(ui, None, "Cancel").clicked() {
-            ui.data_mut(|d| d.insert_temp(rec_id, false));
+            stop(ui);
         }
         let color = theme::readable(p.orange, p.text, &[p.bg, p.card]);
-        ui.label(RichText::new("Press the new shortcut…").color(color));
+        ui.label(RichText::new("Press the new shortcut\u{2026}").color(color));
         if ui.ctx().input(|i| i.focused) {
-            let armed_id = rec_id.with("armed");
-            let armed = ui.data(|d| d.get_temp::<bool>(armed_id)).unwrap_or(false);
             match keypoll::poll(armed) {
                 keypoll::Poll::Waiting => {}
-                keypoll::Poll::Armed => ui.data_mut(|d| d.insert_temp(armed_id, true)),
-                keypoll::Poll::Cancelled => ui.data_mut(|d| d.insert_temp(rec_id, false)),
+                keypoll::Poll::Armed => ui.data_mut(|d| d.insert_temp(rec_id, (field, true))),
+                keypoll::Poll::Cancelled => stop(ui),
                 keypoll::Poll::Combo(text) => {
                     *value = text;
                     changed = true;
-                    ui.data_mut(|d| d.insert_temp(rec_id, false));
+                    stop(ui);
                 }
             }
+            // Keys held before the window heard of them still have to be noticed.
+            ui.ctx()
+                .request_repaint_after(std::time::Duration::from_millis(30));
         }
-        ui.ctx().request_repaint();
     } else {
         let change = quiet_button(ui, None, "Change");
         if change.clicked() {
             // Or Space and Enter, pressed as the new shortcut, would press Cancel too.
             change.surrender_focus();
-            ui.data_mut(|d| {
-                d.insert_temp(rec_id, true);
-                d.insert_temp(rec_id.with("armed"), false);
-            });
+            ui.data_mut(|d| d.insert_temp(rec_id, (field, false)));
         }
         keycaps_rtl(ui, value);
     }
