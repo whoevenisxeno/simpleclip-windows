@@ -1,7 +1,7 @@
 use crate::encode::Codec;
 use crate::{Error, Result};
 use serde::{Deserialize, Serialize};
-use std::io::ErrorKind;
+use std::io::{ErrorKind, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
@@ -609,7 +609,11 @@ impl Config {
         // Written beside it and moved into place, so a reader sees the old
         // settings or the new ones and never part of a file.
         let part = path.with_extension(format!("toml.{}.part", std::process::id()));
-        std::fs::write(&part, text)?;
+        std::fs::File::create(&part).and_then(|mut file| {
+            file.write_all(text.as_bytes())?;
+            // Or a power cut could leave the new name on an empty file.
+            file.sync_all()
+        })?;
         let mut tries = 0;
         while let Err(e) = std::fs::rename(&part, path) {
             // Something scanning the file can hold it for a moment.
@@ -694,15 +698,15 @@ impl Config {
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+
     #[test]
     fn hevc_is_given_about_two_thirds_of_the_h264_bitrate() {
-        let mut e = super::EncodeSettings::default();
+        let mut e = EncodeSettings::default();
         assert_eq!(e.video_kbps(), 8_000);
-        e.codec = crate::encode::Codec::Hevc;
+        e.codec = Codec::Hevc;
         assert_eq!(e.video_kbps(), 5_200);
     }
-
-    use super::*;
 
     #[test]
     fn an_empty_file_is_never_taken_for_old_settings() {
@@ -863,7 +867,6 @@ mod recovery_tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    #[cfg(windows)]
     #[test]
     fn a_locked_file_is_waited_for_and_never_replaced() {
         use std::os::windows::fs::OpenOptionsExt;

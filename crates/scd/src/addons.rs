@@ -62,8 +62,8 @@ pub fn staged(root: &Path) -> Vec<(String, String)> {
             if !store::valid_id(id) {
                 return None;
             }
-            let m = store::read_manifest(&store::staged_of(root, id))?;
-            (m.name == id).then(|| (id.to_string(), m.version))
+            let m = store::staged_manifest(root, id)?;
+            Some((id.to_string(), m.version))
         })
         .collect();
     out.sort();
@@ -269,8 +269,7 @@ fn update(lock: &Mutex<()>) {
         }
     };
     for e in to_stage(&have, &catalog, env!("CARGO_PKG_VERSION")) {
-        let ready = store::read_manifest(&store::staged_of(&root, &e.id))
-            .is_some_and(|m| m.version == e.version);
+        let ready = store::staged_manifest(&root, &e.id).is_some_and(|m| m.version == e.version);
         if ready {
             continue;
         }

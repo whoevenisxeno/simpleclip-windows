@@ -5,6 +5,7 @@ use sc_core::logo;
 use sc_core::look::look;
 use std::path::PathBuf;
 use std::process::Command;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 use windows::core::{w, BOOL, PWSTR};
 use windows::Win32::Foundation::{CloseHandle, GetLastError, ERROR_ALREADY_EXISTS, HWND, LPARAM};
@@ -14,8 +15,8 @@ use windows::Win32::Media::Audio::{
 use windows::Win32::System::Console::{AttachConsole, ATTACH_PARENT_PROCESS};
 use windows::Win32::System::SystemInformation::GetLocalTime;
 use windows::Win32::System::Threading::{
-    CreateMutexW, OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32,
-    PROCESS_QUERY_LIMITED_INFORMATION,
+    CreateMutexW, GetCurrentProcess, OpenProcess, QueryFullProcessImageNameW, TerminateProcess,
+    PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetAsyncKeyState, RegisterHotKey, SendInput, UnregisterHotKey, HOT_KEY_MODIFIERS, INPUT,
@@ -23,10 +24,10 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     MOD_NOREPEAT, MOD_SHIFT, MOD_WIN, VIRTUAL_KEY, VK_MENU,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    DispatchMessageW, EnumWindows, GetClassNameW, GetForegroundWindow, GetWindowTextW,
-    GetWindowThreadProcessId, IsIconic, IsWindowVisible, MsgWaitForMultipleObjectsEx, PeekMessageW,
-    PostQuitMessage, SetForegroundWindow, ShowWindow, TranslateMessage, MSG, MWMO_INPUTAVAILABLE,
-    PM_REMOVE, QS_ALLINPUT, SW_MINIMIZE, SW_RESTORE, WM_HOTKEY,
+    DispatchMessageW, EnumWindows, GetForegroundWindow, GetWindowTextW, GetWindowThreadProcessId,
+    IsIconic, IsWindowVisible, MsgWaitForMultipleObjectsEx, PeekMessageW, SetForegroundWindow,
+    ShowWindow, TranslateMessage, MSG, MWMO_INPUTAVAILABLE, PM_REMOVE, QS_ALLINPUT, SW_MINIMIZE,
+    SW_RESTORE, WM_HOTKEY,
 };
 
 const RUN_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
@@ -73,11 +74,14 @@ pub fn foreground_exe() -> Option<PathBuf> {
 
 /// The program whose window is in front, and its process id.
 pub fn foreground_process() -> Option<(u32, PathBuf)> {
+    owner_of(unsafe { GetForegroundWindow() })
+}
+
+fn owner_of(hwnd: HWND) -> Option<(u32, PathBuf)> {
+    if hwnd.is_invalid() {
+        return None;
+    }
     unsafe {
-        let hwnd = GetForegroundWindow();
-        if hwnd.is_invalid() {
-            return None;
-        }
         let mut pid = 0u32;
         GetWindowThreadProcessId(hwnd, Some(&mut pid));
         if pid == 0 {
@@ -395,10 +399,9 @@ pub fn announce_startup(daemon: Daemon) {
                 )
             }];
             if check {
-                let current = env!("CARGO_PKG_VERSION");
                 let mut result = Err(String::new());
                 for attempt in 0..4 {
-                    result = sc_core::update::fetch_latest(current);
+                    result = sc_core::update::fetch_latest(VERSION);
                     if result.is_ok() {
                         break;
                     }
@@ -408,18 +411,15 @@ pub fn announce_startup(daemon: Daemon) {
                 }
                 match result {
                     Ok(Some(r)) => {
-                        title = format!("SimpleClip {} is available", r.version);
-                        if first_time_for(&mut LAST_ANNOUNCED.lock().unwrap(), &r.version)
-                            && daemon.config.read().unwrap().general.update_sound
-                        {
-                            play_update_sound();
+                        if first_time_for(&r.version) {
+                            title = format!("SimpleClip {} is available", r.version);
+                            lines.insert(0, HOW_TO_UPDATE.to_string());
+                            if daemon.config.read().unwrap().general.update_sound {
+                                play_update_sound();
+                            }
                         }
-                        lines.insert(
-                            0,
-                            "Open SimpleClip to update. It only takes a moment.".to_string(),
-                        );
                     }
-                    Ok(None) => lines.push(format!("You are up to date ({current})")),
+                    Ok(None) => lines.push(format!("You are up to date ({VERSION})")),
                     Err(_) => lines.push("Couldn't check for updates".to_string()),
                 }
             }
@@ -478,28 +478,30 @@ pub fn play_update_sound() {
 
 const UPDATE_EVERY: std::time::Duration = std::time::Duration::from_secs(6 * 60);
 
-static LAST_ANNOUNCED: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+const VERSION: &str = env!("CARGO_PKG_VERSION");
+const HOW_TO_UPDATE: &str = "Open SimpleClip to update. It only takes a moment.";
 
-fn first_time_for(last: &mut Option<String>, version: &str) -> bool {
-    if last.as_deref() == Some(version) {
-        return false;
-    }
-    *last = Some(version.to_string());
-    true
+/// Whether this version was not announced before, on this start or an earlier
+/// one. If that can't be noted it stays quiet: the window says it too.
+fn first_time_for(version: &str) -> bool {
+    sc_core::paths::dirs().is_some_and(|d| first_note(&d.data_local_dir().join("update"), version))
+}
+
+fn first_note(dir: &std::path::Path, version: &str) -> bool {
+    let note = dir.join("announced.txt");
+    let told = std::fs::read_to_string(&note).is_ok_and(|v| v == version);
+    !told && std::fs::create_dir_all(dir).is_ok() && std::fs::write(note, version).is_ok()
 }
 
 fn announce_update(general: &sc_core::config::GeneralSettings, version: &str) {
-    if !first_time_for(&mut LAST_ANNOUNCED.lock().unwrap(), version) {
+    if !first_time_for(version) {
         return;
     }
     crate::popup::show(crate::popup::Popup {
         kind: Kind::Info,
         compact: false,
         title: format!("SimpleClip {version} is available"),
-        lines: vec![
-            "Open SimpleClip to update. It only takes a moment.".to_string(),
-            format!("You have {}", env!("CARGO_PKG_VERSION")),
-        ],
+        lines: vec![HOW_TO_UPDATE.to_string(), format!("You have {VERSION}")],
     });
     if general.update_sound {
         play_update_sound();
@@ -516,7 +518,7 @@ pub fn watch_updates(daemon: Daemon) {
             if !general.update_check || !general.notify || screen_is_taken() {
                 continue;
             }
-            if let Ok(Some(release)) = sc_core::update::fetch_latest(env!("CARGO_PKG_VERSION")) {
+            if let Ok(Some(release)) = sc_core::update::fetch_latest(VERSION) {
                 announce_update(&general, &release.version);
             }
         })
@@ -542,15 +544,6 @@ pub fn play_save_sound(g: &sc_core::config::GeneralSettings) {
             SND_MEMORY | SND_ASYNC | SND_NODEFAULT,
         );
     }
-}
-
-pub fn autostart_enabled() -> bool {
-    use winreg::enums::{HKEY_CURRENT_USER, KEY_READ};
-    use winreg::RegKey;
-    RegKey::predef(HKEY_CURRENT_USER)
-        .open_subkey_with_flags(RUN_KEY, KEY_READ)
-        .and_then(|k| k.get_value::<String, _>(RUN_VALUE))
-        .is_ok()
 }
 
 pub fn set_autostart(on: bool) {
@@ -597,11 +590,10 @@ fn raise_gui() -> bool {
     unsafe extern "system" fn visit(hwnd: HWND, found: LPARAM) -> BOOL {
         let mut title = [0u16; 32];
         let n = GetWindowTextW(hwnd, &mut title).max(0) as usize;
-        let mut class = [0u16; 64];
-        let c = GetClassNameW(hwnd, &mut class).max(0) as usize;
         let is_title = String::from_utf16_lossy(&title[..n]) == "SimpleClip";
-        let is_card = String::from_utf16_lossy(&class[..c]) == "SimpleClipPopup";
-        if is_title && !is_card && (IsWindowVisible(hwnd).as_bool() || IsIconic(hwnd).as_bool()) {
+        // The clips folder has the same name in Explorer.
+        let ours = || owner_of(hwnd).is_some_and(|(_, exe)| exe.ends_with("sc-gui.exe"));
+        if is_title && (IsWindowVisible(hwnd).as_bool() || IsIconic(hwnd).as_bool()) && ours() {
             *(found.0 as *mut Option<HWND>) = Some(hwnd);
             return BOOL(0);
         }
@@ -651,9 +643,26 @@ fn open_folder(path: &std::path::Path) {
     let _ = Command::new("explorer.exe").arg(path).spawn();
 }
 
-const TRAY_RECORDING: &str = "SimpleClip - recording";
+static QUIT: AtomicBool = AtomicBool::new(false);
+
+/// Ends the program from any thread, by way of `run_tray`.
+pub fn quit() {
+    QUIT.store(true, Ordering::Release);
+}
+
+/// Ends the process at once. A normal exit, with the recorder still running,
+/// was seen to hang for half a minute.
+pub fn leave() -> ! {
+    unsafe {
+        let _ = TerminateProcess(GetCurrentProcess(), 0);
+    }
+    std::process::abort()
+}
+
 /// How long the icon may lag behind. A click is acted on at once.
 const TRAY_REFRESH: Duration = Duration::from_millis(500);
+/// Explorer can be busy, or gone, when the icon is put up.
+const TRAY_RETRY: Duration = Duration::from_secs(5);
 
 pub fn run_tray(daemon: Daemon) {
     use tray_icon::menu::{CheckMenuItem, Menu, MenuEvent, MenuItem, PredefinedMenuItem};
@@ -664,8 +673,8 @@ pub fn run_tray(daemon: Daemon) {
     let open_gui_item = MenuItem::new("Open SimpleClip", true, None);
     let folder = MenuItem::new("Open clips folder", true, None);
     let pause = MenuItem::new("Pause recording", true, None);
-    let autostart = CheckMenuItem::new("Start with Windows", true, autostart_enabled(), None);
-    let quit = MenuItem::new("Quit", true, None);
+    let autostart = CheckMenuItem::new("Start with Windows", true, false, None);
+    let quit_item = MenuItem::new("Quit", true, None);
 
     let menu = Menu::new();
     let _ = menu.append_items(&[
@@ -678,16 +687,19 @@ pub fn run_tray(daemon: Daemon) {
         &pause,
         &autostart,
         &PredefinedMenuItem::separator(),
-        &quit,
+        &quit_item,
     ]);
 
-    let tray = TrayIconBuilder::new()
-        .with_menu(Box::new(menu))
-        .with_menu_on_left_click(false)
-        .with_tooltip(TRAY_RECORDING)
-        .with_icon(tray_icon_image(accent_of(&daemon), false, false))
-        .build()
-        .expect("tray icon");
+    let put_up = || {
+        TrayIconBuilder::new()
+            .with_menu(Box::new(menu.clone()))
+            .with_menu_on_left_click(false)
+            .with_tooltip("SimpleClip")
+            .with_icon(tray_icon_image(accent_of(&daemon), false, false))
+            .build()
+            .expect("tray icon")
+    };
+    let mut tray = put_up();
 
     let (save_id, shot_id, gui_id, folder_id, pause_id, auto_id, quit_id) = (
         save.id().clone(),
@@ -696,7 +708,7 @@ pub fn run_tray(daemon: Daemon) {
         folder.id().clone(),
         pause.id().clone(),
         autostart.id().clone(),
-        quit.id().clone(),
+        quit_item.id().clone(),
     );
 
     {
@@ -717,16 +729,14 @@ pub fn run_tray(daemon: Daemon) {
                 let paused = d.capture_state() != CaptureState::Paused;
                 d.set_paused(paused);
             } else if id == auto_id {
-                let on = !autostart_enabled();
-                set_autostart(on);
                 if let Ok(path) = sc_core::config::Config::default_path() {
                     if let Ok(mut cfg) = sc_core::config::Config::load(&path) {
-                        cfg.general.autostart = on;
+                        cfg.general.autostart = !cfg.general.autostart;
                         let _ = cfg.save(&path);
                     }
                 }
             } else if id == quit_id {
-                unsafe { PostQuitMessage(0) };
+                quit();
             }
         }));
     }
@@ -737,38 +747,48 @@ pub fn run_tray(daemon: Daemon) {
     }));
 
     let mut msg = MSG::default();
-    let mut shown = (CaptureState::Active, false, accent_of(&daemon));
+    let mut shown = None;
+    let mut tried = std::time::Instant::now();
     loop {
         while unsafe { PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE) }.as_bool() {
-            if msg.message == windows::Win32::UI::WindowsAndMessaging::WM_QUIT {
-                return;
-            }
             unsafe {
                 let _ = TranslateMessage(&msg);
                 DispatchMessageW(&msg);
             }
         }
+        if QUIT.load(Ordering::Acquire) {
+            return;
+        }
+        let starts_itself = daemon.config.read().unwrap().general.autostart;
+        if autostart.is_checked() != starts_itself {
+            autostart.set_checked(starts_itself);
+        }
         let now = (daemon.capture_state(), daemon.waiting(), accent_of(&daemon));
-        if now != shown {
-            shown = now;
+        if shown != Some(now) {
             let (state, waiting, accent) = now;
             let paused = state == CaptureState::Paused;
             let stopped = state == CaptureState::Stopped;
-            let _ = tray.set_icon(Some(tray_icon_image(accent, paused, waiting || stopped)));
-            let _ = tray.set_tooltip(Some(if paused {
+            pause.set_text(if paused {
+                "Resume recording"
+            } else {
+                "Pause recording"
+            });
+            let icon = tray_icon_image(accent, paused, waiting || stopped);
+            let tip = if paused {
                 "SimpleClip - paused"
             } else if stopped {
                 "SimpleClip - not recording"
             } else if waiting {
                 "SimpleClip - waiting for a game"
             } else {
-                TRAY_RECORDING
-            }));
-            pause.set_text(if paused {
-                "Resume recording"
-            } else {
-                "Pause recording"
-            });
+                "SimpleClip - recording"
+            };
+            if tray.set_icon(Some(icon)).is_ok() && tray.set_tooltip(Some(tip)).is_ok() {
+                shown = Some(now);
+            } else if tried.elapsed() >= TRAY_RETRY {
+                tried = std::time::Instant::now();
+                tray = put_up();
+            }
         }
         wait_for_message(TRAY_REFRESH);
     }
@@ -850,11 +870,13 @@ mod update_tests {
 
     #[test]
     fn a_version_is_announced_once() {
-        let mut last = None;
-        assert!(first_time_for(&mut last, "6.4.0"));
-        assert!(!first_time_for(&mut last, "6.4.0"));
-        assert!(first_time_for(&mut last, "6.5.0"));
-        assert!(!first_time_for(&mut last, "6.5.0"));
+        let dir = std::env::temp_dir().join(format!("sc-announced-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        for version in ["6.4.0", "6.5.0"] {
+            assert!(first_note(&dir, version));
+            assert!(!first_note(&dir, version));
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
 

@@ -6,8 +6,11 @@ param(
 $ErrorActionPreference = 'Continue'
 
 if (Test-Path "$InstallDir\sc.exe") { & "$InstallDir\sc.exe" quit 2>$null | Out-Null }
-Get-Process scd, sc-gui -ErrorAction SilentlyContinue |
-    Where-Object { $_.Path -like "$InstallDir\*" } | Stop-Process -Force
+$running = { Get-Process scd, sc-gui -ErrorAction SilentlyContinue | Where-Object { $_.Path -like "$InstallDir\*" } }
+& $running | Where-Object Name -eq 'sc-gui' | ForEach-Object { [void]$_.CloseMainWindow() }
+# A clip still being saved gets time to finish.
+& $running | Wait-Process -Timeout 25 -ErrorAction SilentlyContinue
+& $running | Stop-Process -Force
 Start-Sleep -Milliseconds 500
 
 Remove-ItemProperty 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run' -Name 'SimpleClip' -ErrorAction SilentlyContinue
@@ -37,11 +40,14 @@ foreach ($folder in 'addons', 'logs', 'thumbs', 'update') {
     Remove-Item "$data\$folder" -Recurse -Force -ErrorAction SilentlyContinue
 }
 
-if ($PSScriptRoot -like "$InstallDir*") {
-    Start-Process powershell -WindowStyle Hidden -ArgumentList '-NoProfile', '-Command', "Start-Sleep 2; Remove-Item -LiteralPath '$InstallDir' -Recurse -Force"
+# Only SimpleClip's own files: the folder may have been picked with others in it.
+$own = 'scd.exe', 'sc.exe', 'sc-gui.exe', 'avcodec-*.dll', 'avformat-*.dll', 'avutil-*.dll', 'swresample-*.dll', 'swscale-*.dll',
+    'LICENSE', 'FFMPEG-LICENSE.txt', 'install.ps1', 'uninstall.ps1'
+foreach ($name in $own) {
+    Get-ChildItem -LiteralPath $InstallDir -Filter $name -File -ErrorAction SilentlyContinue | Remove-Item -Force
 }
-else {
-    Remove-Item $InstallDir -Recurse -Force -ErrorAction SilentlyContinue
+if (-not (Get-ChildItem -LiteralPath $InstallDir -Force -ErrorAction SilentlyContinue)) {
+    Remove-Item -LiteralPath $InstallDir -Force -ErrorAction SilentlyContinue
 }
 
 if ($RemoveData) {

@@ -1,4 +1,4 @@
-use crate::update::{curl, is_newer};
+use crate::update::{curl, is_newer, version_of};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use std::path::{Path, PathBuf};
@@ -384,6 +384,8 @@ pub fn read_saves(root: &Path) -> Vec<Saved> {
 }
 
 pub fn note_save(root: &Path, saved: Saved) -> std::io::Result<()> {
+    static TURN: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _turn = TURN.lock().unwrap_or_else(|p| p.into_inner());
     std::fs::create_dir_all(root)?;
     let mut list = read_saves(root);
     list.push(saved);
@@ -416,7 +418,7 @@ pub struct Entry {
 impl Entry {
     fn ok(&self) -> bool {
         valid_id(&self.id)
-            && !self.version.is_empty()
+            && version_of(&self.version).is_ok()
             && self.url.starts_with(PACKAGE_PREFIX)
             && self.url.ends_with(".zip")
             && !self.url[PACKAGE_PREFIX.len()..].contains("..")
@@ -526,12 +528,9 @@ pub fn stage(root: &Path, entry: &Entry) -> Result<Manifest, String> {
     Ok(m)
 }
 
-fn staged_manifest(root: &Path, id: &str) -> Option<Manifest> {
+/// The update waiting to go in, once it is complete.
+pub fn staged_manifest(root: &Path, id: &str) -> Option<Manifest> {
     read_manifest(&staged_of(root, id)).filter(|m| m.name == id)
-}
-
-pub fn has_staged(root: &Path, id: &str) -> bool {
-    staged_manifest(root, id).is_some()
 }
 
 pub fn apply(root: &Path, id: &str) -> Result<bool, String> {
@@ -545,8 +544,16 @@ pub fn apply(root: &Path, id: &str) -> Result<bool, String> {
     }
     let live = dir_of(root, id);
     let old = root.join(format!("{id}.old"));
-    let _ = std::fs::remove_dir_all(&old);
-    let kept = read_settings(&live);
+    if old.exists() {
+        // An earlier update was cut short.
+        if live.exists() {
+            keep_data(&old, &live)
+        } else {
+            std::fs::rename(&old, &live)
+        }
+        .map_err(|e| format!("couldn't finish the last update: {e}"))?;
+        let _ = std::fs::remove_dir_all(&old);
+    }
     if live.exists() {
         std::fs::rename(&live, &old).map_err(|_| "the add-on is still running".to_string())?;
     }
@@ -554,11 +561,32 @@ pub fn apply(root: &Path, id: &str) -> Result<bool, String> {
         let _ = std::fs::rename(&old, &live);
         return Err(format!("couldn't finish the update: {e}"));
     }
-    if !kept.is_empty() {
-        let _ = write_settings(&live, &kept);
+    if old.exists() && keep_data(&old, &live).is_ok() {
+        let _ = std::fs::remove_dir_all(&old);
     }
-    let _ = std::fs::remove_dir_all(&old);
     Ok(true)
+}
+
+/// Moves the settings, and all that the new version doesn't bring itself, out
+/// of the old version's folder.
+fn keep_data(old: &Path, live: &Path) -> std::io::Result<()> {
+    if old.join(SETTINGS).exists() {
+        std::fs::rename(old.join(SETTINGS), live.join(SETTINGS))?;
+    }
+    move_missing(old, live)
+}
+
+fn move_missing(from: &Path, to: &Path) -> std::io::Result<()> {
+    for entry in std::fs::read_dir(from)? {
+        let entry = entry?;
+        let (mine, theirs) = (entry.path(), to.join(entry.file_name()));
+        if !theirs.exists() {
+            std::fs::rename(mine, theirs)?;
+        } else if mine.is_dir() && theirs.is_dir() {
+            move_missing(&mine, &theirs)?;
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -735,9 +763,19 @@ mod tests {
         sneaky.url = format!("{PACKAGE_PREFIX}../../main/y.zip");
         let mut bad_id = entry("z", "1.0.0");
         bad_id.id = "../z".into();
+        let mut climbing = entry("w", "1.0.0");
+        climbing.version = "1/../../../w".into();
         let dup = entry("voice", "9.0.0");
         let json = serde_json::to_vec(&Catalog {
-            addons: vec![good.clone(), elsewhere, no_hash, sneaky, bad_id, dup],
+            addons: vec![
+                good.clone(),
+                elsewhere,
+                no_hash,
+                sneaky,
+                bad_id,
+                climbing,
+                dup,
+            ],
         })
         .unwrap();
         let c = parse_catalog(&json).unwrap();
@@ -773,13 +811,78 @@ mod tests {
             r#"{"name":"voice","version":"1.1.0","exe":"v.exe"}"#,
             "v.exe",
         );
-        assert!(has_staged(&dir, "voice"));
+        assert!(staged_manifest(&dir, "voice").is_some());
         assert_eq!(apply(&dir, "voice"), Ok(true));
         assert_eq!(read_manifest(&dir.join("voice")).unwrap().version, "1.1.0");
         assert_eq!(read_settings(&dir.join("voice")), v);
         assert!(!staged_of(&dir, "voice").exists());
         assert!(!dir.join("voice.old").exists());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn what_an_add_on_stored_survives_an_update_even_one_cut_short() {
+        let dir = temp("data");
+        let (live, old) = (dir.join("voice"), dir.join("voice.old"));
+        let manifest = |v: &str| format!(r#"{{"name":"voice","version":"{v}","exe":"v.exe"}}"#);
+        let update = |v: &str| {
+            let new = staged_of(&dir, "voice");
+            put(&new, &manifest(v), "v.exe");
+            std::fs::create_dir_all(new.join("model")).unwrap();
+            std::fs::write(new.join("model/words.txt"), v).unwrap();
+            assert_eq!(apply(&dir, "voice"), Ok(true));
+            assert_eq!(read_manifest(&live).unwrap().version, v);
+            assert!(!old.exists());
+        };
+        let read = |name: &str| std::fs::read_to_string(live.join(name)).unwrap_or_default();
+        put(&live, &manifest("1.0.0"), "v.exe");
+        std::fs::create_dir_all(live.join("model")).unwrap();
+        for name in ["model/big.bin", "model/words.txt", "notes.json", SETTINGS] {
+            std::fs::write(live.join(name), "mine").unwrap();
+        }
+        let kept = || {
+            for name in ["model/big.bin", "notes.json", SETTINGS] {
+                assert_eq!(read(name), "mine", "{name}");
+            }
+        };
+        update("1.1.0");
+        kept();
+        assert_eq!(read("model/words.txt"), "1.1.0");
+
+        std::fs::rename(&live, &old).unwrap();
+        update("1.2.0");
+        kept();
+
+        std::fs::rename(&live, &old).unwrap();
+        put(&live, &manifest("1.3.0"), "v.exe");
+        update("1.4.0");
+        kept();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn saves_noted_at_the_same_moment_are_all_kept() {
+        let root = temp("saves-together");
+        let savers: Vec<_> = (0..SAVES_KEPT)
+            .map(|i| {
+                let root = root.clone();
+                std::thread::spawn(move || {
+                    let path = PathBuf::from(format!("{i}.mp4"));
+                    note_save(
+                        &root,
+                        Saved {
+                            path,
+                            ..Default::default()
+                        },
+                    )
+                })
+            })
+            .collect();
+        for s in savers {
+            s.join().unwrap().unwrap();
+        }
+        assert_eq!(read_saves(&root).len(), SAVES_KEPT);
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
@@ -850,7 +953,7 @@ mod tests {
             r#"{"name":"events","version":"9.0.0","exe":"v.exe"}"#,
             "v.exe",
         );
-        assert!(!has_staged(&dir, "voice"));
+        assert!(staged_manifest(&dir, "voice").is_none());
         assert_eq!(apply(&dir, "voice"), Ok(false));
         assert!(!staged_of(&dir, "voice").exists());
         let _ = std::fs::remove_dir_all(&dir);

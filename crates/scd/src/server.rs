@@ -5,8 +5,10 @@ use interprocess::local_socket::{
     prelude::*, GenericNamespaced, Listener, ListenerOptions, Stream,
 };
 use sc_core::ipc::{self, Envelope, Request, Response, IPC_VERSION};
+use sc_core::Error;
 use std::io::BufReader;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
 
 static LISTENING: AtomicBool = AtomicBool::new(false);
 
@@ -64,9 +66,19 @@ fn handle(stream: Stream, daemon: Daemon) -> Result<()> {
     let mut reader = BufReader::new(&stream);
     let mut writer = &stream;
     loop {
-        let env: Envelope<Request> = match ipc::read_message(&mut reader, IPC_VERSION)? {
-            Some(e) => e,
-            None => return Ok(()),
+        let env: Envelope<Request> = match ipc::read_message(&mut reader, IPC_VERSION) {
+            Ok(Some(e)) => e,
+            Ok(None) => return Ok(()),
+            Err(e @ (Error::Serde(_) | Error::IpcVersion { .. })) => {
+                // Such as a newer `sc` asking an older service.
+                let message = "SimpleClip doesn't understand that. Restart it and try again";
+                let answer = Response::Error {
+                    message: message.into(),
+                };
+                ipc::write_message(&mut writer, &Envelope::new(0, answer))?;
+                return Err(e.into());
+            }
+            Err(e) => return Err(e.into()),
         };
         let resp = dispatch(env.payload, &daemon);
         ipc::write_message(&mut writer, &Envelope::new(env.id, resp))?;
@@ -122,9 +134,13 @@ fn dispatch(req: Request, daemon: &Daemon) -> Response {
             tracing::info!("shutdown requested over IPC");
             let daemon = daemon.clone();
             std::thread::spawn(move || {
-                std::thread::sleep(std::time::Duration::from_millis(200));
+                // Time for the answer to arrive.
+                std::thread::sleep(Duration::from_millis(200));
+                crate::win::quit();
+                // An open tray menu keeps the main thread from noticing.
+                std::thread::sleep(Duration::from_secs(3));
                 daemon.finish_saves();
-                std::process::exit(0);
+                crate::win::leave();
             });
             Response::Ok
         }
@@ -260,7 +276,7 @@ fn preview_dir() -> Result<std::path::PathBuf, String> {
     let dir = std::env::temp_dir().join("SimpleClip-previews");
     std::fs::create_dir_all(&dir).map_err(|e| sc_ffmpeg::io_message(&e))?;
     if let Ok(entries) = std::fs::read_dir(&dir) {
-        let day = std::time::Duration::from_secs(24 * 3600);
+        let day = Duration::from_secs(24 * 3600);
         for e in entries.flatten() {
             let old = e
                 .metadata()
@@ -306,6 +322,30 @@ mod tests {
         assert_eq!(got, name("own"));
         assert!(listen_first(name("usual"), None).is_err());
         drop(first);
+    }
+
+    #[test]
+    fn a_request_it_does_not_know_gets_an_answer() {
+        use std::io::Write;
+        let name = format!("sc-test-odd-{}", std::process::id());
+        let listener = listen(&name).unwrap();
+        std::thread::spawn(move || {
+            for stream in listener.incoming().flatten() {
+                let _ = handle(stream, Daemon::new(Default::default()));
+            }
+        });
+        for odd in [
+            r#"{"version":1,"id":3,"payload":{"cmd":"dance"}}"#,
+            r#"{"version":99,"id":3,"payload":{"cmd":"ping"}}"#,
+            "half a mess",
+        ] {
+            let ns = name.clone().to_ns_name::<GenericNamespaced>().unwrap();
+            let stream = Stream::connect(ns).unwrap();
+            (&stream).write_all(format!("{odd}\n").as_bytes()).unwrap();
+            let answer = ipc::read_message(&mut BufReader::new(&stream), IPC_VERSION);
+            let answer: Envelope<Response> = answer.unwrap().expect(odd);
+            assert!(matches!(answer.payload, Response::Error { .. }), "{odd}");
+        }
     }
 
     #[test]

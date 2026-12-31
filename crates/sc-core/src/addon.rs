@@ -2,38 +2,10 @@ use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 
 pub const EVENTS_EXE: &str = "sc-events.exe";
-pub const EVENTS_ZIP_SUFFIX: &str = "-events.zip";
-pub const MANIFEST: &str = "manifest.json";
 pub const STATUS: &str = "status.json";
 
 pub fn events_dir() -> Option<PathBuf> {
     crate::paths::dirs().map(|d| d.data_local_dir().join("addons").join("events"))
-}
-
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct Manifest {
-    pub name: String,
-    pub version: String,
-}
-
-pub fn installed_version(dir: &Path) -> Option<String> {
-    if !dir.join(EVENTS_EXE).exists() {
-        return None;
-    }
-    let text = std::fs::read_to_string(dir.join(MANIFEST)).ok()?;
-    let m: Manifest = serde_json::from_str(&text).ok()?;
-    (m.name == "events").then_some(m.version)
-}
-
-pub fn write_manifest(dir: &Path, version: &str) -> std::io::Result<()> {
-    let m = Manifest {
-        name: "events".into(),
-        version: version.into(),
-    };
-    std::fs::write(
-        dir.join(MANIFEST),
-        serde_json::to_string_pretty(&m).unwrap_or_default(),
-    )
 }
 
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
@@ -79,26 +51,6 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         dir
-    }
-
-    #[test]
-    fn an_add_on_counts_as_installed_only_with_its_program_and_manifest() {
-        let dir = temp("installed");
-        assert_eq!(installed_version(&dir), None);
-        write_manifest(&dir, "6.8.0").unwrap();
-        assert_eq!(installed_version(&dir), None);
-        std::fs::write(dir.join(EVENTS_EXE), b"x").unwrap();
-        assert_eq!(installed_version(&dir).as_deref(), Some("6.8.0"));
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn a_manifest_for_something_else_is_ignored() {
-        let dir = temp("other");
-        std::fs::write(dir.join(EVENTS_EXE), b"x").unwrap();
-        std::fs::write(dir.join(MANIFEST), r#"{"name":"voice","version":"1.0.0"}"#).unwrap();
-        assert_eq!(installed_version(&dir), None);
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

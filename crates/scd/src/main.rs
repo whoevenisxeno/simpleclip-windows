@@ -24,10 +24,7 @@ use state::Daemon;
 use std::path::PathBuf;
 
 #[derive(Parser)]
-#[command(
-    name = "scd",
-    about = "SimpleClip daemon: owns capture, buffer, encode, save"
-)]
+#[command(name = "scd", about = "SimpleClip's background recorder")]
 struct Args {
     #[arg(long)]
     foreground: bool,
@@ -40,7 +37,7 @@ struct Args {
 fn main() -> Result<()> {
     let args = Args::parse();
     let detailed = args.verbose || detailed_logging_wanted(args.config.as_deref());
-    let _log_guard = init_logging(detailed, args.foreground);
+    let log_guard = init_logging(detailed, args.foreground);
 
     win::init_dpi();
     win::keep_runtime_loaded();
@@ -53,7 +50,7 @@ fn main() -> Result<()> {
         Some(p) => p,
         None => Config::default_path().context("resolving config path")?,
     };
-    let config = load_or_create(&config_path)?;
+    let config = Config::load_or_recover(&config_path);
 
     popup::configure(&config.general);
     let daemon = Daemon::new(config);
@@ -78,7 +75,7 @@ fn main() -> Result<()> {
         .spawn(move || {
             if let Err(e) = server::serve(server_daemon) {
                 tracing::error!(error = format!("{e:#}"), "IPC server failed");
-                std::process::exit(1);
+                win::quit();
             }
         })
         .context("ipc thread")?;
@@ -87,7 +84,8 @@ fn main() -> Result<()> {
     win::run_tray(daemon.clone());
     daemon.finish_saves();
     tracing::info!("scd quitting");
-    Ok(())
+    drop(log_guard);
+    win::leave()
 }
 
 /// The log is set up before the settings are read, so they are peeked at.
@@ -132,10 +130,6 @@ fn os_version() -> String {
         .output()
         .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
         .unwrap_or_else(|_| "unknown".into())
-}
-
-fn load_or_create(path: &std::path::Path) -> Result<Config> {
-    Ok(Config::load_or_recover(path))
 }
 
 fn prune_logs(dir: &std::path::Path, keep: usize) {
