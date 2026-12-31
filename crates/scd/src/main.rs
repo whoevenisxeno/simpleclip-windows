@@ -24,10 +24,7 @@ use state::Daemon;
 use std::path::PathBuf;
 
 #[derive(Parser)]
-#[command(
-    name = "scd",
-    about = "SimpleClip daemon: owns capture, buffer, encode, save"
-)]
+#[command(name = "scd", about = "SimpleClip's background recorder")]
 struct Args {
     #[arg(long)]
     foreground: bool,
