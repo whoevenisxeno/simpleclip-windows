@@ -344,6 +344,16 @@ fn pick_monitor(id: &str) -> Result<(Monitor, Option<usize>)> {
     Ok((Monitor::primary().map_err(werr)?, number))
 }
 
+/// How long Windows may wait between two pictures. It only hands one over when
+/// the screen refreshes, so this counts refreshes: 60 frames a second need every
+/// second one at 144 Hz, and every one at 75 Hz.
+fn update_every(fps: u32, refresh: Option<u32>) -> Duration {
+    let hz = f64::from(refresh.filter(|hz| *hz > 0).unwrap_or(fps));
+    // 119.88 Hz is told as 119, and is still twice 60.
+    let refreshes = (hz / f64::from(fps) + 0.05).floor().max(1.0);
+    Duration::from_secs_f64((refreshes - 0.5) / hz)
+}
+
 /// Starts capturing without choosing yet where the frames go.
 pub fn start_idle(
     audio: Option<crossbeam_channel::Sender<AudioBuffer>>,
@@ -359,10 +369,8 @@ pub fn start_idle(
     } else {
         CursorCaptureSettings::WithoutCursor
     };
-    // No point being handed a 144 Hz screen when 60 frames a second are kept.
-    // A little under one period, so a frame is never missed by a hair.
     let paced =
-        MinimumUpdateIntervalSettings::Custom(Duration::from_nanos(900_000_000 / u64::from(fps)));
+        MinimumUpdateIntervalSettings::Custom(update_every(fps, monitor.refresh_rate().ok()));
     let make_settings = |border, interval| {
         Settings::new(
             monitor,
@@ -915,6 +923,21 @@ mod tests {
     use super::*;
 
     const R: u64 = RATE as u64;
+
+    #[test]
+    fn every_kept_frame_can_get_a_new_picture_whatever_the_screen_refreshes_at() {
+        for fps in [30, 50, 60, 120] {
+            for hz in [59, 60, 75, 100, 119, 120, 143, 144, 165, 240, 360] {
+                let refresh = 1.0 / f64::from(hz);
+                let wait = update_every(fps, Some(hz)).as_secs_f64();
+                let gap = (wait / refresh).ceil() * refresh;
+                let needed = (1.0 / f64::from(fps)).max(refresh);
+                assert!(gap <= needed * 1.02, "{fps} fps at {hz} Hz: {gap}");
+                assert!(gap > needed / 2.0, "{fps} fps at {hz} Hz takes too many");
+            }
+        }
+        assert!(update_every(60, None) < Duration::from_millis(16));
+    }
 
     #[test]
     fn a_still_screen_is_encoded_twice_a_second() {
