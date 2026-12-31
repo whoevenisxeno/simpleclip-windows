@@ -124,8 +124,8 @@ impl Daemon {
         let p = Pipeline::start(cfg)?;
         let mut slot = self.pipeline.lock().unwrap();
         // Read with the lock held, as pausing sets them.
-        p.set_idle(self.waiting());
         p.set_paused(self.paused.load(Ordering::Relaxed));
+        p.set_idle(self.waiting());
         *slot = Some(p);
         self.running.store(true, Ordering::Relaxed);
         Ok(())
