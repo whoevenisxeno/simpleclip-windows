@@ -521,6 +521,7 @@ impl ScApp {
         // A button pressed on any screen gets its answer.
         screens::dashboard::addon_replies(self);
         screens::share::show(self, ctx);
+        screens::editor::ask_before_closing(self, ctx);
         let update_open = self.updater.open;
         let star_busy = self.screen == Screen::Wizard || update_open;
         if self.shot.is_none() || self.star.is_showing() {
@@ -544,6 +545,7 @@ impl ScApp {
         }
         self.show_toast(ctx);
         self.drive_shot(ctx);
+        widgets::focus_ring(ctx);
     }
 }
 
@@ -720,7 +722,8 @@ impl ScApp {
         if self.shot.is_some() {
             return;
         }
-        if ctx.input(|i| i.viewport().close_requested()) {
+        if ctx.input(|i| i.viewport().close_requested()) && !screens::editor::hold_close(self, ctx)
+        {
             self.pages.close();
         }
         if let Some(id) = self.pages.running().map(str::to_string) {

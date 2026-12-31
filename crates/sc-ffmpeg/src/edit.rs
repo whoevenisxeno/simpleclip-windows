@@ -157,12 +157,12 @@ impl Progress {
         self.cancel.store(true, Ordering::Relaxed);
     }
 
-    fn set(&self, f: f64) {
+    pub fn set(&self, f: f64) {
         self.permille
             .store((f.clamp(0.0, 1.0) * 1000.0) as u32, Ordering::Relaxed);
     }
 
-    fn cancelled(&self) -> bool {
+    pub fn cancelled(&self) -> bool {
         self.cancel.load(Ordering::Relaxed)
     }
 }

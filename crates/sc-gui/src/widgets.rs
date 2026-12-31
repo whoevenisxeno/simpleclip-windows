@@ -1,7 +1,7 @@
 use crate::theme::{self, mix, pal_ui};
 use egui::{
-    pos2, vec2, Align, Align2, Color32, FontId, Layout, Rect, Response, RichText, Rounding, Sense,
-    Stroke, Ui,
+    pos2, vec2, Align, Align2, Color32, FontId, Id, Key, Layout, Rect, Response, RichText,
+    Rounding, Sense, Stroke, Ui, WidgetInfo, WidgetType,
 };
 use sc_core::logo;
 
@@ -29,6 +29,95 @@ pub fn caption(ui: &mut Ui, text: &str) {
             .color(p.text),
     );
     ui.add_space(-2.0);
+}
+
+const ROW_ID: &str = "row-name";
+
+/// `label` for a screen reader, after the name of the setting it belongs to.
+fn named(ui: &Ui, label: &str) -> String {
+    let row = ui
+        .data(|d| d.get_temp::<String>(Id::new(ROW_ID)))
+        .unwrap_or_default();
+    match (row.is_empty(), label.is_empty()) {
+        (true, _) => label.to_string(),
+        (_, true) => row,
+        _ => format!("{row}, {label}"),
+    }
+}
+
+fn in_row(ui: &mut Ui, row: &str, add: impl FnOnce(&mut Ui)) {
+    let id = Id::new(ROW_ID);
+    ui.data_mut(|d| d.insert_temp(id, row.to_string()));
+    add(ui);
+    ui.data_mut(|d| d.remove::<String>(id));
+}
+
+/// What every control drawn by hand needs: a name for screen readers, the hand
+/// cursor, and the corner its focus ring follows.
+pub fn control(ui: &Ui, resp: &Response, round: f32, info: impl FnOnce() -> WidgetInfo) {
+    // Made first: egui holds its lock while it asks, and `named` needs it too.
+    let info = info();
+    resp.widget_info(|| info.clone());
+    if resp.hovered() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    if resp.has_focus() {
+        ui.data_mut(|d| d.insert_temp(resp.id.with("ring"), round));
+    }
+    if resp.gained_focus() {
+        resp.scroll_to_me(None);
+    }
+}
+
+/// For parts only a pointer can use, so the Tab key skips them.
+pub fn pointer_only(sense: Sense) -> Sense {
+    Sense {
+        focusable: false,
+        ..sense
+    }
+}
+
+/// Rings whatever has the keyboard, once a frame after everything is drawn.
+/// Only a key brings it out: clicking around never shows it.
+pub fn focus_ring(ctx: &egui::Context) {
+    let state = Id::new("focus-ring");
+    let (last, mut shown): (Option<Id>, bool) = ctx.data(|d| d.get_temp(state)).unwrap_or_default();
+    let focused = ctx.memory(|m| m.focused());
+    ctx.input(|i| {
+        let arrow = [
+            Key::ArrowUp,
+            Key::ArrowDown,
+            Key::ArrowLeft,
+            Key::ArrowRight,
+        ];
+        if i.pointer.any_pressed() {
+            shown = false;
+        } else if i.key_pressed(Key::Tab)
+            || (focused != last && arrow.iter().any(|k| i.key_pressed(*k)))
+        {
+            shown = true;
+        }
+    });
+    ctx.data_mut(|d| d.insert_temp(state, (focused, shown)));
+    let Some(resp) = focused
+        .filter(|_| shown)
+        .and_then(|id| ctx.read_response(id))
+    else {
+        return;
+    };
+    if !resp.interact_rect.is_positive() {
+        return;
+    }
+    let round = ctx
+        .data(|d| d.get_temp::<f32>(resp.id.with("ring")))
+        .unwrap_or(theme::radius::CONTROL);
+    ctx.layer_painter(resp.layer_id)
+        .with_clip_rect(resp.interact_rect.expand(4.0))
+        .rect_stroke(
+            resp.rect.expand(3.0),
+            round + 3.0,
+            Stroke::new(2.0_f32, theme::focus(&theme::pal(ctx))),
+        );
 }
 
 /// The colours of the logo in the current theme and accent.
@@ -216,11 +305,14 @@ impl Section<'_> {
             self.ui.allocate_ui_with_layout(
                 vec2(w, 36.0),
                 Layout::right_to_left(Align::Center),
-                |ui| control(ui),
+                |ui| in_row(ui, label, control),
             );
             self.ui.add_space(12.0);
             return;
         }
+        let tall_id = self.ui.id().with(("two-line-hint", label));
+        let tall = self.ui.data(|d| d.get_temp(tall_id)).unwrap_or(false);
+        let h = if tall { h + 14.0 } else { h };
         let (row, _) = self.ui.allocate_exact_size(vec2(w, h), Sense::hover());
         let width_of = |text: &str, size: f32| {
             self.ui
@@ -239,7 +331,7 @@ impl Section<'_> {
                 ))
                 .layout(Layout::right_to_left(Align::Center)),
         );
-        control(&mut controls);
+        in_row(&mut controls, label, control);
         let used = controls.min_rect();
         let text_right = (used.left() - 16.0).max(row.left() + 80.0);
         let text_rect = egui::Rect::from_min_max(row.min, egui::pos2(text_right, row.max.y));
@@ -249,12 +341,30 @@ impl Section<'_> {
                 .layout(Layout::top_down(Align::Min)),
         );
         text.spacing_mut().item_spacing.y = 2.0;
-        let text_h = if hint.is_some() { 36.0 } else { 20.0 };
+        let hint_galley = hint.map(|hint| {
+            let mut job = egui::text::LayoutJob::simple(
+                hint.to_string(),
+                FontId::proportional(12.0),
+                p.text_2,
+                text_rect.width(),
+            );
+            job.wrap.max_rows = 2;
+            text.fonts(|f| f.layout_job(job))
+        });
+        let text_h = 20.0 + hint_galley.as_ref().map_or(0.0, |g| 2.0 + g.size().y);
         text.add_space(((h - text_h) / 2.0).max(0.0));
         text.add(egui::Label::new(RichText::new(label).size(14.0).color(p.text)).truncate());
-        if let Some(hint) = hint {
-            text.add(egui::Label::new(RichText::new(hint).size(12.0).color(p.text_2)).truncate())
-                .on_hover_text(hint);
+        if let (Some(hint), Some(galley)) = (hint, hint_galley) {
+            let two = galley.rows.len() > 1;
+            if two != tall {
+                self.ui.data_mut(|d| d.insert_temp(tall_id, two));
+                self.ui.ctx().request_discard("a hint needs another line");
+            }
+            let cut = galley.elided;
+            let shown = text.label(galley);
+            if cut {
+                shown.on_hover_text(hint);
+            }
         }
     }
 
@@ -278,13 +388,13 @@ impl Section<'_> {
         };
         if w < 640.0 {
             self.ui.add_space(10.0);
-            self.ui.horizontal(|ui| left(ui));
+            self.ui.horizontal(|ui| in_row(ui, keywords, left));
             hint_text(self.ui);
             self.ui.add_space(6.0);
             self.ui.allocate_ui_with_layout(
                 vec2(w, 36.0),
                 Layout::right_to_left(Align::Center),
-                |ui| right(ui),
+                |ui| in_row(ui, keywords, right),
             );
             self.ui.add_space(10.0);
             return;
@@ -297,10 +407,12 @@ impl Section<'_> {
                     ui.spacing_mut().item_spacing.y = 4.0;
                     let content = if hint.is_some() { 52.0 } else { 32.0 };
                     ui.add_space(((h - content) / 2.0).max(0.0));
-                    ui.horizontal(|ui| left(ui));
+                    ui.horizontal(|ui| in_row(ui, keywords, left));
                     hint_text(ui);
                 });
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| right(ui));
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    in_row(ui, keywords, right)
+                });
             });
     }
 
@@ -322,20 +434,28 @@ pub fn toggle(ui: &mut Ui, on: &mut bool) -> Response {
         *on = !*on;
         resp.mark_changed();
     }
-    let t = ui.ctx().animate_bool_with_time(resp.id, *on, 0.12);
+    let t = ui
+        .ctx()
+        .animate_bool_with_time(resp.id, *on, theme::motion(0.12));
     let off = mix(p.card_hi, p.text, 0.12);
     let radius = rect.height() / 2.0;
     ui.painter()
         .rect_filled(rect, Rounding::same(radius), mix(off, p.accent, t));
+    ui.painter().rect_stroke(
+        rect.shrink(0.5),
+        radius,
+        Stroke::new(1.0_f32, mix(p.text_3, p.accent, t)),
+    );
     let knob = pos2(
         egui::lerp((rect.left() + radius)..=(rect.right() - radius), t),
         rect.center().y,
     );
-    let knob_col = mix(Color32::WHITE, theme::on_accent(&p), t);
+    let idle = if p.dark { Color32::WHITE } else { p.text_2 };
+    let knob_col = mix(idle, theme::on_accent(&p), t);
     ui.painter().circle_filled(knob, radius - 3.0, knob_col);
-    if resp.hovered() {
-        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
-    }
+    control(ui, &resp, radius, || {
+        WidgetInfo::selected(WidgetType::Checkbox, ui.is_enabled(), *on, named(ui, ""))
+    });
     resp
 }
 
@@ -371,10 +491,12 @@ pub fn segmented<T: PartialEq + Copy>(ui: &mut Ui, value: &mut T, options: &[(T,
     }
     if let Some(i) = options.iter().position(|(v, _)| *v == *value) {
         let id = base.with("seg-thumb");
-        let x = ui.ctx().animate_value_with_time(id, starts[i], 0.18);
+        let x = ui
+            .ctx()
+            .animate_value_with_time(id, starts[i], theme::motion(0.18));
         let w = ui
             .ctx()
-            .animate_value_with_time(id.with("w"), widths[i], 0.18);
+            .animate_value_with_time(id.with("w"), widths[i], theme::motion(0.18));
         let seg = Rect::from_min_size(pos2(x, rect.top() + 2.0), vec2(w, 28.0));
         ui.painter()
             .rect_filled(seg, Rounding::same(theme::radius::SMALL), p.accent);
@@ -399,9 +521,10 @@ pub fn segmented<T: PartialEq + Copy>(ui: &mut Ui, value: &mut T, options: &[(T,
             *value = *val;
             changed = true;
         }
-        if resp.hovered() {
-            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
-        }
+        control(ui, &resp, theme::radius::SMALL, || {
+            let (on, name) = (*val == *value, named(ui, label));
+            WidgetInfo::selected(WidgetType::RadioButton, ui.is_enabled(), on, name)
+        });
         x += w;
     }
     changed
@@ -457,9 +580,9 @@ pub fn sized_button(
         Tone::Primary | Tone::Strong => (p.accent, theme::on_accent(&p)),
         Tone::Quiet => (p.card_hi, p.text),
     };
-    let hover = ui
-        .ctx()
-        .animate_bool_with_time(resp.id.with("hover"), resp.hovered(), 0.1);
+    let hover =
+        ui.ctx()
+            .animate_bool_with_time(resp.id.with("hover"), resp.hovered(), theme::motion(0.1));
     let bg = match tone {
         Tone::Primary | Tone::Strong => mix(bg, Color32::BLACK, 0.16 * hover),
         Tone::Quiet => mix(bg, p.text, 0.07 * hover),
@@ -493,10 +616,9 @@ pub fn sized_button(
         font,
         fg,
     );
-    if resp.hovered() {
-        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
-    }
-    resp.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, label));
+    control(ui, &resp, theme::radius::CONTROL, || {
+        WidgetInfo::labeled(WidgetType::Button, ui.is_enabled(), named(ui, label))
+    });
     resp
 }
 
@@ -504,12 +626,45 @@ pub fn primary_button(ui: &mut Ui, glyph: Option<&str>, label: &str) -> Response
     button(ui, Tone::Primary, glyph, label)
 }
 
-pub fn strong_button(ui: &mut Ui, glyph: Option<&str>, label: &str) -> Response {
-    button(ui, Tone::Strong, glyph, label)
-}
-
 pub fn quiet_button(ui: &mut Ui, glyph: Option<&str>, label: &str) -> Response {
     button(ui, Tone::Quiet, glyph, label)
+}
+
+pub fn progress_bar(ui: &mut Ui, f: f32) {
+    let p = pal_ui(ui);
+    ui.horizontal(|ui| {
+        let w = (ui.available_width() - 70.0).max(80.0);
+        let (bar, resp) = ui.allocate_exact_size(vec2(w, 8.0), Sense::hover());
+        let percent = format!("{:.0}%", f * 100.0);
+        resp.widget_info(|| WidgetInfo::labeled(WidgetType::ProgressIndicator, true, &percent));
+        let round = Rounding::same(4.0);
+        ui.painter().rect_filled(bar, round, p.card_hi);
+        let done = Rect::from_min_size(bar.min, vec2(bar.width() * f.max(0.02), bar.height()));
+        ui.painter().rect_filled(done, round, p.accent);
+        ui.label(RichText::new(&percent).size(13.0).color(p.text_2));
+    });
+}
+
+/// Errors from deeper down start in lower case and lack a full stop.
+pub fn sentence(message: &str) -> String {
+    let mut chars = message.trim().chars();
+    let Some(first) = chars.next() else {
+        return String::new();
+    };
+    let mut out: String = first.to_uppercase().chain(chars).collect();
+    if !out.ends_with(['.', '!', '?', '\u{2026}']) {
+        out.push('.');
+    }
+    out
+}
+
+/// A button that stays on: filled with the accent while it is.
+pub fn choice_button(ui: &mut Ui, on: bool, label: &str) -> Response {
+    let tone = if on { Tone::Primary } else { Tone::Quiet };
+    let resp = button(ui, tone, None, label);
+    let (enabled, name) = (ui.is_enabled(), named(ui, label));
+    resp.widget_info(|| WidgetInfo::selected(WidgetType::Checkbox, enabled, on, &name));
+    resp
 }
 
 fn funky_hue(u: f32) -> Color32 {
@@ -524,21 +679,29 @@ pub fn funky_button(ui: &mut Ui, glyph: &str, label: &str, busy: bool) -> Respon
         .painter()
         .layout_no_wrap(text.to_string(), font, Color32::WHITE);
     let (rect, resp) = ui.allocate_exact_size(vec2(galley.size().x + 76.0, 42.0), Sense::click());
-    let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
+    control(ui, &resp, rect.height() / 2.0, || {
+        WidgetInfo::labeled(WidgetType::Button, ui.is_enabled(), text)
+    });
     if !ui.is_rect_visible(rect) {
         return resp;
     }
-    let t = ui.input(|i| i.time) as f32;
+    let still = theme::reduced_motion();
+    let t = if still {
+        0.0
+    } else {
+        ui.input(|i| i.time) as f32
+    };
     let hot = resp.hovered() || busy;
-    let lift = ui
-        .ctx()
-        .animate_bool_with_time(resp.id.with("funky-lift"), hot, 0.15);
-    let press = if resp.is_pointer_button_down_on() {
+    let lift =
+        ui.ctx()
+            .animate_bool_with_time(resp.id.with("funky-lift"), hot, theme::motion(0.15));
+    let press = if resp.is_pointer_button_down_on() && !still {
         0.97
     } else {
         1.0
     };
-    let r = Rect::from_center_size(rect.center(), rect.size() * (1.0 + 0.04 * lift) * press);
+    let grow = if still { 1.0 } else { 1.0 + 0.04 * lift };
+    let r = Rect::from_center_size(rect.center(), rect.size() * grow * press);
     let speed = if busy {
         1.6
     } else if hot {
@@ -623,6 +786,9 @@ pub fn funky_button(ui: &mut Ui, glyph: &str, label: &str, busy: bool) -> Respon
             Stroke::new(1.4_f32, col),
         );
     }
+    if still {
+        return resp;
+    }
     if hot {
         ui.ctx().request_repaint();
     } else {
@@ -641,9 +807,9 @@ pub fn icon_button(ui: &mut Ui, glyph: &str, fallback: &str, tip: &str, danger: 
         vec2(54.0, 28.0)
     };
     let (rect, resp) = ui.allocate_exact_size(size, Sense::click());
-    let hover = ui
-        .ctx()
-        .animate_bool_with_time(resp.id.with("hover"), resp.hovered(), 0.12);
+    let hover =
+        ui.ctx()
+            .animate_bool_with_time(resp.id.with("hover"), resp.hovered(), theme::motion(0.12));
     let bg = mix(
         p.card_hi,
         if p.dark {
@@ -673,9 +839,9 @@ pub fn icon_button(ui: &mut Ui, glyph: &str, fallback: &str, tip: &str, danger: 
             fg,
         );
     }
-    if resp.hovered() {
-        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
-    }
+    control(ui, &resp, theme::radius::CONTROL, || {
+        WidgetInfo::labeled(WidgetType::Button, ui.is_enabled(), named(ui, tip))
+    });
     resp.on_hover_text(tip)
 }
 
@@ -694,9 +860,9 @@ pub fn mini_icon_button(
         vec2(44.0, 24.0)
     };
     let (rect, resp) = ui.allocate_exact_size(size, Sense::click());
-    let hover = ui
-        .ctx()
-        .animate_bool_with_time(resp.id.with("hover"), resp.hovered(), 0.12);
+    let hover =
+        ui.ctx()
+            .animate_bool_with_time(resp.id.with("hover"), resp.hovered(), theme::motion(0.12));
     ui.painter().rect_filled(
         rect,
         Rounding::same(theme::radius::CONTROL - 2.0),
@@ -711,7 +877,9 @@ pub fn mini_icon_button(
         )
         .gamma_multiply(hover),
     );
-    let fg = if busy {
+    let fg = if busy && theme::reduced_motion() {
+        p.accent
+    } else if busy {
         let t = ui.input(|i| i.time) as f32;
         ui.ctx().request_repaint();
         mix(p.text_3, p.accent, 0.5 + 0.5 * (t * 6.0).sin())
@@ -735,9 +903,9 @@ pub fn mini_icon_button(
             fg,
         );
     }
-    if resp.hovered() {
-        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
-    }
+    control(ui, &resp, theme::radius::CONTROL, || {
+        WidgetInfo::labeled(WidgetType::Button, ui.is_enabled(), named(ui, tip))
+    });
     resp.on_hover_text(tip)
 }
 
@@ -782,11 +950,11 @@ pub fn hotkey_field(ui: &mut Ui, value: &mut String, id: &str) -> bool {
     let recording = ui.data(|d| d.get_temp::<bool>(rec_id)).unwrap_or(false);
     let mut changed = false;
     if recording {
-        let cancel = quiet_button(ui, None, "Cancel");
-        if cancel.clicked() {
+        if quiet_button(ui, None, "Cancel").clicked() {
             ui.data_mut(|d| d.insert_temp(rec_id, false));
         }
-        ui.label(RichText::new("Press the new shortcut…").color(p.orange));
+        let color = theme::readable(p.orange, p.text, &[p.bg, p.card]);
+        ui.label(RichText::new("Press the new shortcut…").color(color));
         if ui.ctx().input(|i| i.focused) {
             let armed_id = rec_id.with("armed");
             let armed = ui.data(|d| d.get_temp::<bool>(armed_id)).unwrap_or(false);
@@ -803,7 +971,10 @@ pub fn hotkey_field(ui: &mut Ui, value: &mut String, id: &str) -> bool {
         }
         ui.ctx().request_repaint();
     } else {
-        if quiet_button(ui, None, "Change").clicked() {
+        let change = quiet_button(ui, None, "Change");
+        if change.clicked() {
+            // Or Space and Enter, pressed as the new shortcut, would press Cancel too.
+            change.surrender_focus();
             ui.data_mut(|d| {
                 d.insert_temp(rec_id, true);
                 d.insert_temp(rec_id.with("armed"), false);
@@ -919,13 +1090,19 @@ mod keypoll {
 }
 
 pub fn notice(ui: &mut Ui, color: Color32, text: &str) {
+    let p = pal_ui(ui);
     egui::Frame::none()
-        .fill(color.linear_multiply(0.14))
+        .fill(color.gamma_multiply(0.14))
         .rounding(Rounding::same(10.0))
         .inner_margin(egui::Margin::symmetric(14.0, 10.0))
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
-            ui.label(RichText::new(text).color(color).size(13.5));
+            ui.horizontal_top(|ui| {
+                ui.spacing_mut().item_spacing.x = 8.0;
+                let (spot, _) = ui.allocate_exact_size(vec2(9.0, 17.0), Sense::hover());
+                ui.painter().circle_filled(spot.center(), 4.5, color);
+                ui.add(egui::Label::new(RichText::new(text).color(p.text).size(13.5)).wrap());
+            });
         });
 }
 
@@ -939,9 +1116,9 @@ pub fn nav_item(
     let p = pal_ui(ui);
     let w = ui.available_width();
     let (rect, resp) = ui.allocate_exact_size(vec2(w, 38.0), Sense::click());
-    let hover = ui
-        .ctx()
-        .animate_bool_with_time(resp.id.with("hover"), resp.hovered(), 0.1);
+    let hover =
+        ui.ctx()
+            .animate_bool_with_time(resp.id.with("hover"), resp.hovered(), theme::motion(0.1));
     let round = Rounding::same(theme::radius::CONTROL);
     let fill = if selected {
         p.accent
@@ -985,9 +1162,13 @@ pub fn nav_item(
             if selected { on } else { p.text_3 },
         );
     }
-    if resp.hovered() {
-        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
-    }
+    control(ui, &resp, theme::radius::CONTROL, || {
+        let name = match badge {
+            Some(b) => format!("{label}, {b}"),
+            None => label.to_string(),
+        };
+        WidgetInfo::selected(WidgetType::SelectableLabel, ui.is_enabled(), selected, name)
+    });
     resp
 }
 
@@ -1040,6 +1221,10 @@ pub fn bookmark_pill(ui: &mut Ui, name: &str, rgb: [u8; 3], filled: bool, small:
         (p.card_hi, p.text_2, color.linear_multiply(0.6))
     };
     ui.painter().rect_filled(rect, r, bg);
+    if filled && !small {
+        ui.painter()
+            .rect_stroke(rect.shrink(0.75), r, Stroke::new(1.5_f32, p.accent));
+    }
     ui.painter().circle_filled(
         pos2(rect.left() + pad.x + dot / 2.0, rect.center().y),
         dot / 2.0,
@@ -1053,9 +1238,9 @@ pub fn bookmark_pill(ui: &mut Ui, name: &str, rgb: [u8; 3], filled: bool, small:
         galley,
         fg,
     );
-    if resp.hovered() {
-        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
-    }
+    control(ui, &resp, r.nw, || {
+        WidgetInfo::selected(WidgetType::Checkbox, ui.is_enabled(), filled, name)
+    });
     resp
 }
 
@@ -1069,7 +1254,7 @@ pub fn swatches(ui: &mut Ui, colors: &[[u8; 3]], selected: Option<[u8; 3]>) -> O
         ui.painter().circle_filled(rect.center(), 8.5, col);
         if selected == Some(*c) {
             ui.painter()
-                .circle_stroke(rect.center(), 11.0, Stroke::new(2.0_f32, p.text));
+                .circle_stroke(rect.center(), 11.0, Stroke::new(2.0_f32, p.accent));
         } else if resp.hovered() {
             ui.painter()
                 .circle_stroke(rect.center(), 11.0, Stroke::new(1.5_f32, p.text_3));
@@ -1077,11 +1262,34 @@ pub fn swatches(ui: &mut Ui, colors: &[[u8; 3]], selected: Option<[u8; 3]>) -> O
         if resp.clicked() {
             picked = Some(i);
         }
-        if resp.hovered() {
-            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
-        }
+        control(ui, &resp, 10.0, || {
+            let (on, name) = (selected == Some(*c), named(ui, colour_name(*c)));
+            WidgetInfo::selected(WidgetType::RadioButton, ui.is_enabled(), on, name)
+        });
+        resp.on_hover_text(colour_name(*c));
     }
     picked
+}
+
+fn colour_name(rgb: [u8; 3]) -> &'static str {
+    let c = egui::ecolor::Hsva::from_srgb(rgb);
+    if c.v < 0.1 {
+        return "Black";
+    }
+    if c.s < 0.1 {
+        return "White";
+    }
+    match (c.h * 360.0) as u32 {
+        0..=14 => "Red",
+        15..=42 => "Orange",
+        43..=70 => "Yellow",
+        71..=165 => "Green",
+        166..=200 => "Light blue",
+        201..=250 => "Blue",
+        251..=300 => "Purple",
+        301..=352 => "Pink",
+        _ => "Red",
+    }
 }
 
 fn theme_preview(
@@ -1192,11 +1400,10 @@ pub fn theme_picker(
                 ),
                 if selected { p.text } else { p.text_2 },
             );
-            if resp
-                .on_hover_cursor(egui::CursorIcon::PointingHand)
-                .clicked()
-                && !selected
-            {
+            control(ui, &resp, 9.0, || {
+                WidgetInfo::selected(WidgetType::RadioButton, ui.is_enabled(), selected, t.name)
+            });
+            if resp.clicked() && !selected {
                 *current = t.id.to_string();
                 changed = true;
             }
@@ -1224,12 +1431,12 @@ pub fn accent_picker(ui: &mut Ui, current: &mut Option<String>) -> bool {
             ui.painter()
                 .circle_stroke(rect.center(), 13.0, Stroke::new(2.0_f32, p.accent));
         }
-        if resp
-            .on_hover_text("Theme default")
-            .on_hover_cursor(egui::CursorIcon::PointingHand)
-            .clicked()
-            && current.is_some()
-        {
+        let own = current.is_none();
+        control(ui, &resp, 13.0, || {
+            let name = named(ui, "Theme default");
+            WidgetInfo::selected(WidgetType::RadioButton, ui.is_enabled(), own, name)
+        });
+        if resp.on_hover_text("Theme default").clicked() && !own {
             *current = None;
             changed = true;
         }
@@ -1242,12 +1449,15 @@ pub fn accent_picker(ui: &mut Ui, current: &mut Option<String>) -> bool {
                 ui.painter()
                     .circle_stroke(rect.center(), 13.0, Stroke::new(2.0_f32, color));
             }
-            if resp
-                .on_hover_text(*name)
-                .on_hover_cursor(egui::CursorIcon::PointingHand)
-                .clicked()
-                && !chosen
-            {
+            control(ui, &resp, 13.0, || {
+                WidgetInfo::selected(
+                    WidgetType::RadioButton,
+                    ui.is_enabled(),
+                    chosen,
+                    named(ui, name),
+                )
+            });
+            if resp.on_hover_text(*name).clicked() && !chosen {
                 *current = Some((*hex).to_string());
                 changed = true;
             }
@@ -1276,6 +1486,22 @@ pub fn step_slider(ui: &mut Ui, value: &mut u32, max: u32, home: u32) -> Respons
                 *value = new;
                 resp.mark_changed();
             }
+        }
+    }
+    if resp.has_focus() {
+        let keys = egui::EventFilter {
+            horizontal_arrows: true,
+            ..Default::default()
+        };
+        ui.memory_mut(|m| m.set_focus_lock_filter(resp.id, keys));
+        let steps = ui.input(|i| {
+            i.num_presses(Key::ArrowRight) as i64 - i.num_presses(Key::ArrowLeft) as i64
+        });
+        let by = i64::from((max / 100).max(1));
+        let new = (i64::from(*value) + steps * by).clamp(0, i64::from(max)) as u32;
+        if steps != 0 && new != *value {
+            *value = new;
+            resp.mark_changed();
         }
     }
     if resp.double_clicked() && *value != home {
@@ -1308,7 +1534,14 @@ pub fn step_slider(ui: &mut Ui, value: &mut u32, max: u32, home: u32) -> Respons
         Color32::from_black_alpha(if p.dark { 70 } else { 36 }),
     );
     ui.painter().circle_filled(knob, knob_r, Color32::WHITE);
-    if resp.hovered() || resp.dragged() {
+    if !p.dark {
+        ui.painter()
+            .circle_stroke(knob, knob_r - 0.5, Stroke::new(1.0_f32, p.text_3));
+    }
+    control(ui, &resp, theme::radius::CONTROL, || {
+        WidgetInfo::slider(ui.is_enabled(), f64::from(*value), named(ui, ""))
+    });
+    if resp.dragged() {
         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
     }
     resp
@@ -1352,9 +1585,11 @@ pub fn monitor_picker(
             let (rect, resp) = ui.allocate_exact_size(vec2(tw, th + 44.0), Sense::click());
             let frame = Rect::from_min_size(rect.min, vec2(tw, th));
             let on = m.id == active;
-            let hover =
-                ui.ctx()
-                    .animate_bool_with_time(resp.id.with("hover"), resp.hovered(), 0.12);
+            let hover = ui.ctx().animate_bool_with_time(
+                resp.id.with("hover"),
+                resp.hovered(),
+                theme::motion(0.12),
+            );
             ui.painter()
                 .rect_filled(frame, Rounding::same(10.0), Color32::from_gray(14));
             let (mw, mh) = (m.width.max(1) as f32, m.height.max(1) as f32);
@@ -1443,11 +1678,11 @@ pub fn monitor_picker(
                 FontId::new(12.0, egui::FontFamily::Proportional),
                 p.text_2,
             );
-            if resp
-                .on_hover_cursor(egui::CursorIcon::PointingHand)
-                .clicked()
-                && !on
-            {
+            control(ui, &resp, 10.0, || {
+                let name = format!("Screen {}, {}", m.id, m.name);
+                WidgetInfo::selected(WidgetType::RadioButton, ui.is_enabled(), on, name)
+            });
+            if resp.clicked() && !on {
                 *selected = if m.primary {
                     String::new()
                 } else {
@@ -1591,9 +1826,9 @@ mod row_tests {
     const LONG: &str = "A very long explanation that goes on and on about what this setting does, much too long to fit beside the controls on the right of the row";
 
     fn draw(h: &mut Harness, on: &mut bool, width: f32) {
+        h.size.x = width;
         for _ in 0..3 {
             h.frame(Vec::new(), egui::Modifiers::NONE, &mut |ui| {
-                ui.set_max_width(width);
                 section(ui, None, |s| {
                     s.row("Label", Some(LONG), |ui| {
                         toggle(ui, on);
@@ -1616,7 +1851,7 @@ mod row_tests {
     fn a_long_hint_stops_before_the_controls() {
         let mut h = Harness::new();
         let mut on = false;
-        for width in [600.0, 700.0, 900.0] {
+        for width in [620.0, 700.0, 900.0] {
             draw(&mut h, &mut on, width);
             let remove = h.at("Remove", 0).expect("the button is drawn");
             let hint = hint_right(&h);
@@ -1626,6 +1861,28 @@ mod row_tests {
                 "hint ends at {hint} but the button starts at {}",
                 remove.left()
             );
+        }
+    }
+
+    #[test]
+    fn a_hint_gets_two_lines_and_its_row_grows_to_fit() {
+        let mut h = Harness::new();
+        let hint = "Clips are sorted into a folder for each game, named after the game, and the rest go in the main one";
+        for (width, lines) in [(900.0, 1), (620.0, 2)] {
+            h.size.x = width;
+            for _ in 0..3 {
+                h.frame(Vec::new(), egui::Modifiers::NONE, &mut |ui| {
+                    section(ui, None, |s| {
+                        s.row("Label", Some(hint), |ui| {
+                            quiet_button(ui, None, "Remove");
+                        });
+                        s.row("Next", None, |_| {});
+                    });
+                });
+            }
+            let hint = h.at(hint, 0).unwrap();
+            assert_eq!((hint.height() / 14.0).round() as i32, lines, "{hint:?}");
+            assert!(hint.bottom() + 6.0 < h.at("Next", 0).unwrap().top());
         }
     }
 
@@ -1725,5 +1982,125 @@ mod funky_tests {
         });
         assert!(h.has("Spinning\u{2026}"));
         assert!(!h.has("Clip roulette"));
+    }
+}
+
+#[cfg(test)]
+mod keyboard_tests {
+    use super::*;
+    use crate::testkit::Harness;
+    use egui::{epaint::Shape, Modifiers, RawInput};
+
+    fn ringed(h: &Harness, add: &mut dyn FnMut(&mut Ui)) -> Option<Rect> {
+        fn find(shape: &Shape) -> Option<Rect> {
+            match shape {
+                Shape::Rect(r) if r.stroke.color == Color32::from_rgb(0x6e, 0x9f, 0xff) => {
+                    Some(r.rect)
+                }
+                Shape::Vec(list) => list.iter().find_map(find),
+                _ => None,
+            }
+        }
+        let out = h.ctx.run(
+            RawInput {
+                screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, h.size)),
+                time: Some(h.time + 0.05),
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| add(ui));
+                focus_ring(ctx);
+            },
+        );
+        out.shapes.iter().find_map(|s| find(&s.shape))
+    }
+
+    #[test]
+    fn the_ring_is_for_the_keyboard_and_keys_work_what_it_is_on() {
+        let mut h = Harness::new();
+        let (mut on, mut pressed) = (false, 0);
+        let mut draw = |ui: &mut Ui| {
+            if quiet_button(ui, None, "Go").clicked() {
+                pressed += 1;
+            }
+            toggle(ui, &mut on);
+        };
+        h.frame(Vec::new(), Modifiers::NONE, &mut draw);
+        assert_eq!(ringed(&h, &mut draw), None);
+        h.key(Key::Tab, Modifiers::NONE, &mut draw);
+        let ring = ringed(&h, &mut draw).expect("Tab shows the ring");
+        assert!(ring.contains_rect(h.at("Go", 0).unwrap()));
+        h.key(Key::Enter, Modifiers::NONE, &mut draw);
+        h.key(Key::Tab, Modifiers::NONE, &mut draw);
+        assert_ne!(ringed(&h, &mut draw), Some(ring), "Tab moves the ring on");
+        h.key(Key::Space, Modifiers::NONE, &mut draw);
+        h.click_text("Go", &mut draw);
+        assert_eq!(ringed(&h, &mut draw), None, "a click hides it");
+        assert!(on);
+        assert_eq!(pressed, 2);
+    }
+
+    #[test]
+    fn arrow_keys_move_a_slider() {
+        let mut h = Harness::new();
+        let mut value = 40;
+        let mut draw = |ui: &mut Ui| {
+            step_slider(ui, &mut value, 200, 100);
+        };
+        h.frame(Vec::new(), Modifiers::NONE, &mut draw);
+        h.key(Key::Tab, Modifiers::NONE, &mut draw);
+        h.frame(Vec::new(), Modifiers::NONE, &mut draw);
+        for key in [Key::ArrowRight, Key::ArrowRight, Key::ArrowLeft] {
+            h.key(key, Modifiers::NONE, &mut draw);
+        }
+        assert_eq!(value, 42);
+    }
+
+    #[test]
+    fn screen_readers_hear_which_setting_a_control_belongs_to() {
+        let h = Harness::new();
+        h.ctx.enable_accesskit();
+        let mut on = true;
+        let mut mode = 1;
+        let out = h.ctx.run(RawInput::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                section(ui, None, |s| {
+                    s.row("Start with Windows", None, |ui| {
+                        toggle(ui, &mut on);
+                    });
+                    s.row("Quality", None, |ui| {
+                        segmented(ui, &mut mode, &[(1, "High"), (2, "Low")]);
+                    });
+                });
+                swatches(ui, &[[0xff, 0, 0]], Some([0xff, 0, 0]));
+            });
+        });
+        let said: Vec<String> = out
+            .platform_output
+            .accesskit_update
+            .expect("a tree for the screen reader")
+            .nodes
+            .iter()
+            .filter_map(|(_, n)| n.name().map(str::to_string))
+            .collect();
+        for name in ["Start with Windows", "Quality, High", "Quality, Low", "Red"] {
+            assert!(said.iter().any(|s| s == name), "{name} is not in {said:?}");
+        }
+    }
+
+    #[test]
+    fn reduced_motion_lands_at_once_and_the_rainbow_stands_still() {
+        theme::REDUCED.set(true);
+        let mut h = Harness::new();
+        let mut on = false;
+        let mut draw = |ui: &mut Ui| {
+            funky_button(ui, "x", "Clip roulette", false);
+            toggle(ui, &mut on);
+        };
+        h.frame(Vec::new(), Modifiers::NONE, &mut draw);
+        assert!(!h.ctx.has_requested_repaint());
+        theme::REDUCED.set(false);
+        h.frame(Vec::new(), Modifiers::NONE, &mut draw);
+        assert!(h.ctx.has_requested_repaint());
     }
 }

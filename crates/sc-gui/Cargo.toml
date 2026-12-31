@@ -17,7 +17,7 @@ serde.workspace = true
 serde_json.workspace = true
 interprocess.workspace = true
 crossbeam-channel.workspace = true
-eframe = { version = "0.29", default-features = false, features = ["glow", "default_fonts"] }
+eframe = { version = "0.29", default-features = false, features = ["glow", "default_fonts", "accesskit"] }
 egui = "0.29"
 time = { version = "0.3.55", features = ["local-offset", "formatting"] }
 png = "0.18.1"

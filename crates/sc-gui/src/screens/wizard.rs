@@ -1,7 +1,9 @@
 use crate::app::{ScApp, Screen, ToastKind};
+use crate::daemon::Link;
 use crate::theme::{self, pal_ui};
 use crate::{config_io, widgets};
 use egui::{vec2, Align, Color32, FontId, Layout, RichText, Sense, Ui};
+use sc_core::capture::CaptureState;
 
 const STEPS: usize = 5;
 
@@ -114,7 +116,7 @@ fn progress(ui: &mut Ui, step: usize) {
 
 fn dot(p: &theme::Palette, i: usize, step: usize) -> (f32, Color32) {
     let color = if i == step {
-        p.text
+        p.accent
     } else if i < step {
         theme::mix(p.bg, p.text, 0.5)
     } else {
@@ -178,14 +180,14 @@ fn look(app: &mut ScApp, ui: &mut Ui) {
     heading(
         ui,
         "Choose a look",
-        "Pick the colors you like. SimpleClip is the default. You can change this any time in Settings.",
+        "Pick the colours you like. SimpleClip is the default. You can change this any time in Settings.",
     );
     let accent = app.cfg.general.accent.clone();
     widgets::theme_picker(ui, &mut app.cfg.general.theme, true, accent.as_deref());
     ui.add_space(16.0);
     ui.horizontal(|ui| {
         ui.label(
-            RichText::new("Accent color")
+            RichText::new("Accent colour")
                 .font(FontId::new(14.0, theme::semibold()))
                 .color(p.text),
         );
@@ -266,13 +268,24 @@ fn shortcut(app: &mut ScApp, ui: &mut Ui) {
     );
 }
 
+fn state_line(link: &Link) -> &'static str {
+    match link {
+        Link::Connected(s) if s.waiting => {
+            "SimpleClip starts recording by itself when you open a game."
+        }
+        Link::Connected(s) if s.state == CaptureState::Active => {
+            "SimpleClip is recording in the background."
+        }
+        Link::Connected(s) if s.state == CaptureState::Paused => {
+            "Recording is paused. Press Resume on Home when you want it back."
+        }
+        _ => "Recording hasn\u{2019}t started yet. Home shows when it does.",
+    }
+}
+
 fn ready(app: &mut ScApp, ui: &mut Ui) {
     let p = pal_ui(ui);
-    heading(
-        ui,
-        "You’re all set",
-        "SimpleClip is recording in the background.",
-    );
+    heading(ui, "You’re all set", state_line(&app.link));
     widgets::section(ui, None, |s| {
         s.row("Save a clip", None, |ui| {
             ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
@@ -281,7 +294,7 @@ fn ready(app: &mut ScApp, ui: &mut Ui) {
         });
         s.row(
             "Open at login",
-            Some("Keeps the buffer ready after a restart"),
+            Some("So it is ready after a restart"),
             |ui| {
                 widgets::toggle(ui, &mut app.cfg.general.autostart);
             },
@@ -289,9 +302,12 @@ fn ready(app: &mut ScApp, ui: &mut Ui) {
     });
     ui.add_space(8.0);
     ui.label(
-        RichText::new("It lives in the system tray. Clips are saved to your Videos folder.")
-            .size(13.0)
-            .color(p.text_2),
+        RichText::new(format!(
+            "It lives in the system tray. Clips are saved to {}.",
+            app.cfg.save.resolve_dir().display()
+        ))
+        .size(13.0)
+        .color(p.text_2),
     );
 }
 
@@ -300,6 +316,9 @@ fn buttons(app: &mut ScApp, ui: &mut Ui) {
         ui.spacing_mut().item_spacing.x = 10.0;
         if app.wizard.step > 0 && widgets::quiet_button(ui, None, "Back").clicked() {
             app.wizard.step -= 1;
+        }
+        if app.cfg.general.setup_complete && widgets::quiet_button(ui, None, "Close").clicked() {
+            app.goto(Screen::Settings);
         }
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
             let last = app.wizard.step == STEPS - 1;
@@ -322,7 +341,7 @@ fn finish(app: &mut ScApp) {
             app.screen = Screen::Dashboard;
             app.toast("You’re all set", ToastKind::Ok);
         }
-        Err(e) => app.toast(format!("Couldn’t save settings: {e}"), ToastKind::Error),
+        Err(e) => app.toast(super::settings::not_saved(&e), ToastKind::Error),
     }
 }
 
@@ -386,6 +405,33 @@ mod frame_tests {
         assert!(h.has("Line 1"));
         assert!(!h.has("Line 59"));
         assert!(h.at("Continue", 0).unwrap().bottom() <= 600.0);
+    }
+
+    #[test]
+    fn the_last_page_only_claims_to_record_when_it_does() {
+        let link = |state, waiting| {
+            Link::Connected(sc_core::ipc::StatusReport {
+                state,
+                recording: false,
+                buffer_secs: 30,
+                buffer_fill: 0.0,
+                monitor: None,
+                encoder: None,
+                drift_ms: 0.0,
+                daemon_version: String::new(),
+                waiting,
+            })
+        };
+        let recording = "is recording";
+        assert!(state_line(&link(CaptureState::Active, false)).contains(recording));
+        for other in [
+            link(CaptureState::Active, true),
+            link(CaptureState::Paused, false),
+            link(CaptureState::Stopped, false),
+            Link::Disconnected,
+        ] {
+            assert!(!state_line(&other).contains(recording));
+        }
     }
 
     #[test]
