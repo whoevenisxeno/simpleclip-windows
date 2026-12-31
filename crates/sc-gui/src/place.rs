@@ -133,33 +133,9 @@ pub fn due(checked: Option<Instant>, now: Instant) -> bool {
     checked.is_none_or(|t| now.saturating_duration_since(t) >= CHECK_EVERY)
 }
 
-pub fn changed(seen: Option<SystemTime>, now: Option<SystemTime>) -> bool {
-    seen != now
-}
-
+/// A picture as large as a screen can be. Anything larger is not used.
 pub fn decode(bytes: &[u8]) -> Option<ColorImage> {
-    let mut dec = png::Decoder::new(std::io::Cursor::new(bytes));
-    dec.set_transformations(png::Transformations::normalize_to_color8());
-    let mut reader = dec.read_info().ok()?;
-    let (w, h) = (reader.info().width as usize, reader.info().height as usize);
-    if w == 0 || h == 0 || w > 4096 || h > 4096 {
-        return None;
-    }
-    let mut buf = vec![0; reader.output_buffer_size()?];
-    reader.next_frame(&mut buf).ok()?;
-    let (kind, _) = reader.output_color_type();
-    let n = kind.samples();
-    let mut rgba = Vec::with_capacity(w * h * 4);
-    for px in buf.chunks_exact(n).take(w * h) {
-        match px {
-            [g] => rgba.extend_from_slice(&[*g, *g, *g, 255]),
-            [g, a] => rgba.extend_from_slice(&[*g, *g, *g, *a]),
-            [r, g, b] => rgba.extend_from_slice(&[*r, *g, *b, 255]),
-            [r, g, b, a] => rgba.extend_from_slice(&[*r, *g, *b, *a]),
-            _ => return None,
-        }
-    }
-    (rgba.len() == w * h * 4).then(|| ColorImage::from_rgba_unmultiplied([w, h], &rgba))
+    crate::thumbs::decode_png(bytes, usize::MAX).filter(|i| i.size.iter().all(|n| *n <= 4096))
 }
 
 #[derive(Clone, Default)]
@@ -194,7 +170,7 @@ pub fn texture(ctx: &egui::Context, pic: &Picture) -> Option<TextureHandle> {
                 if stamp.is_none() {
                     s.stamp = None;
                     s.tex = None;
-                } else if changed(s.stamp, stamp) {
+                } else if s.stamp != stamp {
                     if let Some(img) = std::fs::read(path).ok().and_then(|b| decode(&b)) {
                         match &mut s.tex {
                             Some(t) => t.set(img, smooth()),
@@ -205,7 +181,9 @@ pub fn texture(ctx: &egui::Context, pic: &Picture) -> Option<TextureHandle> {
                 }
                 ctx.data_mut(|d| d.insert_temp(id, s.clone()));
             }
-            ctx.request_repaint_after(CHECK_EVERY);
+            if ctx.input(|i| i.focused) {
+                ctx.request_repaint_after(CHECK_EVERY);
+            }
             s.tex
         }
     }
@@ -732,18 +710,11 @@ mod tests {
     }
 
     #[test]
-    fn the_file_is_read_again_only_when_it_changes() {
+    fn the_file_is_looked_at_twice_a_second() {
         let t = Instant::now();
         assert!(due(None, t));
         assert!(!due(Some(t), t + Duration::from_millis(200)));
         assert!(due(Some(t), t + CHECK_EVERY));
-        let a = SystemTime::UNIX_EPOCH + Duration::from_secs(10);
-        let b = a + Duration::from_millis(1);
-        assert!(!changed(Some(a), Some(a)));
-        assert!(changed(Some(a), Some(b)));
-        assert!(changed(None, Some(a)));
-        assert!(changed(Some(a), None));
-        assert!(!changed(None, None));
     }
 
     #[test]

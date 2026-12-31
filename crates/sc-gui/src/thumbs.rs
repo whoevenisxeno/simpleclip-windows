@@ -8,6 +8,7 @@ pub const WIDTH: u32 = 480;
 const MAX_TEXTURES: usize = 36;
 const MAX_IN_FLIGHT: usize = 3;
 const MAX_TRIES: u8 = 6;
+const NOW_AND_THEN: Duration = Duration::from_secs(300);
 
 enum State {
     Loading,
@@ -15,7 +16,8 @@ enum State {
     Failed { at: Instant, tries: u8 },
 }
 
-type Done = (PathBuf, Option<egui::ColorImage>);
+/// The picture, or whether it is worth trying again.
+type Done = (PathBuf, Result<egui::ColorImage, bool>);
 
 pub struct Thumbs {
     map: HashMap<PathBuf, State>,
@@ -57,9 +59,12 @@ impl Thumbs {
         }
         while let Ok((path, img)) = self.rx.try_recv() {
             self.in_flight = self.in_flight.saturating_sub(1);
-            let tries = self.tries.get(&path).copied().unwrap_or(0) + 1;
+            // Forgotten while it was loading: the picture may be of what it was before.
+            if !matches!(self.map.get(&path), Some(State::Loading)) {
+                continue;
+            }
             let state = match img {
-                Some(img) => {
+                Ok(img) => {
                     self.tries.remove(&path);
                     State::Ready(self.ctx.load_texture(
                         path.display().to_string(),
@@ -67,7 +72,11 @@ impl Thumbs {
                         egui::TextureOptions::LINEAR,
                     ))
                 }
-                None => {
+                Err(again) => {
+                    let tries = match again {
+                        true => self.tries.get(&path).copied().unwrap_or(0) + 1,
+                        false => MAX_TRIES,
+                    };
                     self.tries.insert(path.clone(), tries);
                     State::Failed {
                         at: Instant::now(),
@@ -88,33 +97,30 @@ impl Thumbs {
             None => true,
             Some(State::Loading) | Some(State::Ready(_)) => false,
             Some(State::Failed { at, tries }) => {
-                let wait = if *tries >= MAX_TRIES {
-                    Duration::from_secs(20)
+                let gave_up = *tries >= MAX_TRIES;
+                let wait = if gave_up {
+                    NOW_AND_THEN
                 } else {
                     backoff(*tries)
                 };
-                if at.elapsed() >= wait {
-                    true
-                } else {
-                    self.ctx
-                        .request_repaint_after(wait.saturating_sub(at.elapsed()));
-                    false
+                let left = wait.saturating_sub(at.elapsed());
+                // One that never worked is not worth waking the window for.
+                if !left.is_zero() && !gave_up {
+                    self.ctx.request_repaint_after(left);
                 }
+                left.is_zero()
             }
         };
-        if start {
-            if self.in_flight >= MAX_IN_FLIGHT {
-                self.ctx.request_repaint_after(Duration::from_millis(120));
-            } else {
-                self.in_flight += 1;
-                self.map.insert(path.to_path_buf(), State::Loading);
-                let (tx, ctx, p) = (self.tx.clone(), self.ctx.clone(), path.to_path_buf());
-                std::thread::spawn(move || {
-                    let img = std::panic::catch_unwind(|| load(&p, is_image)).unwrap_or(None);
-                    let _ = tx.send((p, img));
-                    ctx.request_repaint();
-                });
-            }
+        // Each one that finishes wakes the window, which then starts the next.
+        if start && self.in_flight < MAX_IN_FLIGHT {
+            self.in_flight += 1;
+            self.map.insert(path.to_path_buf(), State::Loading);
+            let (tx, ctx, p) = (self.tx.clone(), self.ctx.clone(), path.to_path_buf());
+            std::thread::spawn(move || {
+                let img = std::panic::catch_unwind(|| load(&p, is_image)).unwrap_or(None);
+                let _ = tx.send((p.clone(), img.ok_or_else(|| p.exists())));
+                ctx.request_repaint();
+            });
         }
         match self.map.get(path) {
             Some(State::Ready(t)) => Some(t),
@@ -122,12 +128,16 @@ impl Thumbs {
         }
     }
 
+    /// Whether a picture on screen right now is still to come.
     pub fn pending(&self) -> bool {
-        self.map.values().any(|s| match s {
-            State::Loading => true,
-            State::Failed { tries, .. } => *tries < MAX_TRIES,
-            State::Ready(_) => false,
-        })
+        self.map
+            .iter()
+            .filter(|(p, _)| self.used.get(*p) == Some(&self.frame))
+            .any(|(_, s)| match s {
+                State::Loading => true,
+                State::Failed { tries, .. } => *tries < MAX_TRIES,
+                State::Ready(_) => false,
+            })
     }
 
     pub fn stats(&self) -> (usize, usize, usize) {
@@ -186,14 +196,17 @@ impl Thumbs {
 
 fn load(path: &Path, is_image: bool) -> Option<egui::ColorImage> {
     if is_image {
-        return decode_png(path);
+        return read_png(path);
     }
     for attempt in 0..3 {
+        if !path.exists() {
+            return None;
+        }
         if let Ok(Response::Thumbnail { path }) = daemon::request(Request::Thumbnail {
             path: path.to_path_buf(),
             width: WIDTH,
         }) {
-            if let Some(img) = decode_png(&path) {
+            if let Some(img) = read_png(&path) {
                 return Some(img);
             }
         }
@@ -204,33 +217,32 @@ fn load(path: &Path, is_image: bool) -> Option<egui::ColorImage> {
     None
 }
 
-pub fn decode_png(path: &Path) -> Option<egui::ColorImage> {
-    decode_png_bytes(&std::fs::read(path).ok()?)
+fn read_png(path: &Path) -> Option<egui::ColorImage> {
+    decode_png(&std::fs::read(path).ok()?, WIDTH as usize)
 }
 
-pub fn decode_png_bytes(bytes: &[u8]) -> Option<egui::ColorImage> {
-    let mut reader = png::Decoder::new(std::io::Cursor::new(bytes))
-        .read_info()
-        .ok()?;
+/// Any kind of PNG, made smaller in whole steps while it is wider than `width`.
+pub fn decode_png(bytes: &[u8], width: usize) -> Option<egui::ColorImage> {
+    let mut decoder = png::Decoder::new(std::io::Cursor::new(bytes));
+    decoder.set_transformations(png::Transformations::normalize_to_color8());
+    let mut reader = decoder.read_info().ok()?;
     let mut buf = vec![0; reader.output_buffer_size()?];
     let info = reader.next_frame(&mut buf).ok()?;
     let (w, h) = (info.width as usize, info.height as usize);
-    let channels = match info.color_type {
-        png::ColorType::Rgb => 3,
-        png::ColorType::Rgba => 4,
-        _ => return None,
-    };
-    if info.bit_depth != png::BitDepth::Eight {
-        return None;
-    }
-    let step = (w / WIDTH as usize).max(1);
-    let (tw, th) = (w / step, h / step);
+    let step = (w / width).max(1);
+    let (tw, th) = ((w / step).max(1), (h / step).max(1));
+    let samples = info.color_type.samples();
     let mut rgba = Vec::with_capacity(tw * th * 4);
     for y in 0..th {
         for x in 0..tw {
-            let i = ((y * step) * w + x * step) * channels;
-            rgba.extend_from_slice(&buf[i..i + 3]);
-            rgba.push(if channels == 4 { buf[i + 3] } else { 255 });
+            let i = ((y * step) * w + x * step) * samples;
+            rgba.extend(match buf[i..i + samples] {
+                [g] => [g, g, g, 255],
+                [g, a] => [g, g, g, a],
+                [r, g, b] => [r, g, b, 255],
+                [r, g, b, a] => [r, g, b, a],
+                _ => return None,
+            });
         }
     }
     Some(egui::ColorImage::from_rgba_unmultiplied([tw, th], &rgba))
@@ -245,5 +257,87 @@ mod tests {
         assert!(backoff(1) < backoff(2));
         assert!(backoff(5) <= Duration::from_secs(20));
         assert_eq!(backoff(6), backoff(5));
+    }
+
+    fn png_of(kind: png::ColorType, w: u32, h: u32) -> Vec<u8> {
+        let mut bytes = Vec::new();
+        let mut enc = png::Encoder::new(&mut bytes, w, h);
+        enc.set_color(kind);
+        enc.set_depth(png::BitDepth::Eight);
+        if kind == png::ColorType::Indexed {
+            enc.set_palette(vec![10u8, 20, 30]);
+        }
+        let data = vec![0u8; w as usize * h as usize * kind.samples()];
+        enc.write_header().unwrap().write_image_data(&data).unwrap();
+        bytes
+    }
+
+    #[test]
+    fn every_kind_of_png_has_a_preview() {
+        use png::ColorType::*;
+        for kind in [Rgb, Rgba, Grayscale, GrayscaleAlpha, Indexed] {
+            let img = decode_png(&png_of(kind, 1000, 10), 480).unwrap();
+            assert_eq!(img.size, [500, 5], "{kind:?}");
+        }
+        assert_eq!(decode_png(&png_of(Rgb, 5000, 1), 480).unwrap().size[1], 1);
+    }
+
+    fn settle(t: &mut Thumbs) {
+        for _ in 0..200 {
+            t.poll();
+            if t.in_flight == 0 {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        panic!("still loading");
+    }
+
+    #[test]
+    fn a_file_that_is_gone_is_not_waited_for() {
+        let mut t = Thumbs::new(egui::Context::default());
+        let gone = Path::new("no-such-clip.mp4");
+        t.get(gone, false);
+        assert!(t.pending());
+        settle(&mut t);
+        assert!(t.gave_up(gone) && !t.pending());
+        let ctx = t.ctx.clone();
+        let mut next = Duration::ZERO;
+        for _ in 0..4 {
+            let out = ctx.run(Default::default(), |_| {
+                t.get(gone, false);
+            });
+            next = out.viewport_output[&egui::ViewportId::ROOT].repaint_delay;
+        }
+        assert!(next > Duration::from_secs(60), "{next:?}");
+    }
+
+    #[test]
+    fn only_pictures_on_screen_are_waited_for() {
+        let mut t = Thumbs::new(egui::Context::default());
+        let bad = std::env::temp_dir().join(format!("sc-thumb-{}.png", std::process::id()));
+        std::fs::write(&bad, b"not a picture").unwrap();
+        t.get(&bad, true);
+        settle(&mut t);
+        t.get(&bad, true);
+        assert!(t.pending());
+        t.poll();
+        assert!(!t.pending());
+        std::fs::remove_file(bad).unwrap();
+    }
+
+    #[test]
+    fn a_picture_forgotten_while_loading_stays_forgotten() {
+        let mut t = Thumbs::new(egui::Context::default());
+        let shot = std::env::temp_dir().join(format!("sc-forget-{}.png", std::process::id()));
+        std::fs::write(&shot, png_of(png::ColorType::Rgb, 4, 4)).unwrap();
+        t.get(&shot, true);
+        t.forget(&shot);
+        settle(&mut t);
+        assert_eq!(t.stats(), (0, 0, 0));
+        t.get(&shot, true);
+        settle(&mut t);
+        assert_eq!(t.stats(), (1, 0, 0));
+        std::fs::remove_file(shot).unwrap();
     }
 }
