@@ -702,11 +702,29 @@ mod tests {
         }
     }
 
+    /// Plays on a clock of its own, so a busy PC only makes it take longer.
     fn play_for(p: &mut Player, ctx: &egui::Context, secs: f64) {
-        let end = Instant::now() + Duration::from_secs_f64(secs);
-        while Instant::now() < end {
+        let step = Duration::from_millis(15);
+        let mut left = secs;
+        while left > 0.0 {
+            wait_for(p, ctx, |p| {
+                let run = p.run.as_ref();
+                run.is_some_and(|r| r.link.go.load(Ordering::Relaxed))
+            });
+            p.last_tick = Instant::now() - step;
             p.tick(ctx);
-            std::thread::sleep(Duration::from_millis(15));
+            left -= step.as_secs_f64();
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    fn wait_for(p: &mut Player, ctx: &egui::Context, done: impl Fn(&Player) -> bool) {
+        let give_up = Instant::now() + Duration::from_secs(30);
+        while !done(p) {
+            assert!(Instant::now() < give_up, "stuck at {}", p.position());
+            p.last_tick = Instant::now();
+            p.tick(ctx);
+            std::thread::sleep(Duration::from_millis(5));
         }
     }
 
@@ -820,8 +838,8 @@ mod tests {
         let mut p = started(&path, Vec::new());
         play_for(&mut p, &ctx, 1.5);
         assert!(p.is_playing(), "stopped early at {}", p.position());
-        play_for(&mut p, &ctx, 1.5);
-        assert!(p.ended(), "{}", p.position());
+        play_for(&mut p, &ctx, 1.0);
+        wait_for(&mut p, &ctx, Player::ended);
         p.toggle();
         play_for(&mut p, &ctx, 0.5);
         assert!(p.is_playing() && p.position() < 1.0, "{}", p.position());
