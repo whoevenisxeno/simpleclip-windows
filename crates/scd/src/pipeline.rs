@@ -810,7 +810,7 @@ impl Pipeline {
 mod tests {
     use super::*;
     use sc_core::time::Timestamp;
-    use sc_ffmpeg::{first_pts, frame_at, spawn_audio};
+    use sc_ffmpeg::{frame_at, spawn_audio};
 
     #[test]
     fn everything_held_stays_within_the_memory_limit() {
@@ -1055,14 +1055,12 @@ mod tests {
     }
 
     fn sound_event(path: &Path) -> f64 {
-        let (_, audio_start) = first_pts(path).unwrap();
-        let lead = audio_start.unwrap_or(0.0);
         let stop = Arc::new(AtomicBool::new(false));
         let rx = spawn_audio(path, 0.0, 0, stop);
         let mut at = 0usize;
         for chunk in rx.iter() {
             if let Some(i) = chunk.iter().position(|v| v.abs() > 0.1) {
-                return lead + (at + i) as f64 / 2.0 / 48_000.0;
+                return (at + i) as f64 / 2.0 / 48_000.0;
             }
             at += chunk.len();
         }

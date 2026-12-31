@@ -181,21 +181,18 @@ pub fn audio_peaks(path: &Path, tracks: usize) -> Vec<f32> {
 
 pub(crate) fn decode_audio_mix(path: &Path, tracks: usize) -> Vec<f32> {
     let stop = Arc::new(AtomicBool::new(false));
-    let streams: Vec<Vec<f32>> = (0..tracks)
-        .map(|n| {
-            let rx = crate::spawn_audio(path, 0.0, n, stop.clone());
-            let mut all = Vec::new();
-            for chunk in rx.iter() {
-                all.extend_from_slice(&chunk);
+    let mut mix: Vec<f32> = Vec::new();
+    for n in 0..tracks {
+        let mut at = 0;
+        for chunk in crate::spawn_audio(path, 0.0, n, stop.clone()) {
+            let end = at + chunk.len();
+            if mix.len() < end {
+                mix.resize(end, 0.0);
             }
-            all
-        })
-        .collect();
-    let len = streams.iter().map(Vec::len).max().unwrap_or(0);
-    let mut mix = vec![0.0f32; len];
-    for s in &streams {
-        for (m, v) in mix.iter_mut().zip(s) {
-            *m += *v;
+            for (m, v) in mix[at..end].iter_mut().zip(&chunk) {
+                *m += *v;
+            }
+            at = end;
         }
     }
     for m in &mut mix {
@@ -204,17 +201,18 @@ pub(crate) fn decode_audio_mix(path: &Path, tracks: usize) -> Vec<f32> {
     mix
 }
 
-struct Pass {
+struct Pass<'a> {
     enc: Encoder,
     mux: Mp4Muxer,
     aac: Option<AacEncoder>,
-    audio: Vec<f32>,
+    audio: &'a [f32],
     audio_pos: usize,
     first: Option<f64>,
     last_ns: i64,
+    frame_ns: i64,
 }
 
-impl Pass {
+impl Pass<'_> {
     fn video_frame(&mut self, (pts, nv12): (f64, Vec<u8>)) -> Result<()> {
         let first = *self.first.get_or_insert(pts);
         let ns = (((pts - first).max(0.0)) * 1e9) as i64;
@@ -254,8 +252,16 @@ impl Pass {
 
     fn finish(mut self) -> Result<()> {
         self.feed_audio(f64::MAX)?;
-        for p in self.enc.flush()? {
+        // Players skip a last frame that is shown for no time after a long wait.
+        let sound = (self.audio.len() / 2) as i64 * 1_000_000_000 / i64::from(AUDIO_RATE);
+        let end = sound.max(self.last_ns + self.frame_ns);
+        let mut rest = self.enc.flush()?;
+        let last = rest.pop();
+        for p in rest {
             self.mux.write(&p)?;
+        }
+        if let Some(p) = last {
+            self.mux.write_final(&p, end)?;
         }
         if let Some(aac) = self.aac.as_mut() {
             for p in aac.flush()? {
@@ -416,10 +422,11 @@ fn encode_once(
         enc,
         mux,
         aac,
-        audio: audio.to_vec(),
+        audio,
         audio_pos: 0,
         first: None,
         last_ns: -1,
+        frame_ns: 1_000_000_000 / i64::from(fps.max(1)),
     };
     std::thread::scope(|scope| {
         let (send, frames) = sync_channel(FRAMES_AHEAD);
@@ -733,5 +740,23 @@ mod tests {
         .unwrap_err();
         assert!(err.to_string().contains("between"));
         assert!(!dst.exists());
+    }
+
+    #[test]
+    fn a_change_at_the_end_of_a_still_clip_survives() {
+        let dir = std::env::temp_dir().join(format!("sc-still-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (src, dst) = (dir.join("a.mp4"), dir.join("b.mp4"));
+        if !crate::sample::make_still_clip(&src) {
+            return;
+        }
+        let opts = CompressOptions {
+            max_height: Some(160),
+            ..Default::default()
+        };
+        compress(&src, &dst, &opts).unwrap();
+        let end = crate::sample::brightness(&dst, 1.5);
+        assert!(end > 180.0, "{end}");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
