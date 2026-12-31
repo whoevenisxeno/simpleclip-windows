@@ -21,6 +21,9 @@ use std::time::{Duration, Instant};
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 const CONNECTED_FOR: u64 = 15;
 const PORT_RETRY: Duration = Duration::from_secs(3);
+/// Going through every process takes some 10 ms, and a game needs longer than
+/// this to start.
+const LOOK_FOR_GAMES: Duration = Duration::from_secs(10);
 
 #[derive(Default)]
 struct Shared {
@@ -172,7 +175,8 @@ fn spawn_league(tx: mpsc::Sender<Event>, shared: Arc<Shared>) {
                 std::thread::sleep(Duration::from_secs(3));
                 continue;
             }
-            let playing = proc::running(league::PROCESS);
+            let playing =
+                shared.league_in_game.load(Ordering::Relaxed) || proc::running(league::PROCESS);
             match playing.then(|| league::poll(&mut me)).flatten() {
                 Some(events) => {
                     shared.league_in_game.store(true, Ordering::Relaxed);
@@ -186,8 +190,10 @@ fn spawn_league(tx: mpsc::Sender<Event>, shared: Arc<Shared>) {
                     if !playing {
                         me.clear();
                         tracker.reset();
+                        std::thread::sleep(LOOK_FOR_GAMES);
+                    } else {
+                        std::thread::sleep(Duration::from_secs(5));
                     }
-                    std::thread::sleep(Duration::from_secs(5));
                 }
             }
         }
@@ -214,7 +220,7 @@ fn spawn_r6(tx: mpsc::Sender<Event>, shared: Arc<Shared>) {
                 std::thread::sleep(Duration::from_secs(3));
                 continue;
             }
-            if checked.elapsed() > Duration::from_secs(3) {
+            if checked.elapsed() > LOOK_FOR_GAMES {
                 checked = Instant::now();
                 shared
                     .r6_running
