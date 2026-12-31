@@ -1,5 +1,5 @@
 use crate::encode::EncodedPacket;
-use crate::time::Timestamp;
+use crate::time::{Timestamp, LONG_GAP_NS};
 use std::collections::VecDeque;
 
 pub struct PacketRing {
@@ -68,6 +68,12 @@ impl PacketRing {
 
 impl PacketRing {
     pub fn push(&mut self, packet: EncodedPacket) {
+        // Joined to what came before a long gap, the last picture from then
+        // would stand still for all of it.
+        let gap = self.latest().map_or(0, |last| packet.timestamp - last);
+        if self.window_ns.is_some() && packet.keyframe && gap > LONG_GAP_NS {
+            self.clear();
+        }
         // Video can only be played from a keyframe, so one has to lead.
         if self.window_ns.is_some() && self.packets.is_empty() && !packet.keyframe {
             return;
@@ -149,7 +155,7 @@ mod tests {
             timestamp: Timestamp::from_nanos(ts_ms * 1_000_000),
             duration: 16,
             keyframe: key,
-            data: vec![0u8; size],
+            data: vec![0u8; size].into(),
         }
     }
 
@@ -180,6 +186,32 @@ mod tests {
         let snap = ring.snapshot(2);
         let covered = snap.last().unwrap().timestamp.as_nanos() - snap[0].timestamp.as_nanos();
         assert!(covered >= 2_000_000_000);
+    }
+
+    #[test]
+    fn a_save_after_the_pc_slept_holds_nothing_from_before() {
+        let hour = 3_600_000;
+        let mut ring = PacketRing::lasting(1_000_000, 30);
+        for i in 0..20 {
+            ring.push(pkt(i * 500, i % 4 == 0, 10));
+        }
+        ring.push(pkt(8 * hour, true, 10));
+        ring.push(pkt(8 * hour + 500, false, 10));
+        let clip = ring.snapshot(30);
+        assert_eq!(clip.len(), 2);
+        assert_eq!(
+            clip[0].timestamp,
+            Timestamp::from_nanos(8 * hour * 1_000_000)
+        );
+    }
+
+    #[test]
+    fn a_still_screen_is_not_a_gap() {
+        let mut ring = PacketRing::lasting(1_000_000, 30);
+        for i in 0..40 {
+            ring.push(pkt(i * 500, i % 8 == 0, 10));
+        }
+        assert_eq!(ring.len(), 40);
     }
 
     #[test]

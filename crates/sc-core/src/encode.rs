@@ -1,5 +1,6 @@
 use crate::time::Timestamp;
 use serde::{Deserialize, Serialize};
+use std::sync::Arc;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -35,5 +36,6 @@ pub struct EncodedPacket {
     pub timestamp: Timestamp,
     pub duration: i64,
     pub keyframe: bool,
-    pub data: Vec<u8>,
+    /// Shared, so taking a clip out of the buffer copies none of it.
+    pub data: Arc<[u8]>,
 }

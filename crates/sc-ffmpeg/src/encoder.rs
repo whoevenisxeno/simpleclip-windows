@@ -1,7 +1,7 @@
 use crate::{Error, Result};
 use ffmpeg_next::ffi;
 use sc_core::encode::{Codec, EncodedPacket, EncoderKind, Wanted};
-use sc_core::time::Timestamp;
+use sc_core::time::{Timestamp, LONG_GAP_NS};
 use std::ffi::CString;
 use std::ptr;
 
@@ -43,6 +43,7 @@ pub struct Encoder {
     name: &'static str,
     key_every_us: i64,
     last_key_us: Option<i64>,
+    last_us: i64,
     bgra: bool,
 }
 
@@ -114,6 +115,7 @@ impl Encoder {
             name,
             key_every_us: key_every_us(want.gop_frames, want.fps),
             last_key_us: None,
+            last_us: 0,
             bgra,
         }
     }
@@ -224,10 +226,13 @@ impl Encoder {
 
     /// Whether the frame at `pts_us` should start afresh. Counted in time, not
     /// frames, so clips can still be cut anywhere when frames are far apart.
+    /// Always after a long gap, where the replay buffer starts over.
     fn key_due(&mut self, pts_us: i64) -> bool {
-        let due = self
-            .last_key_us
-            .is_none_or(|last| pts_us - last >= self.key_every_us);
+        let gap_us = pts_us - std::mem::replace(&mut self.last_us, pts_us);
+        let due = gap_us > LONG_GAP_NS / 1000
+            || self
+                .last_key_us
+                .is_none_or(|last| pts_us - last >= self.key_every_us);
         if due {
             self.last_key_us = Some(pts_us);
         }
@@ -496,7 +501,7 @@ impl Encoder {
             }
             let p = &*pkt;
             let size = p.size as usize;
-            let data = std::slice::from_raw_parts(p.data, size).to_vec();
+            let data = std::slice::from_raw_parts(p.data, size).into();
             out.push(EncodedPacket {
                 timestamp: Timestamp::from_nanos(base + p.pts * 1000),
                 duration: p.duration * 1000,

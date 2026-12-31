@@ -3,7 +3,7 @@ use crate::{Error, Result};
 use ffmpeg_next::ffi;
 use sc_core::audio::AudioBuffer;
 use sc_core::encode::EncodedPacket;
-use sc_core::time::Timestamp;
+use sc_core::time::{frames_to_ns, Timestamp};
 use std::ptr;
 
 pub struct AacEncoder {
@@ -85,12 +85,13 @@ impl AacEncoder {
 
     pub fn push(&mut self, buf: &AudioBuffer) -> Result<Vec<EncodedPacket>> {
         self.base_ns.get_or_insert(buf.timestamp.as_nanos());
-        self.pending.extend_from_slice(&buf.samples);
-        let chunk = self.frame_size * self.channels as usize;
+        let mut samples = std::mem::take(&mut self.pending);
+        samples.extend_from_slice(&buf.samples);
+        let frames = samples.chunks_exact(self.frame_size * self.channels as usize);
+        self.pending = frames.remainder().to_vec();
         let mut out = Vec::new();
-        while self.pending.len() >= chunk {
-            let frame: Vec<f32> = self.pending.drain(..chunk).collect();
-            out.extend(unsafe { self.encode_frame(&frame)? });
+        for frame in frames {
+            out.extend(unsafe { self.encode_frame(frame)? });
         }
         Ok(out)
     }
@@ -158,12 +159,11 @@ impl AacEncoder {
                 });
             }
             let p = &*pkt;
-            let ns = base + p.pts * 1_000_000_000 / self.rate as i64;
             out.push(EncodedPacket {
-                timestamp: Timestamp::from_nanos(ns),
-                duration: p.duration * 1_000_000_000 / self.rate as i64,
+                timestamp: Timestamp::from_nanos(base + frames_to_ns(p.pts, self.rate as u32)),
+                duration: frames_to_ns(p.duration, self.rate as u32),
                 keyframe: true,
-                data: std::slice::from_raw_parts(p.data, p.size as usize).to_vec(),
+                data: std::slice::from_raw_parts(p.data, p.size as usize).into(),
             });
             ffi::av_packet_unref(pkt);
         }
@@ -183,5 +183,43 @@ impl AacEncoder {
 impl Drop for AacEncoder {
     fn drop(&mut self) {
         self.cleanup();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use sc_core::audio::AudioRole;
+
+    fn sound(frames: usize) -> AudioBuffer {
+        AudioBuffer {
+            role: AudioRole::Desktop,
+            sample_rate: 48_000,
+            channels: 2,
+            timestamp: Timestamp::from_nanos(0),
+            samples: vec![0.1; frames * 2],
+        }
+    }
+
+    #[test]
+    fn sound_keeps_its_time_after_days_of_recording() {
+        let mut enc = AacEncoder::new(48_000, 2, 128).unwrap();
+        enc.samples_done = 5 * 24 * 3600 * 48_000;
+        let packets = enc.push(&sound(9_600)).unwrap();
+        let five_days = 5 * 24 * 3600 * 1_000_000_000i64;
+        let at = packets.last().unwrap().timestamp.as_nanos();
+        assert!((at - five_days).abs() < 1_000_000_000, "{at}");
+    }
+
+    #[test]
+    fn a_long_buffer_makes_the_same_packets_as_many_short_ones() {
+        let mut whole = AacEncoder::new(48_000, 2, 128).unwrap();
+        let mut bits = AacEncoder::new(48_000, 2, 128).unwrap();
+        let a = whole.push(&sound(48_000)).unwrap();
+        let b: Vec<_> = (0..100)
+            .flat_map(|_| bits.push(&sound(480)).unwrap())
+            .collect();
+        assert_eq!(a.len(), b.len());
+        assert!(a.iter().zip(&b).all(|(a, b)| a.timestamp == b.timestamp));
     }
 }
