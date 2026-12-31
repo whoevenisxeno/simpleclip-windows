@@ -87,12 +87,13 @@ pub fn kind_of(path: &Path) -> Kind {
     }
 }
 
-fn root_of(stem: &str) -> String {
+/// The name of the clip a copy was first made from.
+pub fn root_of(stem: &str) -> &str {
     let mut current = stem;
     while let Some(source) = source_of(current) {
         current = source;
     }
-    current.to_string()
+    current
 }
 
 fn stem_of(path: &Path) -> String {
@@ -126,12 +127,12 @@ pub fn plan(items: Vec<Item>) -> Plan {
         .filter(|(_, d)| **d)
         .map(|(item, _)| item.clone())
         .collect();
-    let mut order: Vec<String> = Vec::new();
-    let mut by_root: HashMap<String, Group> = HashMap::new();
+    let mut order: Vec<&str> = Vec::new();
+    let mut by_root: HashMap<&str, Group> = HashMap::new();
     for ((item, stem), gone) in items.iter().zip(&stems).zip(&doomed) {
         let root = root_of(stem);
-        let group = by_root.entry(root.clone()).or_insert_with(|| {
-            order.push(root.clone());
+        let group = by_root.entry(root).or_insert_with(|| {
+            order.push(root);
             Group::default()
         });
         if *gone {
@@ -142,7 +143,7 @@ pub fn plan(items: Vec<Item>) -> Plan {
     }
     let groups = order
         .into_iter()
-        .filter_map(|root| by_root.remove(&root))
+        .filter_map(|root| by_root.remove(root))
         .filter(|g| !g.remove.is_empty())
         .collect();
     Plan { remove, groups }
@@ -251,18 +252,20 @@ fn said(out: &Outcome) -> (String, bool) {
         1 => "1 clip".to_string(),
         n => format!("{n} clips"),
     };
-    let freed = out.moved.iter().map(|(i, _)| i.bytes).sum();
-    let mut text = format!(
-        "Moved {} to the Recycle Bin ({} freed).",
-        clips(out.moved.len()),
-        gallery::size_label(freed)
-    );
+    let mut text = match out.moved.len() {
+        0 => "Nothing was removed.".to_string(),
+        n => format!(
+            "Moved {} to the Recycle Bin ({}).",
+            clips(n),
+            gallery::size_label(out.moved.iter().map(|(i, _)| i.bytes).sum())
+        ),
+    };
     if out.left > 0 {
-        text += &format!(" {} couldn’t be moved and stay.", clips(out.left));
+        text += &format!(" {} couldn’t be moved.", clips(out.left));
     }
     if out.spared > 0 {
         text += &format!(
-            " {} stay because the smaller copy doesn’t play properly.",
+            " {} stayed because a smaller copy doesn’t play properly.",
             clips(out.spared)
         );
     }
@@ -306,7 +309,14 @@ mod clean_tests {
         );
         assert!(gone.is_empty());
         assert_eq!(out.spared, 2);
-        assert!(!said(&out).1);
+        assert_eq!(
+            said(&out),
+            (
+                "Nothing was removed. 2 clips stayed because a smaller copy doesn’t play properly."
+                    .to_string(),
+                false
+            )
+        );
     }
 
     #[test]
