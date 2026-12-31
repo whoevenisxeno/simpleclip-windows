@@ -20,6 +20,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
+use tungstenite::protocol::WebSocketConfig;
 use tungstenite::{Message, WebSocket};
 
 const SUFFIX: &str = ".trycloudflare.com";
@@ -33,6 +34,7 @@ const ATTEMPTS: u32 = 8;
 const BETWEEN_ATTEMPTS: Duration = Duration::from_secs(3);
 const MAX_BRIDGES: usize = 16;
 const BLOCK: usize = 32 * 1024;
+const MAX_MESSAGE: usize = 1024 * 1024;
 
 /// Only quick tunnel names are accepted from an invite code, so a code can't
 /// send the app to any web server it likes.
@@ -296,6 +298,15 @@ fn pump<S: Read + Write>(
     let _ = local.shutdown(std::net::Shutdown::Both);
 }
 
+/// Whole messages are kept in memory, and we send blocks far below this.
+fn limits() -> WebSocketConfig {
+    WebSocketConfig {
+        max_message_size: Some(MAX_MESSAGE),
+        max_frame_size: Some(MAX_MESSAGE),
+        ..Default::default()
+    }
+}
+
 struct Counted(Arc<AtomicUsize>);
 
 impl Drop for Counted {
@@ -329,7 +340,7 @@ pub fn host_bridge(sharing_port: u16, stop: Arc<AtomicBool>) -> Result<u16, Stri
                 {
                     return;
                 }
-                let Ok(web) = tungstenite::accept(stream) else {
+                let Ok(web) = tungstenite::accept_with_config(stream, Some(limits())) else {
                     return;
                 };
                 let Ok(local) = TcpStream::connect((Ipv4Addr::LOCALHOST, sharing_port)) else {
@@ -378,7 +389,9 @@ fn open_websocket(host: &str) -> Result<(Web, TcpStream), ()> {
     let stream = TcpStream::connect_timeout(&address, OPEN_WITHIN).map_err(|_| ())?;
     stream.set_read_timeout(Some(OPEN_WITHIN)).map_err(|_| ())?;
     let socket = stream.try_clone().map_err(|_| ())?;
-    let (web, _) = tungstenite::client_tls(format!("wss://{host}/"), stream).map_err(|_| ())?;
+    let url = format!("wss://{host}/");
+    let (web, _) =
+        tungstenite::client_tls_with_config(url, stream, Some(limits()), None).map_err(|_| ())?;
     Ok((web, socket))
 }
 
@@ -538,6 +551,28 @@ mod tests {
         );
         assert_eq!(host_in("see https://api.trycloudflare.com/tunnel"), None);
         assert_eq!(host_in("see https://developers.cloudflare.com/x"), None);
+    }
+
+    /// Anyone who has the tunnel's address can send this, before any approval.
+    #[test]
+    fn a_huge_message_is_refused_instead_of_kept_in_memory() {
+        let sharing = TcpListener::bind("127.0.0.1:0").unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let bridge = host_bridge(sharing.local_addr().unwrap().port(), stop.clone()).unwrap();
+        let outer = TcpStream::connect(("127.0.0.1", bridge)).unwrap();
+        outer
+            .set_read_timeout(Some(Duration::from_secs(10)))
+            .unwrap();
+        let (mut web, _) = tungstenite::client(format!("ws://127.0.0.1:{bridge}/"), outer).unwrap();
+        // A binary message said to be 8 MB, of which little ever comes.
+        let mut head = vec![0x82, 0xff];
+        head.extend((8u64 << 20).to_be_bytes());
+        head.extend([0; 1024]);
+        web.get_mut().write_all(&head).unwrap();
+        let answer = web.read();
+        let waited = matches!(&answer, Err(tungstenite::Error::Io(e)) if would_block(e));
+        assert!(!waited, "it waits for the whole message");
+        stop.store(true, Ordering::SeqCst);
     }
 
     /// The whole path without Cloudflare: a WebSocket client stands where the
