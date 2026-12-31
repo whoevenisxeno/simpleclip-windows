@@ -70,22 +70,23 @@ pub fn text_box(
     max: usize,
 ) -> Response {
     let p = pal_ui(ui);
-    egui::Frame::none()
-        .fill(p.card_hi)
-        .rounding(Rounding::same(9.0))
-        .inner_margin(egui::Margin::symmetric(10.0, 7.0))
-        .show(ui, |ui| {
-            let resp = ui.add(
-                egui::TextEdit::singleline(text)
-                    .hint_text(RichText::new(hint).color(p.text_3))
-                    .char_limit(max)
-                    .frame(false)
-                    .desired_width(width - 20.0),
-            );
-            name(ui, &resp, label);
-            resp
-        })
-        .inner
+    let back = ui.painter().add(egui::Shape::Noop);
+    let resp = ui.add(
+        egui::TextEdit::singleline(text)
+            .hint_text(RichText::new(hint).color(p.text_3))
+            .char_limit(max)
+            .frame(false)
+            .margin(egui::Margin::symmetric(10.0, 7.0))
+            .desired_width(width - 20.0),
+    );
+    let fill = egui::Shape::rect_filled(
+        resp.rect.expand2(vec2(10.0, 7.0)),
+        Rounding::same(9.0),
+        p.card_hi,
+    );
+    ui.painter().set(back, fill);
+    name(ui, &resp, label);
+    resp
 }
 
 /// Keeps the keyboard inside an open dialog. Call it after the dialog is drawn.

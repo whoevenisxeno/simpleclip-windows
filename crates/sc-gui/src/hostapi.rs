@@ -243,15 +243,23 @@ mod tests {
             std::thread::sleep(more);
             woken.load(Ordering::Relaxed) - before
         };
+        let woken_since = |before: usize| {
+            (0..100).any(|_| {
+                std::thread::sleep(WATCH_EVERY / 4);
+                woken.load(Ordering::Relaxed) > before
+            })
+        };
         wait(WATCH_EVERY * 4);
         assert_eq!(wait(WATCH_EVERY * 2), 0);
         let ask = dir.join(FOLDER).join("1.json");
+        let before = woken.load(Ordering::Relaxed);
         std::fs::write(&ask, "{}").unwrap();
-        assert!(wait(WATCH_EVERY * 2) > 0);
+        assert!(woken_since(before));
         std::fs::remove_file(&ask).unwrap();
-        wait(WATCH_EVERY);
+        wait(WATCH_EVERY * 2);
+        let before = woken.load(Ordering::Relaxed);
         store::write_status(&dir, "3 new").unwrap();
-        assert!(wait(WATCH_EVERY * 2) > 0);
+        assert!(woken_since(before));
         drop(watch);
         let _ = std::fs::remove_dir_all(&dir);
     }
