@@ -7,11 +7,20 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
-const FONTS: &[&str] = &["impact.ttf", "arialbd.ttf"];
+/// The last ones are for scripts the first ones lack.
+const FONTS: &[&str] = &[
+    "impact.ttf",
+    "arialbd.ttf",
+    "segoeuib.ttf",
+    "YuGothB.ttc",
+    "msyhbd.ttc",
+    "malgunbd.ttf",
+];
 const MAX_LINES: usize = 2;
 const MARGIN: f32 = 0.03;
 const MIN_PX: f32 = 12.0;
 const EMPTY: &str = "Type some top or bottom text first.";
+const UNKNOWN: &str = "Those characters can't be drawn. Try letters or numbers.";
 
 fn fonts_dir() -> PathBuf {
     std::env::var_os("WINDIR")
@@ -21,12 +30,28 @@ fn fonts_dir() -> PathBuf {
 }
 
 fn load(path: &Path) -> Option<FontVec> {
-    FontVec::try_from_vec(std::fs::read(path).ok()?).ok()
+    FontVec::try_from_vec_and_index(std::fs::read(path).ok()?, 0).ok()
 }
 
-fn font() -> Option<FontVec> {
+fn can_draw(font: &FontVec, c: char) -> bool {
+    c.is_whitespace() || font.glyph_id(c).0 != 0
+}
+
+/// The first font that has the most of the text.
+fn font(text: &str) -> Option<FontVec> {
     let dir = fonts_dir();
-    FONTS.iter().find_map(|n| load(&dir.join(n))).or_else(|| {
+    let missing = |f: &FontVec| text.chars().filter(|c| !can_draw(f, *c)).count();
+    let mut best: Option<(usize, FontVec)> = None;
+    for f in FONTS.iter().filter_map(|n| load(&dir.join(n))) {
+        let n = missing(&f);
+        if best.as_ref().is_none_or(|b| n < b.0) {
+            best = Some((n, f));
+        }
+        if n == 0 {
+            break;
+        }
+    }
+    best.map(|b| b.1).or_else(|| {
         let mut all: Vec<PathBuf> = std::fs::read_dir(&dir)
             .ok()?
             .flatten()
@@ -75,6 +100,26 @@ fn wrap(text: &str, max: f32, width: &impl Fn(&str) -> f32) -> Vec<String> {
     lines
 }
 
+/// Breaks a word that is wider than a whole line.
+fn split_words(text: &str, max: f32, width: &impl Fn(&str) -> f32) -> String {
+    let mut out = String::new();
+    for word in text.split_whitespace() {
+        let mut piece = String::new();
+        for c in word.chars() {
+            piece.push(c);
+            if piece.chars().count() > 1 && width(&piece) > max {
+                piece.pop();
+                out.push_str(&piece);
+                out.push(' ');
+                piece = c.to_string();
+            }
+        }
+        out.push_str(&piece);
+        out.push(' ');
+    }
+    out
+}
+
 fn fit(text: &str, w: f32, h: f32, measure: impl Fn(&str, f32) -> f32) -> (f32, Vec<String>) {
     let max = w * (1.0 - 2.0 * MARGIN);
     let small = (h / 24.0).max(MIN_PX);
@@ -83,8 +128,11 @@ fn fit(text: &str, w: f32, h: f32, measure: impl Fn(&str, f32) -> f32) -> (f32, 
         let width = |s: &str| measure(s, size) + 2.0 * stroke(size);
         let lines = wrap(text, max, &width);
         let fits = lines.len() <= MAX_LINES && lines.iter().all(|l| width(l) <= max);
-        if fits || size <= small {
+        if fits {
             return (size, lines);
+        }
+        if size <= small {
+            return (size, wrap(&split_words(text, max, &width), max, &width));
         }
         size = (size * 0.94).max(small);
     }
@@ -275,14 +323,23 @@ fn make(clip: &Path, top: &str, bottom: &str) -> Result<PathBuf, String> {
     if !clip.is_file() {
         return Err("That clip could not be found.".into());
     }
-    let font = font().ok_or("No usable font was found in the Windows Fonts folder.")?;
+    let font = font(&format!("{top}{bottom}").to_uppercase())
+        .ok_or("No usable font was found in the Windows Fonts folder.")?;
+    let known = |text: &str| -> String {
+        let text = text.to_uppercase();
+        text.chars().filter(|c| can_draw(&font, *c)).collect()
+    };
+    let (top, bottom) = (known(top), known(bottom));
+    if top.trim().is_empty() && bottom.trim().is_empty() {
+        return Err(UNKNOWN.into());
+    }
     let info = sc_ffmpeg::media_info(clip).map_err(plain)?;
     let mut plan = Plan::whole(info.duration);
     let (w, h) = plan.output_size(info.width, info.height);
     if w < 2 || h < 2 {
         return Err("That clip has no picture.".into());
     }
-    plan.overlay = Some(Arc::new(caption(&font, w, h, top, bottom)));
+    plan.overlay = Some(Arc::new(caption(&font, w, h, &top, &bottom)));
     let dst = target(clip);
     sc_ffmpeg::render_edit(clip, &dst, &plan, &sc_ffmpeg::EditProgress::default())
         .map_err(|e| format!("Could not make the meme: {}", plain(e)))?;
@@ -365,6 +422,13 @@ mod tests {
         assert!(lines
             .iter()
             .all(|l| chars(l, size) + 2.0 * stroke(size) <= max));
+        let scream = "A".repeat(80);
+        let (size, lines) = fit(&scream, 1080.0, 1920.0, chars);
+        let max = 1080.0 * (1.0 - 2.0 * MARGIN);
+        assert!(lines
+            .iter()
+            .all(|l| chars(l, size) + 2.0 * stroke(size) <= max));
+        assert_eq!(lines.concat(), scream);
         let huge = "WORD ".repeat(80);
         let (size, lines) = fit(&huge, 320.0, 180.0, chars);
         assert_eq!(size, MIN_PX);
@@ -388,7 +452,7 @@ mod tests {
 
     #[test]
     fn text_is_white_with_a_black_outline() {
-        let Some(font) = font() else {
+        let Some(font) = font("HELLO") else {
             return;
         };
         let (w, h) = (400u32, 200u32);
@@ -416,6 +480,21 @@ mod tests {
         assert_eq!(px(x, y - reach - 2)[1], 0);
         let low = (h / 2..h).flat_map(|y| (0..w).map(move |x| (x, y)));
         assert!(low.into_iter().all(|(x, y)| px(x, y)[1] == 0));
+    }
+
+    #[test]
+    fn a_font_that_has_the_characters_is_picked() {
+        let has_all = |text: &str| {
+            let Some(f) = font(text) else { return true };
+            text.chars().all(|c| can_draw(&f, c))
+        };
+        assert!(has_all("CLUTCH \u{416}\u{398}"));
+        if fonts_dir().join("YuGothB.ttc").exists() {
+            assert!(has_all("\u{52dd}\u{3061}"));
+        }
+        if let Some(f) = font("GG \u{1f9d1}\u{200d}\u{1f680}") {
+            assert!(can_draw(&f, 'G'));
+        }
     }
 
     #[test]
