@@ -601,8 +601,19 @@ impl Player {
                 self.pause();
             }
         }
-        if self.playing || self.want_still {
-            ctx.request_repaint();
+        if self.failed.is_some() {
+            return;
+        }
+        match &self.pending {
+            // egui wakes one predicted frame early, so give that back: a clip is
+            // redrawn when it has a new picture, not as fast as the screen can.
+            Some(next) if self.playing => {
+                let due = ((next.pts - self.pos) / self.rate).clamp(0.0, 0.05);
+                let early = ctx.input(|i| i.predicted_dt) as f64;
+                ctx.request_repaint_after(Duration::from_secs_f64(due + early));
+            }
+            _ if self.playing || self.want_still => ctx.request_repaint(),
+            _ => {}
         }
     }
 
