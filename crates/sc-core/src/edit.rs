@@ -431,11 +431,11 @@ impl Plan {
             return (0, 0, ow & !1, oh & !1);
         };
         let c = c.clamped();
-        let even = |v: f64| ((v.round() as u32) & !1).max(2);
-        let cw = even(c.w * ow as f64).min(ow & !1);
-        let ch = even(c.h * oh as f64).min(oh & !1);
-        let x = (even(c.x * ow as f64)).min(ow.saturating_sub(cw));
-        let y = (even(c.y * oh as f64)).min(oh.saturating_sub(ch));
+        let even = |v: f64| (v.round() as u32) & !1;
+        let cw = even(c.w * ow as f64).max(2).min(ow & !1);
+        let ch = even(c.h * oh as f64).max(2).min(oh & !1);
+        let x = even(c.x * ow as f64).min(ow.saturating_sub(cw));
+        let y = even(c.y * oh as f64).min(oh.saturating_sub(ch));
         (x, y, cw, ch)
     }
 
@@ -673,6 +673,13 @@ mod tests {
         assert!(x % 2 == 0 && y % 2 == 0 && w % 2 == 0 && h % 2 == 0);
         assert!(x + w <= 1920 && y + h <= 1080);
         assert_eq!((w, h), (960, 540));
+        p.crop = Some(Crop {
+            x: 0.0,
+            y: 0.0,
+            w: 0.5,
+            h: 0.5,
+        });
+        assert_eq!(p.crop_pixels(1920, 1080), (0, 0, 960, 540));
         p.turn = 90;
         assert_eq!(p.oriented(1920, 1080), (1080, 1920));
         assert_eq!(p.output_size(1920, 1080), (540, 960));
