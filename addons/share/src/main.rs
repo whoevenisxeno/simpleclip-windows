@@ -70,7 +70,13 @@ fn offer() {
 /// SimpleClip calls this before deleting the add-on.
 fn uninstall() {
     if let Some(port) = data::load().ok().and_then(|s| s.mapped_port) {
-        let _ = net::close_router(port);
+        // SimpleClip ends us after 20 s. A slow router must not keep the data.
+        let (done, wait) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = net::close_router(port);
+            let _ = done.send(());
+        });
+        let _ = wait.recv_timeout(std::time::Duration::from_secs(12));
     }
     let _ = data::wipe();
 }
