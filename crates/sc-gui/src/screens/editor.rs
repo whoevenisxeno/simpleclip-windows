@@ -536,10 +536,12 @@ impl EditorState {
         if self.plan.turn != 0 {
             out.push(format!("turned {}\u{b0}", self.plan.turn));
         }
-        if self.plan.flip_h {
+        let mut plan = self.plan.clone();
+        let [sideways, upside_down] = flips(&mut plan).map(|on| *on);
+        if sideways {
             out.push("flipped sideways".into());
         }
-        if self.plan.flip_v {
+        if upside_down {
             out.push("flipped upside down".into());
         }
         out
@@ -569,15 +571,24 @@ fn silent_ranges(peaks: &[f32], thr: f32, min: f64, pad: f64) -> Vec<(f64, f64)>
     out
 }
 
-fn kept_peak(st: &EditorState) -> f32 {
+/// `peaks` as they are heard with the sound moved `secs` later.
+fn moved_peaks(peaks: &[f32], secs: f64) -> Vec<f32> {
+    let by = (secs / sc_ffmpeg::PEAK_SECS).round() as isize;
+    (0..peaks.len() as isize)
+        .map(|i| usize::try_from(i - by).ok().and_then(|i| peaks.get(i)))
+        .map(|v| v.copied().unwrap_or(0.0))
+        .collect()
+}
+
+/// The loudest moment of what is kept, before the volume of the whole clip.
+fn kept_peak(plan: &Plan, peaks: &[f32]) -> f32 {
     let per = sc_ffmpeg::PEAK_SECS;
-    st.plan
-        .segments
+    plan.segments
         .iter()
         .flat_map(|s| {
             let a = (s.start / per) as usize;
-            let b = ((s.end / per) as usize + 1).min(st.peaks.len());
-            st.peaks[a.min(b)..b].iter().copied()
+            let b = ((s.end / per) as usize + 1).min(peaks.len());
+            peaks[a.min(b)..b].iter().map(|v| v * s.volume)
         })
         .fold(0.0, f32::max)
 }
@@ -594,16 +605,26 @@ fn trim_num(v: f64) -> String {
 }
 
 fn clock(secs: f64) -> String {
-    let s = secs.max(0.0);
-    format!("{}:{:04.1}", (s / 60.0) as u32, s % 60.0)
+    let t = (secs.max(0.0) * 10.0).round() as u64;
+    format!("{}:{:02}.{}", t / 600, t / 10 % 60, t % 10)
 }
 
 fn tick_label(secs: f64, fine: bool) -> String {
-    let s = secs.max(0.0);
     if fine {
-        format!("{}:{:04.1}", (s / 60.0) as u32, s % 60.0)
+        return clock(secs);
+    }
+    let s = secs.max(0.0).round() as u64;
+    format!("{}:{:02}", s / 60, s % 60)
+}
+
+/// The flips as they look, sideways then upside down. The picture is flipped
+/// before it is turned, so lying on its side each one mirrors the other way.
+fn flips(plan: &mut Plan) -> [&mut bool; 2] {
+    let Plan { flip_h, flip_v, .. } = plan;
+    if plan.turn % 180 == 90 {
+        [flip_v, flip_h]
     } else {
-        format!("{}:{:02}", (s / 60.0) as u32, (s % 60.0) as u32)
+        [flip_h, flip_v]
     }
 }
 
@@ -1200,8 +1221,13 @@ impl EditorState {
                     .map(|h| ((h.x - track.left()) / track.width().max(1.0)).clamp(0.0, 1.0))
                     .unwrap_or(0.5) as f64;
                 let at = self.view_start + frac * span;
-                self.zoom = (self.zoom * (scroll.y as f64 * 0.006).exp()).clamp(1.0, max_zoom);
+                let was = self.zoom;
+                self.zoom = (was * (scroll.y as f64 * 0.006).exp()).clamp(1.0, max_zoom);
                 self.view_start = at - frac * dur / self.zoom;
+                if self.zoom != was {
+                    // Or the page would scroll away under the pointer as well.
+                    ui.input_mut(|i| i.smooth_scroll_delta = Vec2::ZERO);
+                }
             }
         }
         let span = dur / self.zoom;
@@ -1221,13 +1247,13 @@ impl EditorState {
         let painter = ui.painter().clone();
 
         let steps = [
-            0.1, 0.2, 0.5, 1.0, 2.0, 5.0, 10.0, 15.0, 30.0, 60.0, 120.0, 300.0,
+            0.1, 0.2, 0.5, 1.0, 2.0, 5.0, 10.0, 15.0, 30.0, 60.0, 120.0, 300.0, 600.0, 1800.0,
         ];
         let step = steps
             .iter()
             .copied()
             .find(|s| s / span * track.width() as f64 >= 64.0)
-            .unwrap_or(300.0);
+            .unwrap_or(3600.0);
         let mut k = (v0 / step).floor() * step;
         while k <= v1 + 1e-6 {
             if k < v0 - 1e-6 {
@@ -1287,11 +1313,14 @@ impl EditorState {
                 round,
                 Color32::from_black_alpha(90),
             );
-            let per = sc_ffmpeg::PEAK_SECS;
-            let mut x = track.left();
+            let slice = |x: f32| {
+                ((t_of(x) - self.plan.audio_shift).max(0.0) / sc_ffmpeg::PEAK_SECS) as usize
+            };
+            let silent = track.left().max(x_of(self.plan.audio_shift));
+            let mut x = silent;
             while x < track.right() {
-                let a = (t_of(x) / per) as usize;
-                let b = ((t_of(x + 2.0) / per) as usize + 1).min(self.peaks.len());
+                let a = slice(x);
+                let b = (slice(x + 2.0) + 1).min(self.peaks.len());
                 let peak = self.peaks[a.min(b)..b]
                     .iter()
                     .fold(0.0f32, |m, v| m.max(*v));
@@ -1647,23 +1676,26 @@ fn sound_tool(st: &mut EditorState, ui: &mut Ui) {
             );
         }
         if !st.peaks.is_empty() {
-            let peak = kept_peak(st);
+            let peaks = moved_peaks(&st.peaks, st.plan.audio_shift);
+            let peak = kept_peak(&st.plan, &peaks);
             if peak > 0.01 {
+                let best = (0.95 / peak).clamp(0.05, VOLUME_MAX);
                 s.row(
                     "Loudness",
                     Some(&format!(
-                        "The loudest moment is at {:.0}%. Normalize lifts it to about 95%.",
-                        peak * st.plan.volume * 100.0
+                        "The loudest moment is at {:.0}%. Normalize sets the volume so it is at {:.0}%.",
+                        peak * st.plan.volume * 100.0,
+                        peak * best * 100.0
                     )),
                     |ui| {
                         if widgets::quiet_button(ui, None, "Normalize").clicked() {
-                            st.plan.volume = (0.95 / peak).clamp(0.05, VOLUME_MAX);
+                            st.plan.volume = best;
                             st.saved_volume = st.plan.volume;
                         }
                     },
                 );
             }
-            let quiet: Vec<(f64, f64)> = silent_ranges(&st.peaks, 0.01, 1.0, 0.2)
+            let quiet: Vec<(f64, f64)> = silent_ranges(&peaks, 0.01, 1.0, 0.2)
                 .into_iter()
                 .filter(|(a, b)| st.plan.segments.iter().any(|s| s.start < *b && s.end > *a))
                 .collect();
@@ -1793,11 +1825,11 @@ fn rotate_tool(st: &mut EditorState, ui: &mut Ui) {
         );
         s.row("Flip", Some("Mirrors the picture."), |ui| {
             ui.spacing_mut().item_spacing.x = 8.0;
-            if widgets::choice_button(ui, st.plan.flip_v, "Upside down").clicked() {
-                st.plan.flip_v = !st.plan.flip_v;
-            }
-            if widgets::choice_button(ui, st.plan.flip_h, "Sideways").clicked() {
-                st.plan.flip_h = !st.plan.flip_h;
+            let [sideways, upside_down] = flips(&mut st.plan);
+            for (on, label) in [(upside_down, "Upside down"), (sideways, "Sideways")] {
+                if widgets::choice_button(ui, *on, label).clicked() {
+                    *on = !*on;
+                }
             }
         });
     });
@@ -1948,15 +1980,8 @@ fn text_tool(st: &mut EditorState, ui: &mut Ui) {
             );
         });
         if add {
-            let end = (pos + 3.0).min(dur);
-            let start = if end - pos < 1.0 {
-                (dur - 3.0).max(0.0)
-            } else {
-                pos
-            };
-            st.plan
-                .captions
-                .push(Caption::new(start, (start + 3.0).min(dur)));
+            let (start, end) = caption_span(pos, dur);
+            st.plan.captions.push(Caption::new(start, end));
             st.cap_sel = 0;
         }
         return;
@@ -2085,10 +2110,8 @@ fn text_tool(st: &mut EditorState, ui: &mut Ui) {
         st.cap_sel = pick;
     }
     if add {
-        let start = pos.min((dur - 0.5).max(0.0));
-        st.plan
-            .captions
-            .push(Caption::new(start, (start + 3.0).min(dur)));
+        let (start, end) = caption_span(pos, dur);
+        st.plan.captions.push(Caption::new(start, end));
         st.cap_sel = st.plan.captions.len() - 1;
     }
     if remove {
@@ -2407,7 +2430,7 @@ fn save_dialog(
         let cut = st.duration - st.plan.output_secs() >= 0.05;
         let line = if notes.is_empty() && cut {
             format!(
-                "{length} \u{b7} {ow} \u{d7} {oh} \u{b7} trimmed from {}",
+                "{length} \u{b7} {ow} \u{d7} {oh} \u{b7} cut from {}",
                 clock(st.duration)
             )
         } else if notes.is_empty() {
@@ -2629,7 +2652,13 @@ fn poll_job(app: &mut ScApp, ctx: &egui::Context) {
             }
         }
         Err(TryRecvError::Empty) => ctx.request_repaint_after(Duration::from_millis(100)),
-        Err(TryRecvError::Disconnected) => app.editor.job = None,
+        Err(TryRecvError::Disconnected) => {
+            app.editor.job = None;
+            app.toast(
+                "Couldn\u{2019}t save the edit: it stopped before it was done.",
+                ToastKind::Error,
+            );
+        }
     }
 }
 
@@ -2758,6 +2787,35 @@ mod tests {
         let c = drag_grip(square(), Grip::BottomRight, 1.0, 1.0, Some(1.0));
         assert!(c.x + c.w <= 1.0 + 1e-9 && c.y + c.h <= 1.0 + 1e-9);
         assert!((c.w - c.h).abs() < 1e-9);
+    }
+
+    #[test]
+    fn times_are_rounded_before_they_are_split_into_minutes() {
+        assert_eq!(clock(59.97), "1:00.0");
+        assert_eq!(clock(61.25), "1:01.3");
+        assert_eq!(tick_label(120.0, false), "2:00");
+    }
+
+    #[test]
+    fn a_text_near_the_end_still_gets_time_on_screen() {
+        assert_eq!(caption_span(2.0, 10.0), (2.0, 5.0));
+        assert_eq!(caption_span(9.8, 10.0), (7.0, 10.0));
+        assert_eq!(caption_span(1.0, 1.2), (0.0, 1.2));
+    }
+
+    #[test]
+    fn loudness_follows_the_piece_volume_and_the_moved_sound() {
+        let mut plan = Plan::whole(2.0);
+        plan.split(1.0);
+        plan.set_piece_volume(1, 0.5);
+        let mut peaks = vec![0.2; 100];
+        peaks[60] = 0.8;
+        assert!((kept_peak(&plan, &peaks) - 0.4).abs() < 1e-6);
+        let earlier = moved_peaks(&peaks, -0.4);
+        assert_eq!(earlier.len(), 100);
+        assert_eq!((earlier[40], earlier[99]), (0.8, 0.0));
+        assert!((kept_peak(&plan, &earlier) - 0.8).abs() < 1e-6);
+        assert_eq!(moved_peaks(&peaks, 0.4)[80], 0.8);
     }
 
     #[test]
@@ -2914,7 +2972,7 @@ mod tests {
             "1.5s fade in",
             "cropped",
             "turned 90",
-            "flipped sideways",
+            "flipped upside down",
         ] {
             assert!(notes.contains(part), "{notes} is missing {part}");
         }
@@ -3471,14 +3529,17 @@ mod tests {
         h.click_text("Turn left", &mut |ui| tools(&mut st, ui));
         assert_eq!(st.plan.turn, 270);
 
+        // Lying on its side, the picture's own up and down is sideways on screen.
         h.click_text("Sideways", &mut |ui| tools(&mut st, ui));
-        assert!(st.plan.flip_h && !st.plan.flip_v);
+        assert!(st.plan.flip_v && !st.plan.flip_h);
+        assert!(st.summary().contains(&"flipped sideways".to_string()));
         h.click_text("Upside down", &mut |ui| tools(&mut st, ui));
-        assert!(st.plan.flip_v);
+        assert!(st.plan.flip_h);
         h.click_text("Sideways", &mut |ui| tools(&mut st, ui));
-        assert!(!st.plan.flip_h);
-        assert_eq!(st.view().turn, 270);
-        assert!(st.view().flip_v);
+        assert!(!st.plan.flip_v);
+        h.click_text("Turn right", &mut |ui| tools(&mut st, ui));
+        assert_eq!(st.plan.turn, 0);
+        assert!(st.summary().contains(&"flipped sideways".to_string()));
     }
 
     /// What the editor has across in a window 900 wide, beside the sidebar.
