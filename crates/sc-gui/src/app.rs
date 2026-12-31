@@ -1318,6 +1318,14 @@ impl ScApp {
             self.editor.demo(name);
         }
         if shot.step == 0 && shot.waited == 1 {
+            if let Some(scale) = std::env::var("SC_GUI_SHOT_SCALE")
+                .ok()
+                .and_then(|s| s.parse().ok())
+            {
+                ctx.set_zoom_factor(scale);
+            }
+        }
+        if shot.step == 0 && shot.waited == 5 {
             ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(vec2(
                 std::env::var("SC_GUI_SHOT_WIDTH")
                     .ok()
