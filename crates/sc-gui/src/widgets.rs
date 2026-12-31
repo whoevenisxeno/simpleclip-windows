@@ -1502,7 +1502,10 @@ pub fn theme_picker(
 pub fn accent_picker(ui: &mut Ui, current: &mut Option<String>) -> bool {
     let p = pal_ui(ui);
     let mut changed = false;
-    ui.horizontal(|ui| {
+    let size = vec2((crate::themes::ACCENTS.len() + 1) as f32 * 34.0 - 8.0, 26.0);
+    // Always left to right, or a row of settings would show it backwards.
+    let across = Layout::left_to_right(Align::Center);
+    ui.allocate_ui_with_layout(size, across, |ui| {
         ui.spacing_mut().item_spacing.x = 8.0;
         let (rect, resp) = ui.allocate_exact_size(vec2(26.0, 26.0), Sense::click());
         ui.painter()
