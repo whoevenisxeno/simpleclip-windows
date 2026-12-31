@@ -2,6 +2,64 @@
 
 Versions: a big update raises the first number, a minor update the middle one, and a bug fix the last one.
 
+## 9.0.0
+
+A big clean-up. Nothing works differently from before unless it is listed here.
+
+### Recording
+- Screens at 75, 100, 144 and 165 Hz record every frame asked for. Some were lost before.
+- Recording keeps going, with sound, after days of use, after sleep and after the resolution changes. If the screen, the graphics card or the capture fails, it starts again by itself.
+- Sound follows you when you change the default speakers or microphone. A missing microphone no longer cuts the end of the sound.
+- Sound takes less of the processor, and is higher quality.
+- Clips include the last change on a still screen. After a pause they start at once and never show an older picture.
+- Screens wider than 4096 pixels record on the graphics card, and clips from Intel graphics cards start in the right place. Neither has been tried on real hardware here.
+- On a PC with several monitors, the one you chose is the one recorded.
+- Changing a setting while paused no longer resumes recording.
+
+### Saving
+- A clip shows up only once it is complete. Quitting, updating and uninstalling wait for one that is still being saved.
+- A failed save says why and what to do. If your clips folder cannot be used, the clip goes to `Videos\SimpleClip` and still shows in Clips.
+- The memory limit for the buffer is now a real limit.
+- Clip names keep letters from any alphabet, and two saves at once can no longer pick the same name.
+- Unfinished files left by a crash are cleared at the next start.
+
+### Clips and Home
+- Games show their proper names, such as Rocket League instead of Rocketleague.
+- Clips and Home stay quick with thousands of clips, and moving a clip to another drive no longer freezes the window.
+- Home says when nothing is being recorded, and why.
+- Nothing is deleted for good without asking. Remove duplicates checks that the copy it keeps can be played, and keeps your notes.
+- Damaged notes and presets are set aside with a backup instead of being lost.
+- Selecting more than 80 clips for an add-on keeps the rest selected, and each page remembers where you scrolled to.
+
+### Editor
+- The tools show without scrolling in a normal window.
+- It asks before you lose an edit. Copies keep the note, the bookmarks and the game.
+- Undo takes back a whole typed text or slider move at once.
+- Playback no longer hiccups at a split, and Flip, Normalize and Cut silence match what you see and hear.
+- Cuts, fades, captions and previews work on still screens. Crops at the left or top edge are exact.
+- Compressing shows its progress and can be cancelled.
+
+### Settings, shortcuts and setup
+- One bad value in the settings file no longer resets all the others.
+- A shortcut another program holds is tried again later, and two shortcuts can swap keys.
+- The setup guide can be closed at any time.
+- Everything can be reached with the keyboard, Tab stays inside an open dialog, and controls have names for screen readers.
+- Small text is easier to read, and animations follow the Windows setting.
+
+### Lighter
+- SimpleClip does far less while its window is open but idle, unfocused or minimised. The Clip roulette button moves only when you point at it.
+
+### Updates and uninstalling
+- A new version is announced once, not at every start, and never over a full screen game.
+- A failed update puts the old version back. Downloads are refused unless they come over https.
+- Add-ons keep their own files when they update.
+- "Open SimpleClip" no longer brings up the clips folder instead, and the tray icon comes back if Windows was not ready for it.
+- Uninstalling removes the add-ons, logs and previews too. Your clips, settings, bookmarks and notes stay.
+- Parts with known security problems were updated.
+
+### Removed
+- `sc record` and `sc stop`, and the settings for the container, AV1 and a command to run after saving. None of them did what they said on Windows.
+
 ## 8.10.0
 
 ### Added
