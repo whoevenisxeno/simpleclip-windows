@@ -2,6 +2,7 @@ use crate::{err, AacEncoder, Encoder, Error, Mp4Muxer, Result};
 use ffmpeg_next as ff;
 use sc_core::audio::{AudioBuffer, AudioRole};
 use sc_core::compress::CompressOptions;
+use sc_core::encode::EncodedPacket;
 use sc_core::time::Timestamp;
 use std::path::Path;
 use std::sync::atomic::AtomicBool;
@@ -208,6 +209,8 @@ struct Pass<'a> {
     audio: &'a [f32],
     audio_pos: usize,
     first: Option<f64>,
+    /// The newest packet, kept back because the last one is written differently.
+    held: Option<EncodedPacket>,
     last_ns: i64,
     frame_ns: i64,
 }
@@ -218,10 +221,18 @@ impl Pass<'_> {
         let ns = (((pts - first).max(0.0)) * 1e9) as i64;
         let ns = ns.max(self.last_ns + 1);
         self.last_ns = ns;
-        for p in self.enc.push_nv12(&nv12, ns)? {
-            self.mux.write(&p)?;
-        }
+        let made = self.enc.push_nv12(&nv12, ns)?;
+        self.write_video(made)?;
         self.feed_audio(ns as f64 / 1e9 + 0.1)
+    }
+
+    fn write_video(&mut self, made: Vec<EncodedPacket>) -> Result<()> {
+        for p in made {
+            if let Some(before) = self.held.replace(p) {
+                self.mux.write(&before)?;
+            }
+        }
+        Ok(())
     }
 
     fn feed_audio(&mut self, until: f64) -> Result<()> {
@@ -255,12 +266,9 @@ impl Pass<'_> {
         // Players skip a last frame that is shown for no time after a long wait.
         let sound = (self.audio.len() / 2) as i64 * 1_000_000_000 / i64::from(AUDIO_RATE);
         let end = sound.max(self.last_ns + self.frame_ns);
-        let mut rest = self.enc.flush()?;
-        let last = rest.pop();
-        for p in rest {
-            self.mux.write(&p)?;
-        }
-        if let Some(p) = last {
+        let rest = self.enc.flush()?;
+        self.write_video(rest)?;
+        if let Some(p) = self.held.take() {
             self.mux.write_final(&p, end)?;
         }
         if let Some(aac) = self.aac.as_mut() {
@@ -425,6 +433,7 @@ fn encode_once(
         audio,
         audio_pos: 0,
         first: None,
+        held: None,
         last_ns: -1,
         frame_ns: 1_000_000_000 / i64::from(fps.max(1)),
     };
