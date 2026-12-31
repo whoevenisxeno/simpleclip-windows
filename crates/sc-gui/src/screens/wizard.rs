@@ -346,6 +346,7 @@ fn finish(app: &mut ScApp) {
 mod frame_tests {
     use super::*;
     use crate::testkit::Harness;
+    use sc_core::capture::CaptureState;
 
     fn show(h: &mut Harness, lines: usize) {
         for _ in 0..3 {
