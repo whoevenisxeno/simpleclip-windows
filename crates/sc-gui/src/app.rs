@@ -70,6 +70,9 @@ pub struct ScApp {
     tags_read: Option<Instant>,
     pages: crate::page::Pages,
     asks_read: Option<Instant>,
+    watch: crate::hostapi::Watch,
+    config: config_io::File,
+    config_read: Option<Instant>,
     /// Where to return to when an add-on's page is done.
     pub back_to: Option<Screen>,
 }
@@ -280,6 +283,9 @@ impl ScApp {
             tags_read: None,
             pages: Default::default(),
             asks_read: None,
+            watch: Default::default(),
+            config: config_io::File::new(config_io::path()),
+            config_read: None,
             back_to: None,
         };
         if let Some(text) = problem {
@@ -301,6 +307,9 @@ impl ScApp {
             self.gallery.opened = Some(path.clone());
         }
         self.flush_config();
+        if let Some(e) = self.settings.addon.flush_now() {
+            self.toast(e, ToastKind::Error);
+        }
         if screen != Screen::Settings {
             self.settings.query.clear();
             self.settings.dupes = None;
@@ -330,7 +339,7 @@ impl ScApp {
     }
 
     fn save_now(&mut self) {
-        match config_io::save(&self.cfg) {
+        match self.config.save(&self.cfg) {
             Ok(()) => {
                 self.saved_cfg = self.cfg.clone();
                 self.autosave.saved_at = Some(Instant::now());
@@ -342,8 +351,23 @@ impl ScApp {
         self.autosave.attempted = Some(self.cfg.clone());
     }
 
+    /// Takes over what the tray icon changed, unless something here is about
+    /// to be saved.
+    fn follow_config(&mut self) {
+        let busy = self.screen == Screen::Wizard || self.cfg != self.saved_cfg;
+        let soon = self.config_read.is_some_and(|t| t.elapsed() < CONFIG_EVERY);
+        if busy || soon || self.shot.is_some() {
+            return;
+        }
+        self.config_read = Some(Instant::now());
+        if let Some(cfg) = self.config.changed() {
+            self.saved_cfg = cfg.clone();
+            self.cfg = cfg;
+        }
+    }
+
     fn autosave(&mut self, ctx: &egui::Context) {
-        if self.screen != Screen::Settings || self.cfg == self.saved_cfg {
+        if self.screen == Screen::Wizard || self.cfg == self.saved_cfg {
             self.autosave.dirty_since = None;
             return;
         }
@@ -367,7 +391,9 @@ impl eframe::App for ScApp {
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
         self.pages.close();
         let _ = self.library.save();
+        self.follow_config();
         self.flush_config();
+        let _ = self.settings.addon.flush_now();
     }
 }
 
@@ -410,6 +436,7 @@ impl ScApp {
         screens::gallery::poll_moves(self, ctx);
         crate::dupes::poll(self);
         screens::dashboard::take_answer(self);
+        self.follow_config();
         self.autosave(ctx);
         if !self.fitted {
             self.fitted = fit_screen(ctx);
@@ -510,6 +537,10 @@ impl ScApp {
         }
         self.show_toast(ctx);
         self.drive_shot(ctx);
+        // Everything else asks for its own frames. This is for what only time
+        // changes, and for what Settings shows of other programs.
+        let live = self.screen == Screen::Settings && !self.thumbs.asleep;
+        ctx.request_repaint_after(if live { SETTINGS_EVERY } else { IDLE_EVERY });
     }
 }
 
@@ -705,11 +736,14 @@ impl ScApp {
         self.asks_read = Some(Instant::now());
         self.settings.addon.refresh();
         let folders = self.settings.addon.folders();
+        self.watch
+            .set(folders.iter().map(|(_, d)| d.clone()).collect(), ctx);
         if folders.is_empty() {
             return;
         }
-        // Badges and requests have to arrive while the app is sitting idle.
-        ctx.request_repaint_after(ASKS_EVERY);
+        if self.pages.running().is_some() {
+            ctx.request_repaint_after(ASKS_EVERY);
+        }
         for (id, dir) in folders {
             for ask in crate::hostapi::take(&dir) {
                 use crate::hostapi::Ask;
@@ -950,6 +984,9 @@ struct Shot {
     requested: bool,
 }
 
+const CONFIG_EVERY: Duration = Duration::from_secs(1);
+const SETTINGS_EVERY: Duration = Duration::from_millis(1500);
+const IDLE_EVERY: Duration = Duration::from_secs(30);
 const TAGS_EVERY: Duration = Duration::from_secs(2);
 const ASKS_EVERY: Duration = Duration::from_millis(700);
 
@@ -1374,6 +1411,7 @@ pub(crate) mod headless {
             let (tx, rx) = crossbeam_channel::unbounded();
             let mut app = ScApp::assemble(&ctx, cfg, rx, None);
             app.library = crate::library::Library::load_from(home.join("library.json"));
+            app.config = config_io::File::new(home.join("config.toml"));
             app.icon_stale = false;
             app.fitted = true;
             Self {
@@ -1472,6 +1510,61 @@ pub(crate) mod headless {
                 std::thread::sleep(Duration::from_millis(10));
             }
             panic!("\"{text}\" never showed: {:?}", self.texts);
+        }
+    }
+
+    #[test]
+    fn what_the_tray_changed_is_taken_over_and_never_put_back() {
+        let mut w = Window::new("tray");
+        let file = w.home.join("config.toml");
+        w.app.save_now();
+        let was = w.app.cfg.general.autostart;
+        let mut tray = w.app.cfg.clone();
+        tray.general.autostart = !was;
+        std::thread::sleep(Duration::from_millis(20));
+        tray.save(&file).unwrap();
+        w.frame(Vec::new());
+        assert_eq!(w.app.cfg.general.autostart, !was);
+        assert!(!w.app.settings_dirty());
+        w.app.cfg.buffer.replay_duration_secs = 45;
+        w.app.goto(Screen::Gallery);
+        let saved = Config::load(&file).unwrap();
+        assert_eq!(saved.general.autostart, !was);
+        assert_eq!(saved.buffer.replay_duration_secs, 45);
+    }
+
+    #[test]
+    fn an_edit_not_saved_yet_is_not_replaced_by_the_file() {
+        let mut w = Window::new("tray-edit");
+        w.app.save_now();
+        let tray = w.app.cfg.clone();
+        std::thread::sleep(Duration::from_millis(20));
+        tray.save(&w.home.join("config.toml")).unwrap();
+        w.app.cfg.buffer.replay_duration_secs = 45;
+        w.frame(Vec::new());
+        assert_eq!(w.app.cfg.buffer.replay_duration_secs, 45);
+    }
+
+    #[test]
+    fn a_window_nobody_touches_hardly_draws() {
+        let mut w = Window::new("idle");
+        w.connect(sc_core::capture::CaptureState::Active);
+        for (screen, minimized) in [
+            (Screen::Dashboard, false),
+            (Screen::Gallery, false),
+            (Screen::Dashboard, true),
+            (Screen::Gallery, true),
+        ] {
+            if minimized {
+                w.clip("Ace.mp4");
+            }
+            w.app.screen = screen;
+            w.minimized = minimized;
+            for _ in 0..40 {
+                w.frame(Vec::new());
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            assert!(w.next >= Duration::from_secs(10), "{:?}", w.next);
         }
     }
 

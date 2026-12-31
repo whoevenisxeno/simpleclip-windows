@@ -2,8 +2,10 @@
 //! `host` folder inside its own folder, and the app does it while it is open.
 //! New add-ons build on these without the app changing. See docs/ADDONS.md.
 
+use sc_core::store;
 use serde::Deserialize;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 pub const FOLDER: &str = "host";
@@ -127,6 +129,67 @@ pub fn parse(text: &str) -> Option<Ask> {
 
 /// Takes what is waiting for one add-on. Every file is removed once read, and
 /// requests this version does not know are ignored.
+const WATCH_EVERY: Duration = Duration::from_millis(700);
+
+/// Wakes the window when an add-on wants something or its badge changed, so
+/// that the window can sleep until then.
+#[derive(Default)]
+pub struct Watch {
+    folders: Option<Arc<Mutex<Vec<PathBuf>>>>,
+}
+
+impl Watch {
+    pub fn set(&mut self, dirs: Vec<PathBuf>, ctx: &egui::Context) {
+        if let Some(folders) = &self.folders {
+            *folders.lock().unwrap_or_else(|e| e.into_inner()) = dirs;
+            return;
+        }
+        if dirs.is_empty() {
+            return;
+        }
+        let folders = Arc::new(Mutex::new(dirs));
+        let (seen, ctx) = (Arc::downgrade(&folders), ctx.clone());
+        self.folders = Some(folders);
+        std::thread::spawn(move || {
+            let (mut told, mut rounds) = (Vec::new(), 0);
+            while let Some(folders) = seen.upgrade() {
+                let dirs = folders.lock().unwrap_or_else(|e| e.into_inner()).clone();
+                drop(folders);
+                let lines = badges(&dirs);
+                if lines != told {
+                    // The window reads badges now and then, so one nudge can
+                    // come too early.
+                    (told, rounds) = (lines, 3);
+                }
+                if rounds > 0 || asked(&dirs, store::root().as_deref()) {
+                    rounds = (rounds - 1).max(0);
+                    ctx.request_repaint();
+                }
+                std::thread::sleep(WATCH_EVERY);
+            }
+        });
+    }
+}
+
+fn badges(dirs: &[PathBuf]) -> Vec<Option<String>> {
+    dirs.iter()
+        .map(|d| {
+            let s = store::read_status(d)?;
+            (sc_core::addon::now_secs().saturating_sub(s.updated) <= 8).then_some(s.line)
+        })
+        .collect()
+}
+
+fn asked(dirs: &[PathBuf], root: Option<&Path>) -> bool {
+    let holds = |dir: PathBuf| {
+        std::fs::read_dir(dir).is_ok_and(|mut all| {
+            all.any(|e| e.is_ok_and(|e| e.path().extension().is_some_and(|x| x == "json")))
+        })
+    };
+    dirs.iter().any(|d| holds(d.join(FOLDER)))
+        || root.is_some_and(|r| holds(r.join(store::CLIP_TAGS)))
+}
+
 pub fn take(addon_dir: &Path) -> Vec<Ask> {
     let Ok(entries) = std::fs::read_dir(addon_dir.join(FOLDER)) else {
         return Vec::new();
@@ -159,6 +222,39 @@ pub fn take(addon_dir: &Path) -> Vec<Ask> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn a_sleeping_window_is_woken_by_an_add_on() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let dir = std::env::temp_dir().join(format!("sc-watch-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join(FOLDER)).unwrap();
+        let woken = Arc::new(AtomicUsize::new(0));
+        let (ctx, count) = (egui::Context::default(), woken.clone());
+        ctx.set_request_repaint_callback(move |_| {
+            count.fetch_add(1, Ordering::Relaxed);
+        });
+        let mut watch = Watch::default();
+        watch.set(vec![dir.clone()], &ctx);
+        let wait = |more: Duration| {
+            for _ in 0..3 {
+                let _ = ctx.run(Default::default(), |_| {});
+            }
+            let before = woken.load(Ordering::Relaxed);
+            std::thread::sleep(more);
+            woken.load(Ordering::Relaxed) - before
+        };
+        wait(WATCH_EVERY * 4);
+        assert_eq!(wait(WATCH_EVERY * 2), 0);
+        let ask = dir.join(FOLDER).join("1.json");
+        std::fs::write(&ask, "{}").unwrap();
+        assert!(wait(WATCH_EVERY * 2) > 0);
+        std::fs::remove_file(&ask).unwrap();
+        wait(WATCH_EVERY);
+        store::write_status(&dir, "3 new").unwrap();
+        assert!(wait(WATCH_EVERY * 2) > 0);
+        drop(watch);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn known_requests_are_read_once_and_others_are_ignored() {
