@@ -175,7 +175,9 @@ fn duplicate(device: &ID3D11Device, monitor: isize) -> Result<IDXGIOutputDuplica
 /// being recorded even when the game runs the screen at another one.
 #[derive(Default)]
 struct Hand {
-    scaler: Option<((u32, u32), Scaler)>,
+    /// For a game that runs the screen at another size than is recorded. The
+    /// video processor can't read the duplicate, so it goes through our copy.
+    scaling: Option<((u32, u32), ID3D11Texture2D, Scaler)>,
 }
 
 impl Hand {
@@ -200,15 +202,14 @@ impl Hand {
         if from == size {
             unsafe { context.CopyResource(&target, picture) };
         } else {
-            if self.scaler.as_ref().is_none_or(|(had, _)| *had != from) {
-                self.scaler = Some((from, Scaler::picture(&device, &context, from, size)?));
+            if self.scaling.as_ref().is_none_or(|(had, ..)| *had != from) {
+                let copy = gpu::spare_texture(&device, &size_of(picture).0)?;
+                let scaler = Scaler::picture(&device, &context, from, size)?;
+                self.scaling = Some((from, copy, scaler));
             }
-            // The duplicate's own texture cannot be read by the video
-            // processor, so it goes through one of ours.
-            let copy = gpu::spare_texture(&device, &size_of(picture).0)?;
-            unsafe { context.CopyResource(&copy, picture) };
-            if let Some((_, scaler)) = &mut self.scaler {
-                scaler.draw(&copy, &target, 0)?;
+            if let Some((_, copy, scaler)) = &mut self.scaling {
+                unsafe { context.CopyResource(&*copy, picture) };
+                scaler.draw(copy, &target, 0)?;
             }
         }
         if s.keep != Keep::Card {
