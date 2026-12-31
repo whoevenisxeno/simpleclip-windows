@@ -528,12 +528,9 @@ pub fn stage(root: &Path, entry: &Entry) -> Result<Manifest, String> {
     Ok(m)
 }
 
-fn staged_manifest(root: &Path, id: &str) -> Option<Manifest> {
+/// The update waiting to go in, once it is complete.
+pub fn staged_manifest(root: &Path, id: &str) -> Option<Manifest> {
     read_manifest(&staged_of(root, id)).filter(|m| m.name == id)
-}
-
-pub fn has_staged(root: &Path, id: &str) -> bool {
-    staged_manifest(root, id).is_some()
 }
 
 pub fn apply(root: &Path, id: &str) -> Result<bool, String> {
@@ -814,7 +811,7 @@ mod tests {
             r#"{"name":"voice","version":"1.1.0","exe":"v.exe"}"#,
             "v.exe",
         );
-        assert!(has_staged(&dir, "voice"));
+        assert!(staged_manifest(&dir, "voice").is_some());
         assert_eq!(apply(&dir, "voice"), Ok(true));
         assert_eq!(read_manifest(&dir.join("voice")).unwrap().version, "1.1.0");
         assert_eq!(read_settings(&dir.join("voice")), v);
@@ -956,7 +953,7 @@ mod tests {
             r#"{"name":"events","version":"9.0.0","exe":"v.exe"}"#,
             "v.exe",
         );
-        assert!(!has_staged(&dir, "voice"));
+        assert!(staged_manifest(&dir, "voice").is_none());
         assert_eq!(apply(&dir, "voice"), Ok(false));
         assert!(!staged_of(&dir, "voice").exists());
         let _ = std::fs::remove_dir_all(&dir);

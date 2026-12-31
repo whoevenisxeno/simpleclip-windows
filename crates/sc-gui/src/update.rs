@@ -1,6 +1,7 @@
 use crate::theme::{self, pal};
 use crate::widgets;
 use egui::{Align2, Color32, FontId, RichText, Rounding, Stroke};
+use sc_core::store::sha256_of;
 pub use sc_core::update::Release;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -505,26 +506,6 @@ impl Updater {
     }
 }
 
-fn sha256_of(path: &Path) -> Option<String> {
-    use std::os::windows::process::CommandExt;
-    let out = std::process::Command::new("certutil")
-        .arg("-hashfile")
-        .arg(path)
-        .arg("SHA256")
-        .creation_flags(0x0800_0000)
-        .output()
-        .ok()?;
-    String::from_utf8_lossy(&out.stdout)
-        .lines()
-        .nth(1)
-        .map(|l| {
-            l.split_whitespace()
-                .collect::<String>()
-                .to_ascii_lowercase()
-        })
-        .filter(|h| h.len() == 64 && h.chars().all(|c| c.is_ascii_hexdigit()))
-}
-
 pub fn clean_old_downloads() {
     let Ok(entries) = std::fs::read_dir(std::env::temp_dir()) else {
         return;
@@ -693,7 +674,7 @@ fn libraries_unchanged(r: &Release, dir: &Path) -> bool {
     seen > 0
 }
 
-pub(crate) fn download_file(
+fn download_file(
     asset: &sc_core::update::Asset,
     dest: &Path,
     progress: &AtomicU64,
@@ -703,8 +684,8 @@ pub(crate) fn download_file(
     let _ = std::fs::remove_file(dest);
     let result = (|| -> Result<(), String> {
         let mut child = std::process::Command::new("curl.exe")
+            .args(sc_core::update::CURL)
             .args([
-                "-fsSL",
                 "--retry",
                 "2",
                 "--max-time",
@@ -713,8 +694,6 @@ pub(crate) fn download_file(
                 "30",
                 "--speed-limit",
                 "1024",
-                "-H",
-                "User-Agent: SimpleClip",
                 "-o",
             ])
             .arg(dest)
