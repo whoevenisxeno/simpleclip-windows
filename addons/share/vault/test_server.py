@@ -102,6 +102,16 @@ class VaultTest(unittest.TestCase):
 
     # -- the web page
 
+    def test_a_password_sign_in_never_counts_as_the_key_once_it_is_gone(self):
+        self.config(web_page=True)
+        self.set_password("ann", "correct horse")
+        user = next(u for u in self.vault.users() if u["name"] == "ann")
+        token = self.vault.open_session(user, False, "password")
+        self.assertEqual(self.vault.account(user, token)["how"], "password")
+        self.vault.close_session(token)
+        self.assertEqual(self.vault.account(user, token)["how"], "password")
+        self.assertEqual(self.vault.account(user, "")["how"], "key")
+
     def web(self, method, path, body=None, cookie=None, **headers):
         """As a browser: no key in a header, and the whole answer back."""
         conn = http.client.HTTPConnection(*self.http.server_address, timeout=10)
@@ -391,7 +401,8 @@ class VaultTest(unittest.TestCase):
         path = self.root / "x.mp4"
         for data, seconds in ((box(b"ftyp", b"mp42") + box(b"moov", old), 33.5),
                               (box(b"ftyp", b"mp42") + box(b"mdat", bytes(999)) + box(b"moov", new), 12.0),
-                              (CLIP, None), (b"", None), (b"\0" * 64, None), (box(b"moov", old)[:30], None)):
+                              (CLIP, None), (b"", None), (b"\0" * 64, None), (box(b"moov", old)[:30], None),
+                              (b"\0\0\0\1free" + b"\xff" * 8, None)):
             path.write_bytes(data)
             self.assertEqual(server.clip_seconds(path), seconds)
 
@@ -684,11 +695,49 @@ class VaultTest(unittest.TestCase):
             f"POST /v1/nothing HTTP/1.1\r\n{auth}{size}\r\n{hidden}",
             f"GET /v1/info HTTP/1.1\r\n{auth}Content-Length: 0\r\n{size}\r\n{hidden}",
             f"GET /v1/info HTTP/1.1\r\n{auth}Transfer-Encoding: chunked\r\n\r\n0\r\n\r\n{hidden}",
+            f"GET /v1/info HTTP/1.1\r\n{auth}Transfer-Encoding:\r\n\r\n{hidden}",
+            f"GET /v1/info HTTP/1.1\r\n{auth}X-Odd : 1\r\n{size}\r\n{hidden}",
+            f"GET /v1/info HTTP/1.1\r\n{auth}Content-Length : {len(hidden)}\r\n\r\n{hidden}",
         ]
         for case in cases:
             answer = self.raw(case + "\r\n\r\n")
             self.assertEqual(answer.count(b"HTTP/1.1 "), 1, (case, answer))
             self.assertIn(b"Connection: close", answer)
+
+    def test_an_answer_that_breaks_off_is_not_followed_by_another(self):
+        self.upload("ann", "shared", "a.mp4")
+        real_audit = server.Handler.audit
+
+        def broken(handler, who, text):
+            raise ValueError("trouble once the answer is on its way")
+
+        server.Handler.audit = broken
+        self.addCleanup(setattr, server.Handler, "audit", real_audit)
+        with contextlib.redirect_stderr(io.StringIO()):
+            answer = self.raw(f"GET /v1/file?path=shared/a.mp4 HTTP/1.1\r\nHost: v\r\n"
+                              f"Authorization: Bearer {self.keys['ann']}\r\n\r\n")
+        self.assertEqual(answer.count(b"HTTP/1.1 "), 1)
+        self.assertTrue(answer.endswith(CLIP))
+
+    def test_odd_digits_are_refused(self):
+        upload = self.call("ann", "POST", "/v1/upload", {"folder": "shared", "name": "a.mp4", "size": len(CLIP),
+                                                            "sha256": "0" * 64})[1]["id"]
+        for offset in ("%C2%B2", "9" * 5000, "-1", ""):
+            status, _ = self.call("ann", "PUT", f"/v1/upload/{upload}?offset={offset}", CLIP)
+            self.assertEqual(status, 400, offset[:20])
+
+    def test_a_code_with_a_line_break_is_refused(self):
+        code = "SC1-" + "a" * 60
+        self.assertEqual(self.call("ann", "PUT", "/v1/sharing", {"code": code + "\n"})[0], 400)
+        self.assertEqual(self.call("ann", "PUT", "/v1/sharing", {"code": code})[0], 200)
+
+    def test_a_settings_file_that_cannot_be_written_leaves_the_old_one_alone(self):
+        path = self.root / "config.json"
+        before = path.read_bytes()
+        with self.assertRaises(TypeError):
+            server.write_json(path, {"a": object()})
+        self.assertEqual(path.read_bytes(), before)
+        self.assertEqual([p.name for p in self.root.iterdir() if "tmp" in p.name], [])
 
     def test_a_repeated_long_name_can_still_be_deleted(self):
         for long in ["a" * 116 + ".mp4", "\u00e8" * 112 + ".mp4"]:

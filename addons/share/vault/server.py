@@ -183,7 +183,7 @@ def clip_seconds(path):
                     size, head = struct.unpack(">Q", handle.read(8))[0], 16
                 elif size == 0:
                     size = end - at
-                if size < head:
+                if not head <= size <= end - at:
                     return None
                 if kind == b"moov":
                     at += head
@@ -246,11 +246,15 @@ def token_hash(token):
 
 
 def write_json(path, value):
-    temp = path.with_suffix(".tmp")
-    fd = os.open(temp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-    with os.fdopen(fd, "w", encoding="utf-8") as handle:
-        json.dump(value, handle, indent=2)
-    os.replace(temp, path)
+    # A name of its own, as the server and an owner command may write at once.
+    temp = path.with_name(f"{path.name}.{secrets.token_hex(8)}.tmp")
+    fd = os.open(temp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            json.dump(value, handle, indent=2)
+        os.replace(temp, path)
+    finally:
+        temp.unlink(missing_ok=True)
 
 
 def clean_line(value, limit, keep_newlines=False):
@@ -538,7 +542,8 @@ class Vault:
     def account(self, user, token):
         """What the settings page shows someone about their own sign-in."""
         here = token_hash(token)
-        how = self.sessions.get(here, {}).get("how", "key")
+        # A sign-in that ended a moment ago may have been one with a password.
+        how = self.sessions.get(here, {"how": "password"}).get("how", "key") if token else "key"
         mine = [(k, s) for k, s in self.live_sessions(user) if how == "key" or k == here]
         return {
             "password": bool(user.get("password")),
@@ -1098,7 +1103,7 @@ class Vault:
     # -- who is sharing ----------------------------------------------------
 
     def say_sharing(self, user, code):
-        if not isinstance(code, str) or not INVITE_CODE.match(code):
+        if not isinstance(code, str) or not INVITE_CODE.fullmatch(code):
             raise Fail(400, "that is not an invite code")
         with self.lock:
             self.sharing[user["name"]] = (code, time.time())
@@ -1132,7 +1137,7 @@ class Vault:
             least = 12 if is_media(name) else 1
             if type(size) is not int or size < least or size > self.config["max_file_gb"] * GB:
                 raise Fail(413, "that file is too big or empty")
-            if not isinstance(sha256, str) or not SHA256.match(sha256):
+            if not isinstance(sha256, str) or not SHA256.fullmatch(sha256):
                 raise Fail(400, "bad checksum")
             mine = [u for u in self.uploads.values() if u["user"] == user["name"]]
             if len(mine) >= MAX_UPLOADS_PER_USER:
@@ -1341,19 +1346,26 @@ class Handler(BaseHTTPRequestHandler):
         headers = getattr(self, "headers", None)
         if headers is None or self.consumed:
             return False
-        if headers.get("Transfer-Encoding"):
+        if headers.defects or headers.get("Transfer-Encoding") is not None:
             return True
         return headers.get("Content-Length", "0").strip() != "0"
 
     def check_framing(self):
-        """Refuses anything a proxy and this server could disagree about."""
-        if self.headers.get("Transfer-Encoding"):
+        """Refuses anything a proxy and this server could disagree about. Python
+        drops every header after one it can't read, and only notes a defect."""
+        if self.headers.defects:
+            raise Fail(400, "bad request")
+        if self.headers.get("Transfer-Encoding") is not None:
             raise Fail(411, "send a Content-Length")
         lengths = self.headers.get_all("Content-Length") or []
         if len(lengths) > 1 or any(not re.fullmatch(r"[0-9]{1,12}", v) for v in lengths):
             raise Fail(400, "bad length")
         if self.command in ("GET", "DELETE") and lengths and int(lengths[0]) != 0:
             raise Fail(400, "this request takes no body")
+
+    def send_response(self, *args):
+        self.answered = True
+        super().send_response(*args)
 
     def reply(self, status, value, headers=None):
         # Bytes nobody read would be taken for the next request on this
@@ -1374,12 +1386,7 @@ class Handler(BaseHTTPRequestHandler):
         self.wfile.write(body)
 
     def length(self):
-        if self.headers.get("Transfer-Encoding"):
-            raise Fail(411, "send a Content-Length")
-        raw = self.headers.get("Content-Length", "0")
-        if not raw.isdigit():
-            raise Fail(400, "bad length")
-        return int(raw)
+        return int(self.headers.get("Content-Length", "0"))
 
     def skip_body(self, length):
         while length:
@@ -1439,7 +1446,7 @@ class Handler(BaseHTTPRequestHandler):
             if self.command != "GET":
                 raise Fail(404, "not found")
             host = self.headers.get("Host", "")
-            if self.headers.get("X-Forwarded-Proto", "").strip().lower() == "http" and HOST.match(host):
+            if self.headers.get("X-Forwarded-Proto", "").strip().lower() == "http" and HOST.fullmatch(host):
                 self.send_response(308)
                 self.send_header("Location", f"https://{host}/")
                 self.send_header("Content-Length", "0")
@@ -1583,6 +1590,7 @@ class Handler(BaseHTTPRequestHandler):
 
     def handle_any(self):
         self.consumed = False
+        self.answered = False
         self.on_web = False
         try:
             self.check_framing()
@@ -1591,7 +1599,7 @@ class Handler(BaseHTTPRequestHandler):
                 nonce = parse_qs(url.query).get("nonce", [""])[0]
                 if self.from_outside():
                     raise Fail(404, "not found")
-                if not NONCE.match(nonce):
+                if not NONCE.fullmatch(nonce):
                     raise Fail(400, "bad nonce")
                 self.reply(200, {"proof": self.server.vault.proof(nonce)})
                 return
@@ -1614,8 +1622,10 @@ class Handler(BaseHTTPRequestHandler):
     do_GET = do_POST = do_PUT = do_DELETE = handle_any
 
     def refuse(self, status, message):
-        if status in (400, 411):
+        if status in (400, 411) or self.answered:
             self.close_connection = True
+        if self.answered:
+            return
         try:
             self.reply(status, {"error": message})
         except OSError:
@@ -1695,12 +1705,12 @@ class Handler(BaseHTTPRequestHandler):
 
     def route_upload(self, user, method, parts, query):
         vault = self.server.vault
-        if not UPLOAD_ID.match(parts[0]):
+        if not UPLOAD_ID.fullmatch(parts[0]):
             raise Fail(404, "no such upload")
         upload_id = parts[0]
         if method == "PUT" and len(parts) == 1:
             offset = query.get("offset", "")
-            if not offset.isdigit():
+            if not re.fullmatch(r"[0-9]{1,15}", offset):
                 raise Fail(400, "bad offset")
             length = self.length()
             try:
@@ -2729,7 +2739,7 @@ def cmd_init(args):
 
 def cmd_add_user(args):
     vault = Vault(args.root)
-    if not USER_NAME.match(args.name):
+    if not USER_NAME.fullmatch(args.name):
         raise SystemExit("Names use a-z, 0-9, - and _ (up to 32).")
     users = vault.users()
     if any(u["name"] == args.name for u in users):
