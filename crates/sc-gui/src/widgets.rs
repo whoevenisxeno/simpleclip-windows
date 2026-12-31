@@ -48,6 +48,7 @@ fn named(ui: &Ui, label: &str) -> String {
 fn in_row(ui: &mut Ui, row: &str, add: impl FnOnce(&mut Ui)) {
     let id = Id::new(ROW_ID);
     ui.data_mut(|d| d.insert_temp(id, row.to_string()));
+    ui.spacing_mut().item_spacing.x = 12.0;
     add(ui);
     ui.data_mut(|d| d.remove::<String>(id));
 }
@@ -268,6 +269,9 @@ pub fn section<R>(ui: &mut Ui, header: Option<&str>, add: impl FnOnce(&mut Secti
     out
 }
 
+/// Below this a row gives its controls a line of their own rather than cut its text.
+const NARROW: f32 = 560.0;
+
 impl Section<'_> {
     fn divider(&mut self) {
         let draw = if self.flat {
@@ -293,36 +297,69 @@ impl Section<'_> {
         }
         self.divider();
         let p = pal_ui(self.ui);
-        let h = if hint.is_some() { 60.0 } else { 50.0 };
         let w = self.ui.available_width();
-        if w < 560.0 {
+        let width_of = |ui: &Ui, text: &str, size: f32| {
+            let font = FontId::proportional(size);
+            let galley = ui.painter().layout_no_wrap(text.to_string(), font, p.text);
+            galley.size().x
+        };
+        let label_w = width_of(self.ui, label, 14.0);
+        let hint_in = |ui: &Ui, room: f32| {
+            hint.map(|hint| {
+                let mut job = egui::text::LayoutJob::simple(
+                    hint.to_string(),
+                    FontId::proportional(12.0),
+                    p.text_2,
+                    room,
+                );
+                job.wrap.max_rows = 2;
+                ui.fonts(|f| f.layout_job(job))
+            })
+        };
+        // How many lines the hint takes beside the controls, 0 when they need a line of their own.
+        let lines_id = self.ui.id().with(("row-lines", label));
+        let lines = self.ui.data(|d| d.get_temp(lines_id)).unwrap_or(1usize);
+        let refit = |ui: &Ui, controls: f32| {
+            let room = w - controls - 16.0;
+            let galley = hint_in(ui, room.max(80.0));
+            let cut = room < label_w || galley.as_ref().is_some_and(|g| g.elided);
+            let now = match galley {
+                _ if w < NARROW && cut => 0,
+                Some(g) => g.rows.len(),
+                None => 1,
+            };
+            if now != lines {
+                ui.data_mut(|d| d.insert_temp(lines_id, now));
+                ui.ctx().request_discard("a row changed shape");
+            }
+        };
+        if lines == 0 {
             self.ui.add_space(12.0);
             self.ui.label(RichText::new(label).size(14.0).color(p.text));
             if let Some(h) = hint {
                 self.ui.label(RichText::new(h).size(12.0).color(p.text_2));
             }
             self.ui.add_space(8.0);
-            self.ui.allocate_ui_with_layout(
-                vec2(w, 36.0),
-                Layout::right_to_left(Align::Center),
-                |ui| in_row(ui, label, control),
-            );
+            let used = self
+                .ui
+                .allocate_ui_with_layout(
+                    vec2(w, 36.0),
+                    Layout::right_to_left(Align::Center),
+                    |ui| {
+                        in_row(ui, label, control);
+                        ui.min_rect().width()
+                    },
+                )
+                .inner;
             self.ui.add_space(12.0);
+            refit(self.ui, used);
             return;
         }
-        let tall_id = self.ui.id().with(("two-line-hint", label));
-        let tall = self.ui.data(|d| d.get_temp(tall_id)).unwrap_or(false);
-        let h = if tall { h + 14.0 } else { h };
+        let h = if hint.is_some() { 60.0 } else { 50.0 };
+        let h = if lines > 1 { h + 14.0 } else { h };
         let (row, _) = self.ui.allocate_exact_size(vec2(w, h), Sense::hover());
-        let width_of = |text: &str, size: f32| {
-            self.ui
-                .painter()
-                .layout_no_wrap(text.to_string(), egui::FontId::proportional(size), p.text)
-                .size()
-                .x
-        };
-        let hint_w = hint.map_or(0.0, |t| width_of(t, 12.0));
-        let keep = width_of(label, 14.0).max(hint_w.min(w * 0.4)).min(w * 0.5) + 16.0;
+        let hint_w = hint.map_or(0.0, |t| width_of(self.ui, t, 12.0));
+        let keep = label_w.max(hint_w.min(w * 0.4)).min(w * 0.5) + 16.0;
         let mut controls = self.ui.new_child(
             egui::UiBuilder::new()
                 .max_rect(egui::Rect::from_min_max(
@@ -341,31 +378,18 @@ impl Section<'_> {
                 .layout(Layout::top_down(Align::Min)),
         );
         text.spacing_mut().item_spacing.y = 2.0;
-        let hint_galley = hint.map(|hint| {
-            let mut job = egui::text::LayoutJob::simple(
-                hint.to_string(),
-                FontId::proportional(12.0),
-                p.text_2,
-                text_rect.width(),
-            );
-            job.wrap.max_rows = 2;
-            text.fonts(|f| f.layout_job(job))
-        });
+        let hint_galley = hint_in(self.ui, text_rect.width());
         let text_h = 20.0 + hint_galley.as_ref().map_or(0.0, |g| 2.0 + g.size().y);
         text.add_space(((h - text_h) / 2.0).max(0.0));
         text.add(egui::Label::new(RichText::new(label).size(14.0).color(p.text)).truncate());
         if let (Some(hint), Some(galley)) = (hint, hint_galley) {
-            let two = galley.rows.len() > 1;
-            if two != tall {
-                self.ui.data_mut(|d| d.insert_temp(tall_id, two));
-                self.ui.ctx().request_discard("a hint needs another line");
-            }
             let cut = galley.elided;
             let shown = text.label(galley);
             if cut {
                 shown.on_hover_text(hint);
             }
         }
+        refit(self.ui, used.width());
     }
 
     pub fn pair(
@@ -386,34 +410,43 @@ impl Section<'_> {
                 ui.label(RichText::new(h).size(12.0).color(p.text_2));
             }
         };
-        if w < 640.0 {
-            self.ui.add_space(10.0);
-            self.ui.horizontal(|ui| in_row(ui, keywords, left));
-            hint_text(self.ui);
-            self.ui.add_space(6.0);
-            self.ui.allocate_ui_with_layout(
-                vec2(w, 36.0),
-                Layout::right_to_left(Align::Center),
-                |ui| in_row(ui, keywords, right),
-            );
-            self.ui.add_space(10.0);
-            return;
-        }
-        let h = if hint.is_some() { 66.0 } else { 54.0 };
-        self.ui
-            .allocate_ui_with_layout(vec2(w, h), Layout::left_to_right(Align::Center), |ui| {
-                ui.set_min_height(h);
-                ui.vertical(|ui| {
-                    ui.spacing_mut().item_spacing.y = 4.0;
-                    let content = if hint.is_some() { 52.0 } else { 32.0 };
-                    ui.add_space(((h - content) / 2.0).max(0.0));
-                    ui.horizontal(|ui| in_row(ui, keywords, left));
-                    hint_text(ui);
-                });
+        let need_id = self.ui.next_auto_id().with("pair-width");
+        let need = self.ui.data(|d| d.get_temp(need_id)).unwrap_or(0.0);
+        let stacked = need > w;
+        self.ui.add_space(10.0);
+        let mut left_w = 0.0;
+        let mut right_w = 0.0;
+        let line = Layout::left_to_right(Align::Center);
+        let later = self
+            .ui
+            .allocate_ui_with_layout(vec2(w, 36.0), line, |ui| {
+                let left = ui.horizontal(|ui| in_row(ui, keywords, left));
+                left_w = left.response.rect.width();
+                if stacked {
+                    return Some(right);
+                }
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    in_row(ui, keywords, right)
+                    in_row(ui, keywords, right);
+                    right_w = ui.min_rect().width();
                 });
+                None
+            })
+            .inner;
+        hint_text(self.ui);
+        if let Some(right) = later {
+            self.ui.add_space(6.0);
+            let line = Layout::right_to_left(Align::Center);
+            self.ui.allocate_ui_with_layout(vec2(w, 36.0), line, |ui| {
+                in_row(ui, keywords, right);
+                right_w = ui.min_rect().width();
             });
+        }
+        self.ui.add_space(10.0);
+        let now = left_w + right_w + 16.0;
+        self.ui.data_mut(|d| d.insert_temp(need_id, now));
+        if (now > w) != stacked {
+            self.ui.ctx().request_discard("a row changed shape");
+        }
     }
 
     pub fn full(&mut self, keywords: &str, add: impl FnOnce(&mut Ui)) {
@@ -902,13 +935,6 @@ pub fn mini_icon_button(
 pub fn dot(ui: &mut Ui, color: Color32) {
     let (rect, _) = ui.allocate_exact_size(vec2(10.0, 10.0), Sense::hover());
     ui.painter().circle_filled(rect.center(), 4.5, color);
-}
-
-pub fn keycaps(ui: &mut Ui, combo: &str) {
-    ui.spacing_mut().item_spacing.x = 5.0;
-    for part in combo.split('+').filter(|s| !s.is_empty()) {
-        keycap(ui, part);
-    }
 }
 
 pub fn keycaps_rtl(ui: &mut Ui, combo: &str) {
@@ -1649,6 +1675,10 @@ pub fn monitor_picker(
                     theme::on_accent(&p),
                 );
             }
+            let title = match m.name.trim() {
+                "" => format!("Screen {}", m.id),
+                name => name.to_string(),
+            };
             let hz = (m.refresh_mhz as f32 / 1000.0).round();
             let mut line = format!("{}\u{00D7}{}", m.width, m.height);
             if hz > 0.0 {
@@ -1660,7 +1690,7 @@ pub fn monitor_picker(
             ui.painter().text(
                 pos2(rect.left() + 2.0, frame.bottom() + 8.0),
                 Align2::LEFT_TOP,
-                &m.name,
+                title,
                 FontId::new(13.0, theme::semibold()),
                 p.text,
             );
@@ -1876,6 +1906,64 @@ mod row_tests {
             let hint = h.at(hint, 0).unwrap();
             assert_eq!((hint.height() / 14.0).round() as i32, lines, "{hint:?}");
             assert!(hint.bottom() + 6.0 < h.at("Next", 0).unwrap().top());
+        }
+    }
+
+    #[test]
+    fn a_control_sits_beside_its_label_as_long_as_it_fits() {
+        let lengths = [
+            (15u32, "15 s"),
+            (30, "30 s"),
+            (45, "45 s"),
+            (60, "1 min"),
+            (120, "2 min"),
+        ];
+        let mut secs = 30;
+        for (width, beside) in [(560.0, true), (330.0, false)] {
+            let mut h = Harness::new().sized(width + 16.0, 400.0);
+            for _ in 0..3 {
+                h.frame(Vec::new(), egui::Modifiers::NONE, &mut |ui| {
+                    section(ui, None, |s| {
+                        s.row("Keep the last", Some("Length of each saved clip"), |ui| {
+                            segmented(ui, &mut secs, &lengths);
+                        });
+                    });
+                });
+            }
+            let label = h.at("Keep the last", 0).unwrap();
+            let first = h.at("15 s", 0).unwrap();
+            let hint = h.at("Length of each saved clip", 0).unwrap();
+            assert_eq!(first.top() < hint.bottom(), beside, "at {width}");
+            assert!(first.left() > label.right() || !beside);
+            assert!(first.left() > 0.0 && h.at("2 min", 0).unwrap().right() < width);
+        }
+    }
+
+    #[test]
+    fn a_pair_shares_one_line_as_long_as_it_fits() {
+        for (width, beside) in [(500.0, true), (300.0, false)] {
+            let mut h = Harness::new().sized(width, 400.0);
+            for _ in 0..3 {
+                h.frame(Vec::new(), egui::Modifiers::NONE, &mut |ui| {
+                    section(ui, None, |s| {
+                        s.pair(
+                            "both",
+                            None,
+                            |ui| {
+                                ui.allocate_space(vec2(180.0, 30.0));
+                                ui.label("Left");
+                            },
+                            |ui| {
+                                ui.allocate_space(vec2(100.0, 30.0));
+                                ui.label("Right");
+                            },
+                        );
+                    });
+                });
+            }
+            let (left, right) = (h.at("Left", 0).unwrap(), h.at("Right", 0).unwrap());
+            assert_eq!(right.top() < left.bottom(), beside, "at {width}");
+            assert!(right.left() > 0.0);
         }
     }
 
