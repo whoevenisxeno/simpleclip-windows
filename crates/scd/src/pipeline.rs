@@ -602,39 +602,21 @@ pub struct Clip {
     pub encoder: EncoderKind,
 }
 
-/// What a clip is called while it is being written.
-const UNFINISHED: &str = "scpart";
-
 impl Clip {
-    /// Written under another name first, so `path` only ever holds a whole clip.
     pub fn write(&self, path: &Path) -> Result<f64> {
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent).context("can't open the clip folder")?;
         }
-        let part = path.with_extension(UNFINISHED);
-        let done = write_clip(&self.video, &self.params, &self.audio, &part)
-            .and_then(|secs| move_into_place(&part, path).map(|()| secs));
-        if done.is_err() {
-            let _ = std::fs::remove_file(&part);
-        }
-        done
+        sc_ffmpeg::write_whole(path, |part| {
+            write_clip(&self.video, &self.params, &self.audio, part)
+        })
     }
-}
-
-fn move_into_place(part: &Path, path: &Path) -> Result<()> {
-    for tries in 1..=10 {
-        if std::fs::rename(part, path).is_ok() {
-            return Ok(());
-        }
-        // Something scanning the new file can hold it for a moment.
-        std::thread::sleep(std::time::Duration::from_millis(50 * tries));
-    }
-    std::fs::rename(part, path).context("finish the clip")
 }
 
 /// Removes what a crash or a power cut left half written in the clip folder
 /// `dir` and the folders for days or games in it.
 pub fn sweep_unfinished(dir: &Path) {
+    const DAY: std::time::Duration = std::time::Duration::from_secs(24 * 3600);
     let files = |dir: &Path| -> Vec<PathBuf> {
         let entries = std::fs::read_dir(dir).into_iter().flatten().flatten();
         entries.map(|e| e.path()).collect()
@@ -646,13 +628,15 @@ pub fn sweep_unfinished(dir: &Path) {
         .flat_map(|p| files(p))
         .collect();
     for p in top.iter().chain(&below) {
+        // Browsers call a download the same, but keep its real name beside it.
+        let whole = p.with_extension("");
+        let ours = whole.extension().is_some_and(|e| e == "mp4")
+            && p.extension().is_some_and(|e| e == "part")
+            && !whole.exists();
+        let changed = std::fs::metadata(p).and_then(|m| m.modified()).ok();
+        let age = changed.and_then(|t| t.elapsed().ok());
         // A new one may be in use, perhaps by another PC sharing the folder.
-        let old = || {
-            let changed = std::fs::metadata(p).and_then(|m| m.modified()).ok();
-            let age = changed.and_then(|t| t.elapsed().ok());
-            age.is_some_and(|a| a > std::time::Duration::from_secs(3600))
-        };
-        if p.extension().is_some_and(|e| e == UNFINISHED) && old() {
+        if ours && age.is_some_and(|a| a > DAY) {
             let _ = std::fs::remove_file(p);
         }
     }
@@ -881,13 +865,14 @@ mod tests {
         let dir = folder("sweep");
         let day = dir.join("2026-01-01");
         std::fs::create_dir_all(&day).unwrap();
-        let old = std::time::SystemTime::now() - std::time::Duration::from_secs(7200);
+        let old = std::time::SystemTime::now() - std::time::Duration::from_secs(25 * 3600);
         for (path, stale) in [
-            (dir.join("a.scpart"), true),
-            (day.join("b.scpart"), true),
-            (dir.join("new.scpart"), false),
+            (dir.join("a.mp4.part"), true),
+            (day.join("b.mp4.part"), true),
+            (dir.join("new.mp4.part"), false),
             (dir.join("old.mp4"), true),
-            (dir.join("film.mp4.part"), true),
+            (dir.join("old.mp4.part"), true),
+            (dir.join("other.zip.part"), true),
         ] {
             let file = std::fs::File::create(&path).unwrap();
             if stale {
@@ -898,10 +883,14 @@ mod tests {
         assert!(names(&day).is_empty());
         let mut left = names(&dir);
         left.sort();
-        assert_eq!(
-            left,
-            ["2026-01-01", "film.mp4.part", "new.scpart", "old.mp4"]
-        );
+        let kept = [
+            "2026-01-01",
+            "new.mp4.part",
+            "old.mp4",
+            "old.mp4.part",
+            "other.zip.part",
+        ];
+        assert_eq!(left, kept);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
