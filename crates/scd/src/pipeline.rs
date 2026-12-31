@@ -616,7 +616,6 @@ impl Clip {
 /// Removes what a crash or a power cut left half written in the clip folder
 /// `dir` and the folders for days or games in it.
 pub fn sweep_unfinished(dir: &Path) {
-    const DAY: std::time::Duration = std::time::Duration::from_secs(24 * 3600);
     let files = |dir: &Path| -> Vec<PathBuf> {
         let entries = std::fs::read_dir(dir).into_iter().flatten().flatten();
         entries.map(|e| e.path()).collect()
@@ -628,14 +627,25 @@ pub fn sweep_unfinished(dir: &Path) {
         .flat_map(|p| files(p))
         .collect();
     for p in top.iter().chain(&below) {
-        let ours = p.extension().is_some_and(|e| e == "scpart");
-        let changed = std::fs::metadata(p).and_then(|m| m.modified()).ok();
-        let age = changed.and_then(|t| t.elapsed().ok());
-        // A new one may be in use, perhaps by another PC sharing the folder.
-        if ours && age.is_some_and(|a| a > DAY) {
+        if p.extension().is_some_and(|e| e == "scpart") && abandoned(p) {
             let _ = std::fs::remove_file(p);
         }
     }
+}
+
+/// Whether nobody is writing `part`. Windows opens a file for us alone only if
+/// no program has it open, also one on another PC sharing the folder. A file
+/// just closed may be about to get its real name.
+fn abandoned(part: &Path) -> bool {
+    use std::os::windows::fs::OpenOptionsExt;
+    const JUST_CLOSED: std::time::Duration = std::time::Duration::from_secs(60);
+    let alone = std::fs::OpenOptions::new()
+        .read(true)
+        .share_mode(0)
+        .open(part);
+    let changed = alone.and_then(|file| file.metadata()?.modified()).ok();
+    let age = changed.and_then(|t| t.elapsed().ok());
+    age.is_some_and(|a| a > JUST_CLOSED)
 }
 
 /// Cuts one part of the screen out of `frame`: its size, greys and tints.
