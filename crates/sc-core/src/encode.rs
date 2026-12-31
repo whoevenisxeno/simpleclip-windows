@@ -34,7 +34,6 @@ pub struct Wanted {
 #[derive(Debug, Clone)]
 pub struct EncodedPacket {
     pub timestamp: Timestamp,
-    pub duration: i64,
     pub keyframe: bool,
     /// Shared, so taking a clip out of the buffer copies none of it.
     pub data: Arc<[u8]>,

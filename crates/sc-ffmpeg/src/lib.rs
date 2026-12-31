@@ -25,9 +25,7 @@ pub use edit::{
 };
 pub use encoder::{CodecParams, Encoder};
 pub use mux::{compressed_path, part_path, unique_output, write_whole, Mp4Muxer};
-pub use player::{
-    first_pts, media_info, spawn_audio, spawn_video, MediaInfo, VideoFrame, AUDIO_RATE,
-};
+pub use player::{media_info, spawn_audio, spawn_video, MediaInfo, VideoFrame, AUDIO_RATE};
 pub use stretch::Stretcher;
 pub use thumb::{frame_at, thumbnail};
 pub use trim::{probe_duration, trim_copy, with_sound_of};

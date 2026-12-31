@@ -64,6 +64,14 @@ fn main() -> Result<()> {
         thumbs::prune();
         pipeline::sweep_unfinished(&snapshot.save.resolve_dir());
         pipeline::sweep_unfinished(&state::usual_folder(&snapshot).save.resolve_dir());
+        for dir in snapshot
+            .save
+            .trim_directory
+            .iter()
+            .chain(&snapshot.save.library_folders)
+        {
+            pipeline::sweep_unfinished(dir);
+        }
     });
     win::spawn_hotkey(daemon.clone());
     discord::spawn(daemon.clone());

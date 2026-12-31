@@ -163,19 +163,17 @@ fn dispatch(req: Request, daemon: &Daemon) -> Response {
             start_secs,
             end_secs,
             dest,
-        } => match trim(
-            &path,
-            start_secs,
-            end_secs,
-            dest,
-            daemon.config.read().unwrap().save.trim_directory.clone(),
-        ) {
-            Ok((path, duration_secs)) => Response::Saved {
-                path,
-                duration_secs,
-            },
-            Err(message) => Response::Error { message },
-        },
+        } => {
+            // Taken first: held inside the match, the settings stay locked for the whole trim.
+            let folder = daemon.config.read().unwrap().save.trim_directory.clone();
+            match trim(&path, start_secs, end_secs, dest, folder) {
+                Ok((path, duration_secs)) => Response::Saved {
+                    path,
+                    duration_secs,
+                },
+                Err(message) => Response::Error { message },
+            }
+        }
         Request::Compress {
             path,
             target_mb,

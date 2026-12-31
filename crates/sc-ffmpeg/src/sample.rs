@@ -99,6 +99,42 @@ pub fn make_clip(path: &Path, secs: u32, w: u32, h: u32, audio: bool) -> bool {
     mux.finish().is_ok()
 }
 
+/// Two seconds of sound with a dark picture at 0 s and a bright one at 1 s.
+pub fn make_still_clip(path: &Path) -> bool {
+    let (w, h) = (320usize, 180usize);
+    let Ok(mut enc) = Encoder::new(w as u32, h as u32, FPS, 3_000, FPS * 2, false) else {
+        return false;
+    };
+    let mut aac = AacEncoder::new(AUDIO_RATE, 2, 96).unwrap();
+    let mut mux = Mp4Muxer::with_audio(
+        path,
+        &enc.codec_params().unwrap(),
+        &aac.codec_params().unwrap(),
+        aac.rate(),
+    )
+    .unwrap();
+    let mut packets = Vec::new();
+    for (luma, ns) in [(40u8, 0), (220, 1_000_000_000)] {
+        let mut nv12 = vec![luma; w * h];
+        nv12.resize(w * h * 3 / 2, 128);
+        packets.extend(enc.push_nv12(&nv12, ns).unwrap());
+    }
+    packets.extend(enc.flush().unwrap());
+    mux.write(&packets[0]).unwrap();
+    mux.write_final(&packets[1], 2_000_000_000).unwrap();
+    let sound = AudioBuffer {
+        role: AudioRole::Desktop,
+        sample_rate: AUDIO_RATE,
+        channels: 2,
+        timestamp: Timestamp::from_nanos(0),
+        samples: vec![0.2; AUDIO_RATE as usize * 2 * 2],
+    };
+    for p in aac.push(&sound).unwrap() {
+        mux.write_audio(&p).unwrap();
+    }
+    mux.finish().is_ok()
+}
+
 pub fn brightness(path: &Path, at: f64) -> f64 {
     let (_, _, rgb) = crate::frame_at(path, at, 160).unwrap();
     rgb.iter().map(|v| *v as f64).sum::<f64>() / rgb.len() as f64

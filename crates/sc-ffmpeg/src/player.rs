@@ -1,3 +1,4 @@
+use crate::thumb::STILL;
 use crate::{err, Error, Result};
 use crossbeam_channel::{bounded, Receiver, SendTimeoutError, Sender};
 use ffmpeg_next as ff;
@@ -170,6 +171,10 @@ fn run_video(
             passed = true;
             return Ok(true);
         }
+        // Until the next frame of a still scene, the one before it is on show.
+        if passed && !sent && pts > start + STILL && !emit(&earlier, start)? {
+            return Ok(false);
+        }
         sent = true;
         emit(frame, pts)
     };
@@ -192,7 +197,6 @@ fn run_video(
             return Ok(());
         }
     }
-    // The last frame of a still scene is shown long after it was recorded.
     if passed && !sent {
         emit(&earlier, start)?;
     }
@@ -224,7 +228,13 @@ fn run_audio(
 ) -> Result<()> {
     crate::init()?;
     let mut ictx = crate::input::open_input(path.as_ref()).map_err(err)?;
-    let (index, params, tb, offset) = {
+    // Counted from the picture, so sound that starts after it stays late.
+    let offset = ictx
+        .streams()
+        .best(ff::media::Type::Video)
+        .filter(|v| v.start_time() > 0)
+        .map_or(0.0, |v| v.start_time() as f64 * f64::from(v.time_base()));
+    let (index, params, tb) = {
         let Some(s) = ictx
             .streams()
             .filter(|s| s.parameters().medium() == ff::media::Type::Audio)
@@ -234,12 +244,7 @@ fn run_audio(
         };
         let r = s.time_base();
         let tb = r.numerator() as f64 / r.denominator().max(1) as f64;
-        let off = if s.start_time() > 0 {
-            s.start_time() as f64 * tb
-        } else {
-            0.0
-        };
-        (s.index(), s.parameters(), tb, off)
+        (s.index(), s.parameters(), tb)
     };
     let mut decoder = ff::codec::context::Context::from_parameters(params)
         .map_err(err)?
@@ -255,10 +260,23 @@ fn run_audio(
     let mut frame = ff::frame::Audio::empty();
     let mut out = ff::frame::Audio::empty();
 
+    let mut begun = false;
     let mut handle = |frame: &mut ff::frame::Audio| -> Result<bool> {
         let pts = frame.pts().map(|p| p as f64 * tb - offset);
         if pts.is_some_and(|p| p + frame.samples() as f64 / frame.rate().max(1) as f64 <= start) {
             return Ok(true);
+        }
+        if !begun {
+            begun = true;
+            let wait = pts.map_or(0.0, |p| p - start).max(0.0);
+            let mut quiet = (wait * AUDIO_RATE as f64).round() as usize * 2;
+            while quiet > 0 {
+                let n = quiet.min(AUDIO_RATE as usize);
+                if !send(tx, vec![0.0; n], stop) {
+                    return Ok(false);
+                }
+                quiet -= n;
+            }
         }
         if frame.channel_layout().is_empty() {
             frame.set_channel_layout(ff::ChannelLayout::default(frame.channels() as i32));
@@ -321,34 +339,6 @@ fn run_audio(
     Ok(())
 }
 
-pub fn first_pts(path: &Path) -> Result<(Option<f64>, Option<f64>)> {
-    crate::init()?;
-    let mut ictx = crate::input::open_input(path).map_err(err)?;
-    let video = ictx
-        .streams()
-        .best(ff::media::Type::Video)
-        .map(|s| s.index());
-    let audio = ictx
-        .streams()
-        .best(ff::media::Type::Audio)
-        .map(|s| s.index());
-    let (mut v, mut a) = (None, None);
-    for (stream, packet) in ictx.packets() {
-        let r = stream.time_base();
-        let tb = r.numerator() as f64 / r.denominator().max(1) as f64;
-        let secs = packet.pts().or(packet.dts()).map(|p| p as f64 * tb);
-        if Some(stream.index()) == video && v.is_none() {
-            v = secs;
-        } else if Some(stream.index()) == audio && a.is_none() {
-            a = secs;
-        }
-        if (video.is_none() || v.is_some()) && (audio.is_none() || a.is_some()) {
-            break;
-        }
-    }
-    Ok((v, a))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -372,6 +362,13 @@ mod tests {
         assert_eq!((last[0].pts, last[0].width), (1.99, 320));
         assert!(last[0].rgba[0] > 180, "{}", last[0].rgba[0]);
         assert_eq!(frames(1.9).len(), 3);
+        let still = dir.join("still.mp4");
+        assert!(crate::sample::make_still_clip(&still));
+        let shown: Vec<_> = spawn_video(&still, 0.5, 320, Arc::new(AtomicBool::new(false)))
+            .iter()
+            .map(|f| (f.pts, f.rgba[0] > 100))
+            .collect();
+        assert_eq!(shown, [(0.5, false), (1.0, true)]);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

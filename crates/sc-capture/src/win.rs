@@ -270,7 +270,7 @@ impl CaptureHandle {
             return None;
         }
         let (width, height) = (s.width & !1, s.height & !1);
-        let (data, stride) = if s.keep == Keep::Card {
+        let (mut data, stride) = if s.keep == Keep::Card {
             // Only a screenshot or a game check needs the pixels, so they are
             // fetched from the card when asked for.
             let (device, context, texture) =
@@ -285,12 +285,17 @@ impl CaptureHandle {
         } else {
             (s.data.clone(), s.stride)
         };
+        let size = (stride * height) as usize;
+        if data.len() < size {
+            return None;
+        }
+        data.truncate(size);
         Some(VideoFrame {
             width,
             height,
             stride,
             timestamp: Timestamp::from_nanos(0),
-            data: data.get(..(stride * height) as usize)?.to_vec().into(),
+            data: data.into(),
         })
     }
 }
@@ -339,6 +344,16 @@ fn pick_monitor(id: &str) -> Result<(Monitor, Option<usize>)> {
     Ok((Monitor::primary().map_err(werr)?, number))
 }
 
+/// How long Windows may wait between two pictures. It only hands one over when
+/// the screen refreshes, so this counts refreshes: 60 frames a second need every
+/// second one at 144 Hz, and every one at 75 Hz.
+fn update_every(fps: u32, refresh: Option<u32>) -> Duration {
+    let hz = f64::from(refresh.filter(|hz| *hz > 0).unwrap_or(fps));
+    // 119.88 Hz is told as 119, and is still twice 60.
+    let refreshes = (hz / f64::from(fps) + 0.05).floor().max(1.0);
+    Duration::from_secs_f64((refreshes - 0.5) / hz)
+}
+
 /// Starts capturing without choosing yet where the frames go.
 pub fn start_idle(
     audio: Option<crossbeam_channel::Sender<AudioBuffer>>,
@@ -354,10 +369,8 @@ pub fn start_idle(
     } else {
         CursorCaptureSettings::WithoutCursor
     };
-    // No point being handed a 144 Hz screen when 60 frames a second are kept.
-    // A little under one period, so a frame is never missed by a hair.
     let paced =
-        MinimumUpdateIntervalSettings::Custom(Duration::from_nanos(900_000_000 / u64::from(fps)));
+        MinimumUpdateIntervalSettings::Custom(update_every(fps, monitor.refresh_rate().ok()));
     let make_settings = |border, interval| {
         Settings::new(
             monitor,
@@ -495,11 +508,15 @@ fn ticks(stop: &AtomicBool, fps: u32, mut tick: impl FnMut()) {
 
 /// A still screen is only encoded this often.
 const STILL_EVERY: Duration = Duration::from_millis(500);
+/// Encoders hold back up to this many pictures until more come. A picture that
+/// stops is sent as often again, or a clip would end before its last change.
+const HELD_BACK: u32 = 3;
 
 /// Decides whether a tick of the clock has anything worth encoding.
 struct Changes {
     seen: u64,
     sent: Option<Instant>,
+    again: u32,
     still_every: Duration,
 }
 
@@ -508,6 +525,7 @@ impl Changes {
         Self {
             seen: 0,
             sent: None,
+            again: 0,
             // Half a period early, so the tick it falls on is not missed.
             still_every: STILL_EVERY
                 .saturating_sub(Duration::from_nanos(500_000_000 / u64::from(fps.max(1)))),
@@ -524,11 +542,17 @@ impl Changes {
         let stale = self
             .sent
             .is_none_or(|at| now.duration_since(at) >= self.still_every);
-        if changed || stale {
+        let due = changed || stale || self.again > 0;
+        if changed {
+            self.again = HELD_BACK;
+        } else {
+            self.again = self.again.saturating_sub(1);
+        }
+        if due {
             self.seen = serial;
             self.sent = Some(now);
         }
-        changed || stale
+        due
     }
 }
 
@@ -630,13 +654,15 @@ fn capture_audio(
             if failures == 1 {
                 tracing::warn!(error = %e, source = src.label(), "audio capture interrupted; retrying");
             }
+            // Filled up in small steps, because the other source waits for this
+            // one, and a clip saved now would lack the sound of that wait.
             for _ in 0..10 {
                 if stop.load(Ordering::Relaxed) {
                     return;
                 }
                 std::thread::sleep(Duration::from_millis(100));
+                pad_silence(&tx, src.role, epoch, t0, &mut produced_frames);
             }
-            pad_silence(&tx, src.role, epoch, t0, &mut produced_frames);
         }
     }
 }
@@ -813,7 +839,7 @@ fn audio_session(
             );
             break;
         }
-        std::thread::sleep(Duration::from_millis(10));
+        std::thread::sleep(Duration::from_millis(20));
         let mut samples: Vec<f32> = Vec::new();
         while let Some(n) = cap.get_next_packet_size()? {
             if n == 0 {
@@ -899,13 +925,57 @@ mod tests {
     const R: u64 = RATE as u64;
 
     #[test]
+    fn every_kept_frame_can_get_a_new_picture_whatever_the_screen_refreshes_at() {
+        for fps in [30, 50, 60, 120] {
+            for hz in [59, 60, 75, 100, 119, 120, 143, 144, 165, 240, 360] {
+                let refresh = 1.0 / f64::from(hz);
+                let wait = update_every(fps, Some(hz)).as_secs_f64();
+                let gap = (wait / refresh).ceil() * refresh;
+                let needed = (1.0 / f64::from(fps)).max(refresh);
+                assert!(gap <= needed * 1.02, "{fps} fps at {hz} Hz: {gap}");
+                assert!(gap > needed / 2.0, "{fps} fps at {hz} Hz takes too many");
+            }
+        }
+        assert!(update_every(60, None) < Duration::from_millis(16));
+    }
+
+    #[test]
     fn a_still_screen_is_encoded_twice_a_second() {
         let start = Instant::now();
         let mut c = Changes::new(60);
         let sent = (0..600u64)
             .filter(|i| c.take(1, start + Duration::from_nanos(i * 16_666_667)))
             .count();
-        assert!((20..=22).contains(&sent), "{sent}");
+        assert!((20..=25).contains(&sent), "{sent}");
+    }
+
+    #[test]
+    fn a_picture_that_stops_is_sent_again_so_the_encoder_lets_go_of_it() {
+        let start = Instant::now();
+        let mut c = Changes::new(60);
+        let sent: Vec<bool> = [1, 2, 2, 2, 2, 2, 2]
+            .into_iter()
+            .enumerate()
+            .map(|(i, serial)| c.take(serial, start + Duration::from_millis(16 * i as u64)))
+            .collect();
+        assert_eq!(sent, [true, true, true, true, true, false, false]);
+    }
+
+    #[test]
+    fn a_missing_sound_device_leaves_no_long_hole() {
+        let (tx, rx) = crossbeam_channel::unbounded();
+        let stop = Arc::new(AtomicBool::new(false));
+        let quit = stop.clone();
+        let src = Source {
+            role: AudioRole::Microphone,
+            device: "no such device".into(),
+        };
+        let thread = std::thread::spawn(move || capture_audio(tx, Instant::now(), quit, src));
+        std::thread::sleep(Duration::from_millis(1_500));
+        stop.store(true, Ordering::Relaxed);
+        thread.join().unwrap();
+        let longest = rx.iter().map(|b| b.samples.len() / 2).max().unwrap_or(0);
+        assert!(longest > 0 && longest < RATE as usize / 2, "{longest}");
     }
 
     #[test]

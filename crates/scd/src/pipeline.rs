@@ -72,6 +72,9 @@ struct AudioMeta {
     rate: i32,
 }
 
+/// One track of a clip.
+type Sound = (AudioMeta, Vec<EncodedPacket>);
+
 struct AudioTrack {
     ring: Mutex<PacketRing>,
     meta: Mutex<Option<AudioMeta>>,
@@ -104,7 +107,7 @@ impl AudioMode {
     }
 }
 
-const AUDIO_KBPS: u32 = 160;
+const AUDIO_KBPS: u32 = 192;
 
 fn output_size(w: u32, h: u32, max_h: Option<u32>) -> (u32, u32) {
     match max_h {
@@ -143,6 +146,11 @@ fn ring_limits(cfg: &Config, video_kbps: u32, tracks: usize) -> (usize, usize) {
 struct Keeper {
     ring: Arc<Mutex<PacketRing>>,
     made: Arc<AtomicU64>,
+    gate: Arc<Gate>,
+    run: u32,
+    /// Pictures from before this are the encoder letting go of what it still
+    /// held when recording stopped.
+    from_ns: i64,
     failing: bool,
     frames_in: u32,
     packets_out: u32,
@@ -152,16 +160,31 @@ struct Keeper {
 }
 
 impl Keeper {
-    fn new(ring: Arc<Mutex<PacketRing>>, made: Arc<AtomicU64>) -> Self {
+    fn new(ring: Arc<Mutex<PacketRing>>, made: Arc<AtomicU64>, gate: Arc<Gate>) -> Self {
         Self {
             ring,
             made,
+            gate,
+            run: 0,
+            from_ns: i64::MIN,
             failing: false,
             frames_in: 0,
             packets_out: 0,
             errors: 0,
             spent: std::time::Duration::ZERO,
             report: std::time::Instant::now(),
+        }
+    }
+
+    /// Called before each picture goes in. After a rest the first one is made
+    /// playable on its own, so that what is held starts right there.
+    fn before(&mut self, encoder: &mut Encoder, at_ns: i64) {
+        let run = self.gate.run.load(Ordering::Relaxed);
+        if run != self.run {
+            self.run = run;
+            // The encoder counts in microseconds, rounded down.
+            self.from_ns = at_ns - 1_000;
+            encoder.start_afresh();
         }
     }
 
@@ -174,7 +197,9 @@ impl Keeper {
                 self.made.fetch_add(packets.len() as u64, Ordering::Relaxed);
                 let mut ring = self.ring.lock().unwrap();
                 for p in packets {
-                    ring.push(p);
+                    if p.timestamp.as_nanos() >= self.from_ns {
+                        ring.push(p);
+                    }
                 }
             }
             Err(e) => {
@@ -199,7 +224,18 @@ impl Keeper {
     }
 }
 
+/// The chosen format first, then the other. HEVC also stands in for H.264: a
+/// screen over 4096 wide is more than cards take in H.264, and the processor
+/// would have to do it all.
+fn codecs(chosen: Codec) -> [Codec; 2] {
+    match chosen {
+        Codec::Hevc => [Codec::Hevc, Codec::H264],
+        Codec::H264 => [Codec::H264, Codec::Hevc],
+    }
+}
+
 impl Pipeline {
+    /// Nothing is recorded until `set_idle(false)`.
     pub fn start(cfg: &Config) -> Result<Self> {
         let (vtx, vrx) = crossbeam_channel::bounded(4);
         let (atx, arx) = crossbeam_channel::unbounded();
@@ -224,16 +260,17 @@ impl Pipeline {
         let (src_w, src_h) = (cap.width, cap.height);
         let (width, height) = output_size(src_w, src_h, cfg.encode.max_height);
         let scaling = (width, height) != (src_w, src_h);
-        let gate = Arc::new(Gate::default());
+        // Closed until the caller says otherwise, so nothing is recorded that
+        // should not be.
+        let gate = Arc::new(Gate {
+            idle: true.into(),
+            ..Gate::default()
+        });
         let fps = cfg.capture.target_fps.max(1);
         let secs = cfg.buffer.replay_duration_secs as u64;
         let packets = Arc::new(AtomicU64::new(0));
 
-        // The chosen format first, then H.264, which every card can do.
-        let mut codecs = vec![cfg.encode.codec];
-        if cfg.encode.codec != Codec::H264 {
-            codecs.push(Codec::H264);
-        }
+        let codecs = codecs(cfg.encode.codec);
         let wanted = |codec| Wanted {
             codec,
             width,
@@ -282,7 +319,8 @@ impl Pipeline {
             }
         };
         if codec != cfg.encode.codec {
-            tracing::warn!("this graphics card can't record HEVC; using H.264");
+            tracing::warn!(chosen = ?cfg.encode.codec, used = ?codec, width, height,
+                "the graphics card can't record in the chosen format");
         }
         let encoder_kind = venc.kind();
         let gpu_convert = venc.takes_bgra();
@@ -295,13 +333,14 @@ impl Pipeline {
 
         if card {
             let mut venc = venc.take().context("video encoder")?;
-            let mut keep = Keeper::new(video_ring.clone(), packets.clone());
+            let mut keep = Keeper::new(video_ring.clone(), packets.clone(), gate.clone());
             let vgate = gate.clone();
             cap.feed_card(width, height, move |frame| {
                 if vgate.closed() {
                     return;
                 }
                 let t = std::time::Instant::now();
+                keep.before(&mut venc, frame.timestamp_ns);
                 let pushed =
                     venc.push_texture(frame.timestamp_ns, |tex, slice| frame.draw(tex, slice));
                 keep.take(pushed, t);
@@ -343,12 +382,13 @@ impl Pipeline {
                     }
                 })
                 .context("video convert thread")?;
-            let mut keep = Keeper::new(video_ring.clone(), packets.clone());
+            let mut keep = Keeper::new(video_ring.clone(), packets.clone(), gate.clone());
             let encode = std::thread::Builder::new()
                 .name("sc-venc".into())
                 .spawn(move || {
                     for (pixels, ts, stride) in nrx.iter() {
                         let t = std::time::Instant::now();
+                        keep.before(&mut venc, ts);
                         let pushed = if stride == 0 {
                             venc.push_nv12(&pixels, ts)
                         } else {
@@ -502,12 +542,12 @@ fn encode_into(track: &AudioTrack, enc: &mut Option<AacEncoder>, buf: &AudioBuff
 
 /// When the last frame should stop showing: where the sound ends, if that is a
 /// little later, as it is after a still screen.
-fn picture_end(last: &EncodedPacket, audio: &[Vec<EncodedPacket>]) -> i64 {
+fn picture_end(last: &EncodedPacket, audio: &[Sound]) -> i64 {
     const MOST: i64 = 2_000_000_000;
     let shown = last.timestamp.as_nanos();
     audio
         .iter()
-        .filter_map(|t| t.last())
+        .filter_map(|(_, t)| t.last())
         .map(|p| p.timestamp.as_nanos())
         .max()
         .map_or(shown, |sound| sound.clamp(shown, shown + MOST))
@@ -515,7 +555,7 @@ fn picture_end(last: &EncodedPacket, audio: &[Vec<EncodedPacket>]) -> i64 {
 
 fn merge_write(
     video: &[EncodedPacket],
-    audio: &[Vec<EncodedPacket>],
+    audio: &[Sound],
     end: i64,
     mux: &mut Mp4Muxer,
 ) -> Result<()> {
@@ -525,17 +565,16 @@ fn merge_write(
         let next_audio = audio
             .iter()
             .enumerate()
-            .filter_map(|(t, a)| a.get(ai[t]).map(|p| (t, p.timestamp)))
-            .min_by_key(|&(_, ts)| ts);
-        match (video.get(vi), next_audio) {
-            (None, None) => break,
-            (Some(v), Some((_, ats))) if v.timestamp > ats => {
-                let (t, _) = next_audio.unwrap();
-                mux.write_audio_track(t, &audio[t][ai[t]])
-                    .context("write audio packet")?;
+            .filter_map(|(t, (_, a))| a.get(ai[t]).map(|p| (t, p)))
+            .min_by_key(|(_, p)| p.timestamp);
+        let next_video = video.get(vi);
+        match next_audio {
+            Some((t, a)) if next_video.is_none_or(|v| v.timestamp > a.timestamp) => {
+                mux.write_audio_track(t, a).context("write audio packet")?;
                 ai[t] += 1;
             }
-            (Some(v), _) => {
+            _ => {
+                let Some(v) = next_video else { break };
                 if vi + 1 == video.len() && end > v.timestamp.as_nanos() {
                     mux.write_final(v, end)
                 } else {
@@ -544,34 +583,27 @@ fn merge_write(
                 .context("write video packet")?;
                 vi += 1;
             }
-            (None, Some((t, _))) => {
-                mux.write_audio_track(t, &audio[t][ai[t]])
-                    .context("write audio packet")?;
-                ai[t] += 1;
-            }
         }
     }
     Ok(())
 }
 
+/// The sound from `start` on, moved by `offset_ns`. What that moves past the
+/// newest sound belongs to pictures the clip does not have.
 fn clip_audio(ring: &PacketRing, start: i64, offset_ns: i64) -> Vec<EncodedPacket> {
-    ring.snapshot_since(start.saturating_sub(offset_ns))
-        .into_iter()
-        .filter_map(|mut p| {
-            let ts = p.timestamp.as_nanos() + offset_ns;
-            if ts < start {
-                return None;
-            }
-            p.timestamp = sc_core::time::Timestamp::from_nanos(ts);
-            Some(p)
-        })
-        .collect()
+    let newest = ring.latest().map_or(0, |t| t.as_nanos());
+    let mut held = ring.snapshot_since(start.saturating_sub(offset_ns));
+    held.retain_mut(|p| {
+        p.timestamp.0 += offset_ns;
+        p.timestamp.as_nanos() <= newest
+    });
+    held
 }
 
 fn write_clip(
     video: &[EncodedPacket],
     video_params: &CodecParams,
-    audio: &[(AudioMeta, Vec<EncodedPacket>)],
+    audio: &[Sound],
     path: &Path,
 ) -> Result<f64> {
     let (Some(first), Some(last)) = (video.first(), video.last()) else {
@@ -579,14 +611,9 @@ fn write_clip(
     };
     let params: Vec<(&CodecParams, i32)> =
         audio.iter().map(|(m, _)| (&*m.params, m.rate)).collect();
-    let mut mux = if params.is_empty() {
-        Mp4Muxer::from_params(path, video_params).context("open muxer")?
-    } else {
-        Mp4Muxer::with_audio_tracks(path, video_params, &params).context("open muxer")?
-    };
-    let tracks: Vec<Vec<EncodedPacket>> = audio.iter().map(|(_, p)| p.clone()).collect();
-    let end = picture_end(last, &tracks);
-    merge_write(video, &tracks, end, &mut mux)?;
+    let mut mux = Mp4Muxer::with_audio_tracks(path, video_params, &params).context("open muxer")?;
+    let end = picture_end(last, audio);
+    merge_write(video, audio, end, &mut mux)?;
     mux.finish().context("finish mp4")?;
     Ok((end - first.timestamp.as_nanos()) as f64 / 1_000_000_000.0)
 }
@@ -596,7 +623,7 @@ fn write_clip(
 pub struct Clip {
     video: Vec<EncodedPacket>,
     params: Arc<CodecParams>,
-    audio: Vec<(AudioMeta, Vec<EncodedPacket>)>,
+    audio: Vec<Sound>,
     pub width: u32,
     pub height: u32,
     pub encoder: EncoderKind,
@@ -616,7 +643,6 @@ impl Clip {
 /// Removes what a crash or a power cut left half written in the clip folder
 /// `dir` and the folders for days or games in it.
 pub fn sweep_unfinished(dir: &Path) {
-    const DAY: std::time::Duration = std::time::Duration::from_secs(24 * 3600);
     let files = |dir: &Path| -> Vec<PathBuf> {
         let entries = std::fs::read_dir(dir).into_iter().flatten().flatten();
         entries.map(|e| e.path()).collect()
@@ -628,14 +654,25 @@ pub fn sweep_unfinished(dir: &Path) {
         .flat_map(|p| files(p))
         .collect();
     for p in top.iter().chain(&below) {
-        let ours = p.extension().is_some_and(|e| e == "scpart");
-        let changed = std::fs::metadata(p).and_then(|m| m.modified()).ok();
-        let age = changed.and_then(|t| t.elapsed().ok());
-        // A new one may be in use, perhaps by another PC sharing the folder.
-        if ours && age.is_some_and(|a| a > DAY) {
+        if p.extension().is_some_and(|e| e == "scpart") && abandoned(p) {
             let _ = std::fs::remove_file(p);
         }
     }
+}
+
+/// Whether nobody is writing `part`. Windows opens a file for us alone only if
+/// no program has it open, also one on another PC sharing the folder. A file
+/// just closed may be about to get its real name.
+fn abandoned(part: &Path) -> bool {
+    use std::os::windows::fs::OpenOptionsExt;
+    const JUST_CLOSED: std::time::Duration = std::time::Duration::from_secs(60);
+    let alone = std::fs::OpenOptions::new()
+        .read(true)
+        .share_mode(0)
+        .open(part);
+    let changed = alone.and_then(|file| file.metadata()?.modified()).ok();
+    let age = changed.and_then(|t| t.elapsed().ok());
+    age.is_some_and(|a| a > JUST_CLOSED)
 }
 
 /// Cuts one part of the screen out of `frame`: its size, greys and tints.
@@ -773,7 +810,7 @@ impl Pipeline {
 mod tests {
     use super::*;
     use sc_core::time::Timestamp;
-    use sc_ffmpeg::{first_pts, frame_at, spawn_audio};
+    use sc_ffmpeg::{frame_at, spawn_audio};
 
     #[test]
     fn everything_held_stays_within_the_memory_limit() {
@@ -859,30 +896,88 @@ mod tests {
     }
 
     #[test]
-    fn only_old_unfinished_clips_are_swept_away() {
+    fn only_unfinished_clips_nobody_is_writing_are_swept_away() {
         let dir = folder("sweep");
         let day = dir.join("2026-01-01");
         std::fs::create_dir_all(&day).unwrap();
-        let old = std::time::SystemTime::now() - std::time::Duration::from_secs(25 * 3600);
-        for (path, stale) in [
-            (dir.join("a.mp4.scpart"), true),
-            (day.join("b.mp4.scpart"), true),
-            (dir.join("new.mp4.scpart"), false),
-            (dir.join("old.mp4"), true),
-            (dir.join("other.mp4.part"), true),
-        ] {
-            let file = std::fs::File::create(&path).unwrap();
+        let old = std::time::SystemTime::now() - std::time::Duration::from_secs(120);
+        let make = |path: PathBuf, stale: bool| {
+            let file = std::fs::File::create(path).unwrap();
             if stale {
                 file.set_modified(old).unwrap();
             }
-        }
+            file
+        };
+        make(dir.join("a.mp4.scpart"), true);
+        make(day.join("b.mp4.scpart"), true);
+        make(dir.join("new.mp4.scpart"), false);
+        make(dir.join("old.mp4"), true);
+        make(dir.join("other.mp4.part"), true);
+        let _writing = make(dir.join("slow.mp4.scpart"), true);
         sweep_unfinished(&dir);
         assert!(names(&day).is_empty());
         let mut left = names(&dir);
         left.sort();
-        let kept = ["2026-01-01", "new.mp4.scpart", "old.mp4", "other.mp4.part"];
+        let kept = [
+            "2026-01-01",
+            "new.mp4.scpart",
+            "old.mp4",
+            "other.mp4.part",
+            "slow.mp4.scpart",
+        ];
         assert_eq!(left, kept);
+        drop(_writing);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_clip_being_written_by_ffmpeg_is_not_taken_for_abandoned() {
+        let Some((_, params)) = video_packets(0, 1, 0) else {
+            return;
+        };
+        let dir = folder("sweep-ffmpeg");
+        let part = dir.join("a.mp4.scpart");
+        let mux = Mp4Muxer::from_params(&part, &params).unwrap();
+        let old = std::time::SystemTime::now() - std::time::Duration::from_secs(120);
+        let file = std::fs::OpenOptions::new().write(true).open(&part).unwrap();
+        file.set_modified(old).unwrap();
+        drop(file);
+        sweep_unfinished(&dir);
+        assert_eq!(names(&dir), ["a.mp4.scpart"]);
+        drop(mux);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn after_a_rest_the_buffer_starts_at_the_first_new_picture() {
+        let Ok(mut enc) = Encoder::new(640, 360, 30, 2000, 300, false) else {
+            return; // no encoder here
+        };
+        let ring = Arc::new(Mutex::new(PacketRing::lasting(10_000_000, 30)));
+        let gate = Arc::new(Gate::default());
+        let mut keep = Keeper::new(ring.clone(), Arc::default(), gate.clone());
+        let picture = vec![128u8; 640 * 360 * 3 / 2];
+        let mut push = |ms: i64| {
+            keep.before(&mut enc, ms * 1_000_000);
+            let packets = enc.push_nv12(&picture, ms * 1_000_000);
+            keep.take(packets, std::time::Instant::now());
+        };
+        // Hardware may still hold this one when the rest begins.
+        push(0);
+        ring.lock().unwrap().clear();
+        gate.run.fetch_add(1, Ordering::Relaxed);
+        for ms in [1_000, 1_033, 1_066, 1_100, 1_133] {
+            push(ms);
+        }
+        let held = ring.lock().unwrap().snapshot(30);
+        let first = held.first().expect("something held").timestamp;
+        assert_eq!(first.as_nanos() / 1_000_000, 1_000);
+    }
+
+    #[test]
+    fn a_screen_too_wide_for_one_format_can_use_the_other() {
+        assert_eq!(codecs(Codec::H264), [Codec::H264, Codec::Hevc]);
+        assert_eq!(codecs(Codec::Hevc), [Codec::Hevc, Codec::H264]);
     }
 
     const FPS: i64 = 30;
@@ -913,7 +1008,7 @@ mod tests {
         secs: i64,
         event_ms: i64,
     ) -> Option<(AudioMeta, Vec<EncodedPacket>)> {
-        let mut enc = AacEncoder::new(48_000, 2, 128).ok()?;
+        let mut enc = AacEncoder::new(48_000, 2, AUDIO_KBPS).ok()?;
         let meta = AudioMeta {
             params: Arc::new(enc.codec_params().ok()?),
             rate: enc.rate(),
@@ -960,14 +1055,12 @@ mod tests {
     }
 
     fn sound_event(path: &Path) -> f64 {
-        let (_, audio_start) = first_pts(path).unwrap();
-        let lead = audio_start.unwrap_or(0.0);
         let stop = Arc::new(AtomicBool::new(false));
         let rx = spawn_audio(path, 0.0, 0, stop);
         let mut at = 0usize;
         for chunk in rx.iter() {
             if let Some(i) = chunk.iter().position(|v| v.abs() > 0.1) {
-                return lead + (at + i) as f64 / 2.0 / 48_000.0;
+                return (at + i) as f64 / 2.0 / 48_000.0;
             }
             at += chunk.len();
         }
@@ -1042,5 +1135,7 @@ mod tests {
         let earlier = clip_audio(&ring, start, -300_000_000);
         assert!(earlier.iter().all(|p| p.timestamp.as_nanos() >= start));
         assert!(earlier.len() < plain.len());
+        let ends = |sound: &[EncodedPacket]| sound.last().unwrap().timestamp;
+        assert!(ends(&later) <= ends(&plain), "sound past the last picture");
     }
 }

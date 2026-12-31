@@ -596,16 +596,9 @@ fn render_to(
     let mut frame = ff::frame::Video::empty();
     let mut done = false;
 
-    let mut handle = |frame: &ff::frame::Video, sink: &mut Sink| -> Result<bool> {
-        let Some(p) = frame.pts() else {
-            return Ok(true);
-        };
-        let t = p as f64 * tb - offset;
-        if t >= last_end {
-            return Ok(false);
-        }
+    let mut show = |frame: &ff::frame::Video, t: f64, sink: &mut Sink| -> Result<()> {
         let Some(out_t) = plan.output_time(t) else {
-            return Ok(true);
+            return Ok(());
         };
         let min_gap = if plan.speed_at(t) > 1.0 {
             0.9 / fps as f64
@@ -613,7 +606,7 @@ fn render_to(
             0.0
         };
         if out_t < last_out + min_gap {
-            return Ok(true);
+            return Ok(());
         }
         last_out = out_t;
         let mut nv12 = if pixels {
@@ -649,6 +642,38 @@ fn render_to(
         }
         sink.push(&nv12, out_t)?;
         progress.set(out_t / total_out);
+        Ok(())
+    };
+
+    // A still screen has long waits between frames. They are filled with the
+    // frame on show, for the cuts, fades, captions and paint that fall in them.
+    let step = 1.0 / fps.max(1) as f64;
+    let mut held = ff::frame::Video::empty();
+    let mut held_at = None;
+    let mut handle = |frame: Option<&mut ff::frame::Video>, sink: &mut Sink| -> Result<bool> {
+        let t = match &frame {
+            Some(f) => match f.pts() {
+                Some(p) => p as f64 * tb - offset,
+                None => return Ok(true),
+            },
+            None => last_end,
+        };
+        if let Some(from) = held_at {
+            let mut n = 1.0;
+            while from + (n + 0.5) * step < t.min(last_end) {
+                if progress.cancelled() {
+                    return Err(Error::Ffmpeg(CANCELLED.into()));
+                }
+                show(&held, from + n * step, sink)?;
+                n += 1.0;
+            }
+        }
+        let Some(frame) = frame.filter(|_| t < last_end) else {
+            return Ok(false);
+        };
+        show(frame, t, sink)?;
+        std::mem::swap(frame, &mut held);
+        held_at = Some(t);
         Ok(true)
     };
 
@@ -662,7 +687,7 @@ fn render_to(
             continue;
         }
         while decoder.receive_frame(&mut frame).is_ok() {
-            match handle(&frame, &mut sink) {
+            match handle(Some(&mut frame), &mut sink) {
                 Ok(true) => {}
                 Ok(false) => {
                     done = true;
@@ -677,8 +702,9 @@ fn render_to(
     }
     if failure.is_none() && !done {
         let _ = decoder.send_eof();
-        while decoder.receive_frame(&mut frame).is_ok() {
-            match handle(&frame, &mut sink) {
+        loop {
+            let more = decoder.receive_frame(&mut frame).is_ok();
+            match handle(more.then_some(&mut frame), &mut sink) {
                 Ok(true) => {}
                 Ok(false) => break,
                 Err(e) => {
@@ -887,9 +913,36 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    #[test]
+    fn a_piece_of_a_still_screen_shows_what_was_on_it() {
+        let dir = workdir("still");
+        let src = dir.join("source.mp4");
+        if !crate::sample::make_still_clip(&src) {
+            return;
+        }
+        let dst = dir.join("cut.mp4");
+        let cut = |from: f64, to: f64| {
+            render(
+                &src,
+                &dst,
+                &pieces(&[(from, to, 1.0)]),
+                &Progress::default(),
+            )
+            .unwrap();
+            let secs = crate::media_info(&dst).unwrap().duration;
+            assert!((secs - (to - from)).abs() < 0.1, "{secs}");
+        };
+        cut(0.3, 1.5);
+        let (before, after) = (brightness(&dst, 0.0), brightness(&dst, 0.8));
+        assert!(before < 60.0 && after > 180.0, "{before} {after}");
+        cut(0.3, 0.8);
+        assert!(brightness(&dst, 0.0) < 60.0);
+        cut(1.3, 1.8);
+        assert!(brightness(&dst, 0.0) > 180.0);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     fn sound_of(path: &Path) -> (f64, f64) {
-        let (_, start) = crate::first_pts(path).unwrap();
-        let lead = start.unwrap_or(0.0);
         let stop = std::sync::Arc::new(AtomicBool::new(false));
         let rx = crate::spawn_audio(path, 0.0, 0, stop);
         let (mut total, mut onset) = (0usize, None);
@@ -901,8 +954,8 @@ mod tests {
         }
         let rate = AUDIO_RATE as f64 * 2.0;
         (
-            lead + onset.map(|i| i as f64 / rate).unwrap_or(f64::NAN),
-            lead + total as f64 / rate,
+            onset.map(|i| i as f64 / rate).unwrap_or(f64::NAN),
+            total as f64 / rate,
         )
     }
 
@@ -1137,9 +1190,7 @@ mod tests {
         let info = crate::media_info(&dst).unwrap();
         assert_eq!(info.audio_streams, 1);
         assert!((info.duration - 4.0).abs() < 0.15, "{}", info.duration);
-        let (_, a) = crate::first_pts(&dst).unwrap();
-        let (_, was) = crate::first_pts(&src).unwrap();
-        assert!((a.unwrap_or(0.0) - was.unwrap_or(0.0)).abs() < 0.03);
+        assert!((sound_of(&dst).0 - sound_of(&src).0).abs() < 0.03);
         let top = |at: f64| {
             let (w, _, rgb) = crate::frame_at(&dst, at, 320).unwrap();
             let part = &rgb[5 * w as usize * 3..35 * w as usize * 3];
