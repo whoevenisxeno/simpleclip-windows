@@ -1,6 +1,6 @@
 use crate::addon::{self, Home};
 use crate::app::{ScApp, Screen, ToastKind};
-use crate::library::{self, COLORS};
+use crate::library::{self, Bookmark, Library, COLORS};
 use crate::screens::gallery::{self, Clip};
 use crate::theme::{self, icon, pal};
 use crate::widgets;
@@ -19,6 +19,9 @@ pub struct SheetState {
     pub manage: bool,
     new_name: String,
     new_color: usize,
+    /// The bookmark being renamed, as typed: the saved name is trimmed.
+    typing: Option<(u32, String)>,
+    removing: Option<u32>,
     pub folder_dialog: Option<FolderDialog>,
     error: Option<String>,
     pub ask: Option<AskDialog>,
@@ -37,6 +40,17 @@ pub struct Renaming {
 pub struct FolderDialog {
     pub name: String,
     pub move_clip: Option<PathBuf>,
+    focused: bool,
+}
+
+impl FolderDialog {
+    pub fn new(move_clip: Option<PathBuf>) -> Self {
+        Self {
+            name: String::new(),
+            move_clip,
+            focused: false,
+        }
+    }
 }
 
 pub struct AskDialog {
@@ -457,7 +471,7 @@ fn details(app: &mut ScApp, ctx: &egui::Context) {
         ui.horizontal(|ui| {
             title(ui, "Details");
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                if widgets::primary_button(ui, None, "Done").clicked() {
+                if widgets::quiet_button(ui, None, "Done").clicked() {
                     done = true;
                 }
             });
@@ -499,12 +513,12 @@ fn details(app: &mut ScApp, ctx: &egui::Context) {
 
         ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing = vec2(8.0, 8.0);
-            if !clip.is_image && widgets::strong_button(ui, Some(icon::CUT), "Edit").clicked() {
+            if !clip.is_image && widgets::primary_button(ui, Some(icon::CUT), "Edit").clicked() {
                 app.goto(Screen::Edit(clip.path.clone()));
                 done = true;
             }
             if !clip.is_image
-                && widgets::primary_button(ui, Some(icon::SHARE), "Compress for Discord\u{2026}")
+                && widgets::quiet_button(ui, Some(icon::SHARE), "Compress for Discord\u{2026}")
                     .clicked()
             {
                 app.share = Some(super::share::ShareState::choosing(clip.path.clone()));
@@ -734,10 +748,7 @@ pub fn move_clip_to(app: &mut ScApp, clip: &Clip, dest: &std::path::Path) {
 }
 
 pub fn move_clip_to_new_folder(app: &mut ScApp, clip: &Clip) {
-    app.sheet.folder_dialog = Some(FolderDialog {
-        name: String::new(),
-        move_clip: Some(clip.path.clone()),
-    });
+    app.sheet.folder_dialog = Some(FolderDialog::new(Some(clip.path.clone())));
 }
 
 pub(crate) fn delete_clip(app: &mut ScApp, clip: &Clip) {
@@ -795,17 +806,46 @@ fn folder_picker(app: &mut ScApp, ui: &mut Ui, clip: &Clip) {
         }
     }
     if new_folder {
-        app.sheet.folder_dialog = Some(FolderDialog {
-            name: String::new(),
-            move_clip: Some(clip.path.clone()),
-        });
+        app.sheet.folder_dialog = Some(FolderDialog::new(Some(clip.path.clone())));
     }
 }
 
 fn manager(app: &mut ScApp, ctx: &egui::Context) {
+    if manager_dialog(&mut app.sheet, &mut app.library, ctx) {
+        let _ = app.library.save();
+        app.sheet.manage = false;
+        app.sheet.typing = None;
+    }
+}
+
+fn clips_text(n: usize) -> String {
+    if n == 1 {
+        "1 clip".into()
+    } else {
+        format!("{n} clips")
+    }
+}
+
+fn manager_dialog(sheet: &mut SheetState, lib: &mut Library, ctx: &egui::Context) -> bool {
+    if let Some(b) = sheet.removing.and_then(|id| lib.bookmark(id)).cloned() {
+        let n = lib.bookmark_uses(b.id);
+        let answer = confirm(
+            ctx,
+            &format!("Delete \u{201C}{}\u{201D}?", b.name),
+            &format!("It comes off {}.", clips_text(n)),
+            "Delete bookmark",
+            "Cancel",
+        );
+        if answer == Some(true) {
+            lib.delete_bookmark(b.id);
+        }
+        if answer.is_some() {
+            sheet.removing = None;
+        }
+        return false;
+    }
     let mut done = false;
     let close = modal(ctx, "bookmark-manager", 500.0, |ui| {
-        let p = theme::pal_ui(ui);
         ui.spacing_mut().item_spacing.y = 10.0;
         title(ui, "Bookmarks");
         widgets::secondary(
@@ -814,109 +854,105 @@ fn manager(app: &mut ScApp, ctx: &egui::Context) {
         );
         ui.add_space(4.0);
 
-        let snapshot = app.library.bookmarks.clone();
-        let mut edits: Vec<(u32, String, [u8; 3])> = Vec::new();
-        let mut remove: Option<u32> = None;
+        let snapshot = lib.bookmarks.clone();
         if snapshot.is_empty() {
-            ui.label(RichText::new("No bookmarks yet. Make your first one below.").color(p.text_2));
+            widgets::secondary(ui, "No bookmarks yet. Make your first one below.");
         }
-        for b in &snapshot {
-            ui.horizontal(|ui| {
-                let mut name = b.name.clone();
-                let r = text_box(ui, &mut name, "Name", 150.0);
-                let mut color = b.color;
-                if let Some(i) = widgets::swatches(ui, &COLORS, Some(b.color)) {
-                    color = COLORS[i];
-                }
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    if widgets::icon_button(
-                        ui,
-                        icon::DELETE,
-                        "Delete",
-                        "Delete this bookmark",
-                        true,
-                    )
-                    .clicked()
-                    {
-                        remove = Some(b.id);
-                    }
-                    let n = app.library.bookmark_uses(b.id);
-                    ui.label(
-                        RichText::new(if n == 1 {
-                            "1 clip".into()
-                        } else {
-                            format!("{n} clips")
-                        })
-                        .size(12.0)
-                        .color(p.text_3),
-                    );
-                });
-                let trimmed = name.trim().to_string();
-                if (r.changed() || color != b.color) && !trimmed.is_empty() {
-                    edits.push((b.id, trimmed, color));
+        let room = (ui.ctx().screen_rect().height() - 330.0).max(110.0);
+        egui::ScrollArea::vertical()
+            .max_height(room)
+            .show(ui, |ui| {
+                for b in &snapshot {
+                    bookmark_row(sheet, lib, ui, b);
                 }
             });
-        }
-        for (id, name, color) in edits {
-            app.library.edit_bookmark(id, &name, color);
-        }
-        if let Some(id) = remove {
-            app.library.delete_bookmark(id);
-        }
 
         ui.add_space(6.0);
         field_label(ui, "New bookmark");
         let mut add = false;
         ui.horizontal(|ui| {
-            let r = text_box(
-                ui,
-                &mut app.sheet.new_name,
-                "e.g. Clutch, Funny, Fail",
-                190.0,
-            );
-            if let Some(i) = widgets::swatches(ui, &COLORS, Some(COLORS[app.sheet.new_color])) {
-                app.sheet.new_color = i;
+            let r = text_box(ui, &mut sheet.new_name, "e.g. Clutch, Funny, Fail", 190.0);
+            if let Some(i) = widgets::swatches(ui, &COLORS, Some(COLORS[sheet.new_color])) {
+                sheet.new_color = i;
             }
-            if r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
-                add = true;
-            }
+            add = r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
         });
+        let named = !sheet.new_name.trim().is_empty();
         ui.horizontal(|ui| {
-            if widgets::primary_button(ui, None, "Add bookmark").clicked() {
-                add = true;
-            }
+            ui.add_enabled_ui(named, |ui| {
+                add |= widgets::primary_button(ui, None, "Add bookmark").clicked();
+            });
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                if widgets::quiet_button(ui, None, "Done").clicked() {
-                    done = true;
-                }
+                done = widgets::quiet_button(ui, None, "Done").clicked();
             });
         });
-        if add && !app.sheet.new_name.trim().is_empty() {
-            let color = COLORS[app.sheet.new_color];
-            app.library.add_bookmark(&app.sheet.new_name, color);
-            app.sheet.new_name.clear();
-            app.sheet.new_color = (app.sheet.new_color + 1) % COLORS.len();
+        if add && named {
+            lib.add_bookmark(&sheet.new_name, COLORS[sheet.new_color]);
+            sheet.new_name.clear();
+            sheet.new_color = (sheet.new_color + 1) % COLORS.len();
         }
     });
-    if close || done {
-        let _ = app.library.save();
-        app.sheet.manage = false;
-    }
+    close || done
+}
+
+fn bookmark_row(sheet: &mut SheetState, lib: &mut Library, ui: &mut Ui, b: &Bookmark) {
+    let p = theme::pal_ui(ui);
+    ui.horizontal(|ui| {
+        let mut name = match &sheet.typing {
+            Some((id, typed)) if *id == b.id => typed.clone(),
+            _ => b.name.clone(),
+        };
+        let r = text_box(ui, &mut name, "Name", 150.0);
+        let mut color = b.color;
+        if let Some(i) = widgets::swatches(ui, &COLORS, Some(b.color)) {
+            color = COLORS[i];
+        }
+        let trimmed = name.trim();
+        if (r.changed() || color != b.color) && !trimmed.is_empty() {
+            lib.edit_bookmark(b.id, trimmed, color);
+        }
+        if r.changed() {
+            sheet.typing = Some((b.id, name));
+        } else if r.lost_focus() {
+            sheet.typing = None;
+        }
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            let n = lib.bookmark_uses(b.id);
+            let tip = "Delete this bookmark";
+            if widgets::icon_button(ui, icon::DELETE, "Delete", tip, true).clicked() {
+                if n == 0 {
+                    lib.delete_bookmark(b.id);
+                } else {
+                    sheet.removing = Some(b.id);
+                }
+            }
+            let uses = RichText::new(clips_text(n)).size(12.0);
+            ui.label(uses.color(p.text_3));
+        });
+    });
 }
 
 fn folder_dialog(app: &mut ScApp, ctx: &egui::Context) {
-    let mut create = false;
-    let mut cancel = false;
+    let Some(d) = app.sheet.folder_dialog.as_mut() else {
+        return;
+    };
+    match folder_form(d, app.sheet.error.as_deref(), ctx) {
+        Some(true) => make_folder(app),
+        Some(false) => {
+            app.sheet.folder_dialog = None;
+            app.sheet.error = None;
+        }
+        None => {}
+    }
+}
+
+fn folder_form(d: &mut FolderDialog, error: Option<&str>, ctx: &egui::Context) -> Option<bool> {
+    let mut answer = None;
+    let moving = d.move_clip.is_some();
     let close = modal(ctx, "new-folder", 400.0, |ui| {
         let p = theme::pal_ui(ui);
         ui.spacing_mut().item_spacing.y = 10.0;
         title(ui, "New folder");
-        let moving = app
-            .sheet
-            .folder_dialog
-            .as_ref()
-            .and_then(|d| d.move_clip.as_ref())
-            .is_some();
         widgets::secondary(
             ui,
             if moving {
@@ -925,40 +961,33 @@ fn folder_dialog(app: &mut ScApp, ctx: &egui::Context) {
                 "Folders live inside your clips folder."
             },
         );
-        if let Some(d) = app.sheet.folder_dialog.as_mut() {
-            let r = text_box(ui, &mut d.name, "Folder name", ui.available_width());
+        let r = text_box(ui, &mut d.name, "Folder name", ui.available_width());
+        if !d.focused {
             r.request_focus();
-            if r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
-                create = true;
-            }
+            d.focused = true;
         }
-        if let Some(e) = app.sheet.error.clone() {
-            widgets::notice(ui, p.red, &e);
+        let named = !d.name.trim().is_empty();
+        if named && r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+            answer = Some(true);
+        }
+        if let Some(e) = error {
+            widgets::notice(ui, p.red, e);
         }
         ui.horizontal(|ui| {
             if widgets::quiet_button(ui, None, "Cancel").clicked() {
-                cancel = true;
+                answer = Some(false);
             }
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                if widgets::primary_button(
-                    ui,
-                    None,
-                    if moving { "Create and move" } else { "Create" },
-                )
-                .clicked()
-                {
-                    create = true;
-                }
+                ui.add_enabled_ui(named, |ui| {
+                    let label = if moving { "Create and move" } else { "Create" };
+                    if widgets::primary_button(ui, None, label).clicked() {
+                        answer = Some(true);
+                    }
+                });
             });
         });
     });
-    if create {
-        make_folder(app);
-    }
-    if close || cancel {
-        app.sheet.folder_dialog = None;
-        app.sheet.error = None;
-    }
+    answer.or(close.then_some(false))
 }
 
 fn make_folder(app: &mut ScApp) {
@@ -984,7 +1013,10 @@ fn make_folder(app: &mut ScApp) {
         }
         Err(e) => {
             app.sheet.error = Some(e);
-            app.sheet.folder_dialog = Some(d);
+            app.sheet.folder_dialog = Some(FolderDialog {
+                focused: false,
+                ..d
+            });
         }
     }
 }
@@ -1055,6 +1087,90 @@ mod tests {
         assert_eq!(out, Some(true));
         assert_eq!(d.answers()[0].1, "When the clip");
         assert_eq!(d.answers()[1].1, "");
+    }
+
+    #[test]
+    fn enter_creates_the_folder_and_tab_can_leave_the_name() {
+        let mut d = FolderDialog::new(None);
+        let mut out = None;
+        let mut h = Harness::new();
+        let mut f = |ui: &mut Ui| out = out.or(folder_form(&mut d, None, ui.ctx()));
+        h.frame(Vec::new(), Modifiers::NONE, &mut f);
+        h.frame(Vec::new(), Modifiers::NONE, &mut f);
+        h.click_text("Create", &mut f);
+        h.click_text("Folder name", &mut f);
+        h.frame(typed("Best"), Modifiers::NONE, &mut f);
+        let name = h.ctx.memory(|m| m.focused());
+        h.key(Key::Tab, Modifiers::NONE, &mut f);
+        assert_ne!(h.ctx.memory(|m| m.focused()), name);
+        h.click_text("Best", &mut f);
+        h.key(Key::Enter, Modifiers::NONE, &mut f);
+        assert_eq!(out, Some(true));
+        assert_eq!(d.name, "Best");
+    }
+
+    fn some_bookmarks(n: usize) -> (SheetState, Library) {
+        let mut lib = Library::default();
+        for i in 0..n {
+            lib.add_bookmark(&format!("Mark{i}"), COLORS[0]);
+        }
+        (SheetState::default(), lib)
+    }
+
+    #[test]
+    fn a_bookmark_name_can_have_a_space_and_be_cleared_while_typing() {
+        let (mut s, mut lib) = some_bookmarks(1);
+        let mut h = Harness::new();
+        let mut f = |ui: &mut Ui| {
+            manager_dialog(&mut s, &mut lib, ui.ctx());
+        };
+        for _ in 0..2 {
+            h.frame(Vec::new(), Modifiers::NONE, &mut f);
+        }
+        let end = h.at("Mark0", 0).unwrap().right_center() + vec2(8.0, 0.0);
+        h.click(end, &mut f);
+        for text in [" ", "of", " ", "x"] {
+            h.frame(typed(text), Modifiers::NONE, &mut f);
+        }
+        for _ in 0..2 {
+            h.key(Key::Backspace, Modifiers::NONE, &mut f);
+        }
+        assert_eq!(lib.bookmarks[0].name, "Mark0 of");
+    }
+
+    #[test]
+    fn deleting_a_bookmark_in_use_asks_first() {
+        let (mut s, mut lib) = some_bookmarks(2);
+        let id = lib.bookmarks[0].id;
+        lib.toggle_bookmark(Path::new("a.mp4"), id);
+        s.removing = Some(id);
+        let mut h = Harness::new();
+        for (press, left) in [("Cancel", 2), ("Delete bookmark", 1)] {
+            s.removing = Some(id);
+            let mut f = |ui: &mut Ui| {
+                manager_dialog(&mut s, &mut lib, ui.ctx());
+            };
+            for _ in 0..2 {
+                h.frame(Vec::new(), Modifiers::NONE, &mut f);
+            }
+            assert!(h.has("It comes off 1 clip."));
+            h.click_text(press, &mut f);
+            assert_eq!(lib.bookmarks.len(), left);
+        }
+    }
+
+    #[test]
+    fn many_bookmarks_still_leave_the_buttons_on_a_short_window() {
+        let (mut s, mut lib) = some_bookmarks(20);
+        let mut h = Harness::new().sized(900.0, 640.0);
+        for _ in 0..3 {
+            h.frame(Vec::new(), Modifiers::NONE, &mut |ui| {
+                manager_dialog(&mut s, &mut lib, ui.ctx());
+            });
+        }
+        let top = h.at("Bookmarks", 0).unwrap().top();
+        let bottom = h.at("Add bookmark", 0).unwrap().bottom();
+        assert!(top > 0.0 && bottom < 640.0, "{top} to {bottom}");
     }
 
     #[test]

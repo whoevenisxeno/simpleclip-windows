@@ -655,13 +655,22 @@ fn ask_to_leave(ctx: &egui::Context, clip: &Path) -> Option<bool> {
     )
 }
 
-/// Keeps the window open while there is an edit to ask about. An update or
+/// Keeps the window open while closing it would lose work. An update or
 /// uninstall that closes the app has already been agreed to.
 pub fn hold_close(app: &mut ScApp, ctx: &egui::Context) -> bool {
-    if app.updater.open || !app.editor.unsaved() {
+    if app.updater.open {
         return false;
     }
-    app.editor.closing = true;
+    if app.share.as_ref().is_some_and(|s| s.working()) {
+        app.toast(
+            "Still compressing. Wait for it to finish, or press Cancel first.",
+            ToastKind::Warn,
+        );
+    } else if app.editor.unsaved() {
+        app.editor.closing = true;
+    } else {
+        return false;
+    }
     ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
     true
 }
@@ -2314,21 +2323,7 @@ fn save_dialog(
         ui.add_space(14.0);
         if let Some(f) = running {
             let precise = st.job.as_ref().is_some_and(|j| j.precise);
-            ui.horizontal(|ui| {
-                let w = (ui.available_width() - 70.0).max(80.0);
-                let (bar, _) = ui.allocate_exact_size(vec2(w, 8.0), Sense::hover());
-                ui.painter()
-                    .rect_filled(bar, Rounding::same(4.0), p.card_hi);
-                let fill =
-                    Rect::from_min_size(bar.min, vec2(bar.width() * f.max(0.02), bar.height()));
-                ui.painter()
-                    .rect_filled(fill, Rounding::same(4.0), p.accent);
-                ui.label(
-                    RichText::new(format!("{:.0}%", f * 100.0))
-                        .size(13.0)
-                        .color(p.text_2),
-                );
-            });
+            widgets::progress_bar(ui, f);
             ui.add_space(6.0);
             widgets::secondary(
                 ui,
@@ -2434,11 +2429,12 @@ fn save_dialog(
     }
 }
 
-fn unique_output(dir: &Path, stem: &str) -> PathBuf {
-    let mut out = dir.join(format!("{stem}-trim.mp4"));
+/// `name.mp4`, or with `sep` and a number when that is taken.
+pub(crate) fn unique_output(dir: &Path, name: &str, sep: &str) -> PathBuf {
+    let mut out = dir.join(format!("{name}.mp4"));
     let mut n = 2;
     while out.exists() {
-        out = dir.join(format!("{stem}-trim{n}.mp4"));
+        out = dir.join(format!("{name}{sep}{n}.mp4"));
         n += 1;
     }
     out
@@ -2458,7 +2454,7 @@ fn output_path(src: &Path, trim_dir: &Option<PathBuf>, replace: bool) -> Result<
         }
         _ => beside,
     };
-    Ok(unique_output(&dir, stem))
+    Ok(unique_output(&dir, &format!("{stem}-trim"), ""))
 }
 
 fn start_export(app: &mut ScApp, trim_dir: Option<PathBuf>) {
@@ -2582,8 +2578,10 @@ fn finish(app: &mut ScApp, original: &Path, done: Done, replace: bool) {
         _ => (format!("Saved a {secs:.1} s clip"), ToastKind::Ok),
     };
     app.toast(text, kind);
-    if path != original {
+    if swapped.is_none() {
         app.library.inherit(original, &path);
+    } else if path != original {
+        app.library.rekey(original, &path);
     }
     app.library.set_trimmed(&path, true);
     if compressed {
@@ -2598,9 +2596,6 @@ fn finish(app: &mut ScApp, original: &Path, done: Done, replace: bool) {
     app.thumbs.forget(&path);
     app.gallery.rescan();
     if swapped.is_some() {
-        if path != original {
-            app.library.forget(original);
-        }
         app.thumbs.forget(original);
         app.editor = EditorState::default();
         app.goto(Screen::Gallery);
@@ -2796,10 +2791,10 @@ mod tests {
         let dir = std::env::temp_dir().join("sc-editor-names");
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
-        let first = unique_output(&dir, "sc-apex-1");
+        let first = unique_output(&dir, "sc-apex-1-trim", "");
         assert_eq!(first.file_name().unwrap(), "sc-apex-1-trim.mp4");
         std::fs::write(&first, b"x").unwrap();
-        let second = unique_output(&dir, "sc-apex-1");
+        let second = unique_output(&dir, "sc-apex-1-trim", "");
         assert_eq!(second.file_name().unwrap(), "sc-apex-1-trim2.mp4");
         let _ = std::fs::remove_dir_all(&dir);
     }

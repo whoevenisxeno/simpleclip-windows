@@ -634,6 +634,34 @@ pub fn quiet_button(ui: &mut Ui, glyph: Option<&str>, label: &str) -> Response {
     button(ui, Tone::Quiet, glyph, label)
 }
 
+pub fn progress_bar(ui: &mut Ui, f: f32) {
+    let p = pal_ui(ui);
+    ui.horizontal(|ui| {
+        let w = (ui.available_width() - 70.0).max(80.0);
+        let (bar, resp) = ui.allocate_exact_size(vec2(w, 8.0), Sense::hover());
+        let percent = format!("{:.0}%", f * 100.0);
+        resp.widget_info(|| WidgetInfo::labeled(WidgetType::ProgressIndicator, true, &percent));
+        let round = Rounding::same(4.0);
+        ui.painter().rect_filled(bar, round, p.card_hi);
+        let done = Rect::from_min_size(bar.min, vec2(bar.width() * f.max(0.02), bar.height()));
+        ui.painter().rect_filled(done, round, p.accent);
+        ui.label(RichText::new(&percent).size(13.0).color(p.text_2));
+    });
+}
+
+/// Errors from deeper down start in lower case and lack a full stop.
+pub fn sentence(message: &str) -> String {
+    let mut chars = message.trim().chars();
+    let Some(first) = chars.next() else {
+        return String::new();
+    };
+    let mut out: String = first.to_uppercase().chain(chars).collect();
+    if !out.ends_with(['.', '!', '?', '\u{2026}']) {
+        out.push('.');
+    }
+    out
+}
+
 /// A button that stays on: filled with the accent while it is.
 pub fn choice_button(ui: &mut Ui, on: bool, label: &str) -> Response {
     let tone = if on { Tone::Primary } else { Tone::Quiet };

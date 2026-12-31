@@ -6,10 +6,15 @@ use crate::widgets;
 use crossbeam_channel::{Receiver, TryRecvError};
 use egui::{FontId, RichText, Ui};
 use sc_core::compress::{CompressOptions, FRAME_RATES, HEIGHTS, MAX_MB, MIN_MB, SIZES_MB};
-use std::path::PathBuf;
+use sc_ffmpeg::EditProgress;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::Duration;
 
-type Job = Receiver<Result<PathBuf, String>>;
+struct Job {
+    rx: Receiver<Result<PathBuf, String>>,
+    progress: Arc<EditProgress>,
+}
 
 type Facts = Option<sc_ffmpeg::Source>;
 
@@ -92,6 +97,10 @@ impl ShareState {
         }
     }
 
+    pub fn working(&self) -> bool {
+        matches!(self.stage, Stage::Working(_))
+    }
+
     pub fn demo(path: PathBuf) -> Self {
         Self::choosing(path)
     }
@@ -105,29 +114,30 @@ fn pick_for(mb: u32) -> SizePick {
     }
 }
 
-fn request_for(path: &std::path::Path, opts: &CompressOptions) -> sc_core::ipc::Request {
-    sc_core::ipc::Request::Compress {
-        path: path.to_path_buf(),
-        target_mb: opts.target_mb,
-        max_height: opts.max_height,
-        max_fps: opts.max_fps,
-        mute: opts.mute,
-    }
+fn compress(
+    path: &Path,
+    opts: &CompressOptions,
+    progress: &EditProgress,
+) -> Result<PathBuf, String> {
+    let stem = path.file_stem().and_then(|s| s.to_str());
+    let name = format!("{}-{}mb", stem.unwrap_or("clip"), opts.target_mb);
+    let out = super::editor::unique_output(path.parent().unwrap_or(Path::new("")), &name, "-");
+    sc_ffmpeg::compress_watched(path, &out, opts, &mut |f| {
+        progress.set(f64::from(f));
+        !progress.cancelled()
+    })
+    .map(|_| out)
+    .map_err(|e| e.to_string())
 }
 
-fn start_job(path: &std::path::Path, opts: &CompressOptions) -> Job {
+fn start_job(path: &Path, opts: &CompressOptions) -> Job {
     let (tx, rx) = crossbeam_channel::bounded(1);
-    let req = request_for(path, opts);
+    let progress = Arc::new(EditProgress::default());
+    let (path, opts, watched) = (path.to_path_buf(), opts.clone(), progress.clone());
     std::thread::spawn(move || {
-        let result = match crate::daemon::request(req) {
-            Ok(sc_core::ipc::Response::Saved { path, .. }) => Ok(path),
-            Ok(sc_core::ipc::Response::Error { message }) => Err(message),
-            Ok(_) => Err("unexpected reply from SimpleClip".to_string()),
-            Err(e) => Err(e.to_string()),
-        };
-        let _ = tx.send(result);
+        let _ = tx.send(compress(&path, &opts, &watched));
     });
-    rx
+    Job { rx, progress }
 }
 
 fn file_name(p: &std::path::Path) -> String {
@@ -265,7 +275,7 @@ struct Actions {
 fn dialog(st: &mut ShareState, ctx: &egui::Context) -> Actions {
     let p = pal(ctx);
     let mut act = Actions::default();
-    let working = matches!(st.stage, Stage::Working(_));
+    let working = st.working();
     let width = if matches!(
         st.stage,
         Stage::Ask {
@@ -281,7 +291,7 @@ fn dialog(st: &mut ShareState, ctx: &egui::Context) -> Actions {
     act.scrim = sheet::modal(ctx, "share-dialog", width, |ui| {
         let (heading, name) = match &st.stage {
             Stage::Done(out) => ("Compressed", file_name(out)),
-            Stage::Failed(_) => ("Share this clip", file_name(&st.path)),
+            Stage::Failed(_) => ("Couldn\u{2019}t compress the clip", file_name(&st.path)),
             Stage::Ask {
                 choosing_size: true,
             } => ("Compress for Discord", file_name(&st.path)),
@@ -381,17 +391,24 @@ fn dialog(st: &mut ShareState, ctx: &egui::Context) -> Actions {
                     act.turn_off = true;
                 }
             }
-            Stage::Working(_) => {
-                ui.horizontal(|ui| {
-                    ui.add(egui::Spinner::new().color(p.accent));
-                    ui.add_space(6.0);
-                    widgets::secondary(
-                        ui,
-                        format!("Compressing to fit {}\u{2026}", st.opts.describe()),
-                    );
+            Stage::Working(job) => {
+                widgets::progress_bar(ui, job.progress.fraction());
+                ui.add_space(6.0);
+                let stopping = job.progress.cancelled();
+                widgets::secondary(
+                    ui,
+                    if stopping {
+                        "Stopping\u{2026}".to_string()
+                    } else {
+                        format!("Compressing to fit {}.", st.opts.describe())
+                    },
+                );
+                ui.add_space(8.0);
+                ui.add_enabled_ui(!stopping, |ui| {
+                    if widgets::quiet_button(ui, None, "Cancel").clicked() {
+                        job.progress.cancel();
+                    }
                 });
-                ui.add_space(4.0);
-                widgets::secondary(ui, "This takes a few seconds for a short clip.");
             }
             Stage::Done(out) => {
                 let size = std::fs::metadata(out).map(|m| m.len()).unwrap_or(0);
@@ -414,7 +431,7 @@ fn dialog(st: &mut ShareState, ctx: &egui::Context) -> Actions {
                 });
             }
             Stage::Failed(msg) => {
-                widgets::notice(ui, p.orange, msg);
+                widgets::notice(ui, p.orange, &widgets::sentence(msg));
                 ui.add_space(10.0);
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = 8.0;
@@ -453,17 +470,23 @@ pub fn show(app: &mut ScApp, ctx: &egui::Context) {
     };
 
     let mut next: Option<Stage> = None;
-    if let Stage::Working(rx) = &st.stage {
-        match rx.try_recv() {
+    if let Stage::Working(job) = &st.stage {
+        match job.rx.try_recv() {
             Ok(Ok(out)) => {
+                app.library.inherit(&st.path, &out);
                 app.library.set_compressed(&out, true);
                 app.gallery.rescan();
                 next = Some(Stage::Done(out));
             }
+            Ok(Err(msg)) if msg.contains(sc_ffmpeg::CANCELLED) => {
+                next = Some(Stage::Ask {
+                    choosing_size: true,
+                })
+            }
             Ok(Err(msg)) => next = Some(Stage::Failed(msg)),
-            Err(TryRecvError::Empty) => ctx.request_repaint_after(Duration::from_millis(200)),
+            Err(TryRecvError::Empty) => ctx.request_repaint_after(Duration::from_millis(100)),
             Err(TryRecvError::Disconnected) => {
-                next = Some(Stage::Failed("compression stopped unexpectedly".into()))
+                next = Some(Stage::Failed("Something went wrong. Try again.".into()))
             }
         }
     }
@@ -591,29 +614,45 @@ mod tests {
     }
 
     #[test]
-    fn the_request_carries_every_option() {
+    fn compressing_shows_progress_and_can_be_cancelled() {
+        let dir = std::env::temp_dir().join("sc-share-compress");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let clip = dir.join("clip.mp4");
+        if !sc_ffmpeg::sample::make_clip(&clip, 4, 640, 360, true) {
+            return;
+        }
         let opts = CompressOptions {
-            target_mb: 50,
-            max_height: Some(720),
+            target_mb: 1,
+            max_height: Some(240),
             max_fps: Some(30),
             mute: true,
         };
-        match request_for(std::path::Path::new("C:/Clips/a.mp4"), &opts) {
-            sc_core::ipc::Request::Compress {
-                path,
-                target_mb,
-                max_height,
-                max_fps,
-                mute,
-            } => {
-                assert_eq!(path, std::path::PathBuf::from("C:/Clips/a.mp4"));
-                assert_eq!(
-                    (target_mb, max_height, max_fps, mute),
-                    (50, Some(720), Some(30), true)
-                );
-            }
-            other => panic!("unexpected {other:?}"),
-        }
+        std::fs::write(dir.join("clip-1mb.mp4"), b"taken").unwrap();
+        let progress = EditProgress::default();
+        let out = compress(&clip, &opts, &progress).unwrap();
+        assert_eq!(out, dir.join("clip-1mb-2.mp4"));
+        assert!(progress.fraction() > 0.5, "{}", progress.fraction());
+        let made = sc_ffmpeg::media_info(&out).unwrap();
+        assert_eq!(made.audio_streams, 0);
+
+        let mut st = ShareState::new(clip.clone());
+        let (_tx, rx) = crossbeam_channel::bounded(1);
+        let progress = Arc::new(EditProgress::default());
+        progress.set(0.4);
+        st.stage = Stage::Working(Job {
+            rx,
+            progress: progress.clone(),
+        });
+        let mut h = Harness::new();
+        two_frames(&mut h, &mut st);
+        assert!(h.has("40%"));
+        click(&mut h, &mut st, "Cancel");
+        assert!(progress.cancelled() && h.has("Stopping\u{2026}"));
+        let stopped = compress(&clip, &opts, &progress).unwrap_err();
+        assert!(stopped.contains(sc_ffmpeg::CANCELLED));
+        assert!(!dir.join("clip-1mb-3.mp4").exists());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -778,6 +817,8 @@ mod tests {
         let mut st = choosing();
         st.stage = Stage::Failed("couldn't get this clip under that size".into());
         two_frames(&mut h, &mut st);
+        assert!(h.has("Couldn\u{2019}t compress the clip"));
+        assert!(h.has("Couldn't get this clip under that size."));
         assert!(h.has("Change options") && h.has("Copy file as it is"));
         let act = click(&mut h, &mut st, "Change options");
         assert!(act.retry);
