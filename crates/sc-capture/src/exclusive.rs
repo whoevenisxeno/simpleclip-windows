@@ -6,7 +6,7 @@
 //! Graphics Capture stays in charge unless its picture stands still while the
 //! screen does not.
 
-use crate::gpu::{self, Scaler};
+use crate::gpu::{self, size_of, Scaler};
 use crate::win::{Keep, Slot};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -14,7 +14,7 @@ use std::time::{Duration, Instant};
 use windows::core::{Interface, Result};
 use windows::Win32::Graphics::Direct3D11::{
     ID3D11Device, ID3D11DeviceContext, ID3D11Texture2D, D3D11_BOX, D3D11_CPU_ACCESS_READ,
-    D3D11_MAPPED_SUBRESOURCE, D3D11_MAP_READ, D3D11_TEXTURE2D_DESC, D3D11_USAGE_STAGING,
+    D3D11_MAPPED_SUBRESOURCE, D3D11_MAP_READ, D3D11_USAGE_STAGING,
 };
 use windows::Win32::Graphics::Dxgi::{
     IDXGIDevice, IDXGIOutput1, IDXGIOutputDuplication, DXGI_ERROR_NOT_FOUND,
@@ -169,12 +169,6 @@ fn duplicate(device: &ID3D11Device, monitor: isize) -> Result<IDXGIOutputDuplica
         }
     }
     Err(DXGI_ERROR_NOT_FOUND.into())
-}
-
-fn size_of(texture: &ID3D11Texture2D) -> (D3D11_TEXTURE2D_DESC, (u32, u32)) {
-    let mut desc = D3D11_TEXTURE2D_DESC::default();
-    unsafe { texture.GetDesc(&mut desc) };
-    (desc, (desc.Width, desc.Height))
 }
 
 /// Puts a duplicated picture where Graphics Capture would have, at the size

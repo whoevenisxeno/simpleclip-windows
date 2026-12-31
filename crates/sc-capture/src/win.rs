@@ -1,8 +1,8 @@
-use crate::gpu::{self, Scaler};
+use crate::gpu::{self, Follower};
 use crate::{Error, Options, Result};
 use sc_core::audio::{AudioBuffer, AudioDevice, AudioRole};
 use sc_core::capture::{FramePool, MonitorInfo, VideoFrame};
-use sc_core::time::Timestamp;
+use sc_core::time::{frames_to_ns, ns_to_frames, Timestamp, LONG_GAP_NS};
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -87,16 +87,21 @@ impl GraphicsCaptureApiHandler for Grabber {
         if frozen {
             return Ok(());
         }
-        if keep != Keep::Card {
+        let mut s = if keep == Keep::Card {
+            self.slot.lock().unwrap()
+        } else {
             let fb = frame.buffer()?;
             let bytes = fb.as_nopadding_buffer(&mut self.scratch);
             let mut s = self.slot.lock().unwrap();
             s.data.clear();
             s.data.extend_from_slice(bytes);
-        }
-        let mut s = self.slot.lock().unwrap();
+            s
+        };
         if keep != Keep::Memory {
-            if s.texture.is_none() || s.width != w || s.height != h {
+            if s.texture
+                .as_ref()
+                .is_none_or(|t| gpu::size_of(t).1 != (w, h))
+            {
                 let device = s.device.as_ref().ok_or("no graphics device")?;
                 s.texture = Some(gpu::spare_texture(device, frame.desc())?);
             }
@@ -123,6 +128,8 @@ pub struct CaptureHandle {
     stop: Arc<AtomicBool>,
     slot: Arc<Mutex<Slot>>,
     control: Option<Control>,
+    /// The monitor asked for, when another had to stand in for it.
+    missing: Option<usize>,
     pacer: Option<JoinHandle<()>>,
     fullscreen: Option<JoinHandle<()>>,
     audio: Vec<JoinHandle<()>>,
@@ -132,7 +139,7 @@ pub struct CaptureHandle {
 pub struct GpuFrame<'a> {
     pub timestamp_ns: i64,
     slot: &'a Mutex<Slot>,
-    scaler: &'a mut Scaler,
+    scaler: &'a mut Follower,
 }
 
 impl GpuFrame<'_> {
@@ -198,7 +205,7 @@ impl CaptureHandle {
             let (Some(device), Some(context)) = (&s.device, &s.context) else {
                 return Err(werr("no graphics device"));
             };
-            Scaler::new(
+            Follower::new(
                 device,
                 context,
                 (self.width, self.height),
@@ -213,15 +220,14 @@ impl CaptureHandle {
             s.data = Vec::new();
         }
         let (slot, stop) = (self.slot.clone(), self.stop.clone());
-        let (epoch, fps, width, height) = (self.epoch, self.fps, self.width, self.height);
+        let (epoch, fps) = (self.epoch, self.fps);
         self.pacer = Some(
             std::thread::Builder::new()
                 .name("sc-venc".into())
                 .spawn(move || {
-                    let mut warned = false;
                     let mut changes = Changes::new(fps);
                     ticks(&stop, fps, || {
-                        if !same_size(&slot, width, height, &mut warned) || !changes.due(&slot) {
+                        if !changes.due(&slot) {
                             return;
                         }
                         sink(&mut GpuFrame {
@@ -234,6 +240,28 @@ impl CaptureHandle {
                 .map_err(werr)?,
         );
         Ok(())
+    }
+
+    /// The size of the screen now, which may no longer be the one recorded.
+    pub fn screen_size(&self) -> (u32, u32) {
+        let s = self.slot.lock().unwrap();
+        (s.width & !1, s.height & !1)
+    }
+
+    /// Why no new picture can come from this capture any more, if so.
+    pub fn lost(&self) -> Option<&'static str> {
+        let device = self.slot.lock().unwrap().device.clone();
+        if device.is_some_and(|d| unsafe { d.GetDeviceRemovedReason() }.is_err()) {
+            return Some("The graphics card was reset");
+        }
+        self.control
+            .as_ref()
+            .is_none_or(|c| c.is_finished())
+            .then_some("Windows stopped capturing the screen")
+    }
+
+    pub fn chosen_monitor_is_back(&self) -> bool {
+        self.missing.is_some_and(|n| find_monitor(n).is_some())
     }
 
     pub fn latest_frame(&self) -> Option<VideoFrame> {
@@ -291,24 +319,24 @@ fn werr(e: impl std::fmt::Display) -> Error {
     Error::Windows(e.to_string())
 }
 
-fn pick_monitor(id: &str) -> Result<Monitor> {
-    if let Ok(idx) = id.trim().parse::<usize>() {
-        match Monitor::from_index(idx) {
-            Ok(m) => return Ok(m),
-            Err(e) => tracing::warn!(monitor = idx, error = %e, "monitor not found; using primary"),
-        }
-    }
-    Monitor::primary().map_err(werr)
+/// By the number `list_monitors` gives it, which is not its place in the list.
+fn find_monitor(number: usize) -> Option<Monitor> {
+    Monitor::enumerate()
+        .ok()?
+        .into_iter()
+        .find(|m| m.index().is_ok_and(|i| i == number))
 }
 
-pub fn start(
-    frames: crossbeam_channel::Sender<VideoFrame>,
-    audio: Option<crossbeam_channel::Sender<AudioBuffer>>,
-    opts: &Options,
-) -> Result<CaptureHandle> {
-    let mut handle = start_idle(audio, opts)?;
-    handle.feed_memory(frames)?;
-    Ok(handle)
+/// The chosen monitor, or the main one and the number of the one missing.
+fn pick_monitor(id: &str) -> Result<(Monitor, Option<usize>)> {
+    let number = id.trim().parse().ok();
+    if let Some(chosen) = number.and_then(find_monitor) {
+        return Ok((chosen, None));
+    }
+    if let Some(monitor) = number {
+        tracing::warn!(monitor, "monitor not found; using primary");
+    }
+    Ok((Monitor::primary().map_err(werr)?, number))
 }
 
 /// Starts capturing without choosing yet where the frames go.
@@ -317,7 +345,7 @@ pub fn start_idle(
     opts: &Options,
 ) -> Result<CaptureHandle> {
     let epoch = Instant::now();
-    let monitor = pick_monitor(&opts.monitor_id)?;
+    let (monitor, missing) = pick_monitor(&opts.monitor_id)?;
     let slot = Arc::new(Mutex::new(Slot::default()));
     let fps = opts.fps.clamp(1, 240);
 
@@ -442,6 +470,7 @@ pub fn start_idle(
         stop,
         slot,
         control: Some(control),
+        missing,
         pacer: None,
         fullscreen,
         audio: audio_threads,
@@ -508,7 +537,7 @@ fn same_size(slot: &Mutex<Slot>, width: u32, height: u32, warned: &mut bool) -> 
     let same = s.width & !1 == width && s.height & !1 == height;
     if !same && !*warned {
         tracing::warn!(
-            "capture size changed ({}x{} -> {}x{}); frames paused until restart",
+            "capture size changed ({}x{} -> {}x{}); waiting to start over at the new one",
             width,
             height,
             s.width,
@@ -649,7 +678,23 @@ fn drop_front(samples: &mut Vec<f32>, frames: u64) {
 
 fn expected_frames(epoch: Instant, t0: Duration) -> u64 {
     let elapsed = epoch.elapsed().saturating_sub(t0);
-    elapsed.as_nanos() as u64 * RATE as u64 / 1_000_000_000
+    ns_to_frames(elapsed.as_nanos() as i64, RATE) as u64
+}
+
+/// Fills a hole with silence, or only moves past it after the PC has slept.
+fn pad(
+    tx: &crossbeam_channel::Sender<AudioBuffer>,
+    role: AudioRole,
+    t0: Duration,
+    produced_frames: &mut u64,
+    gap: u64,
+) {
+    if gap > ns_to_frames(LONG_GAP_NS, RATE) as u64 {
+        *produced_frames += gap;
+        return;
+    }
+    let silence = vec![0.0; gap as usize * CHANNELS as usize];
+    send(tx, role, t0, produced_frames, silence);
 }
 
 fn pad_silence(
@@ -660,13 +705,7 @@ fn pad_silence(
     produced_frames: &mut u64,
 ) {
     if let Correction::Pad(gap) = correction(expected_frames(epoch, t0), *produced_frames, 0) {
-        send(
-            tx,
-            role,
-            t0,
-            produced_frames,
-            vec![0.0; gap as usize * CHANNELS as usize],
-        );
+        pad(tx, role, t0, produced_frames, gap);
     }
 }
 
@@ -680,13 +719,7 @@ fn settle(
 ) {
     let incoming = (samples.len() / CHANNELS as usize) as u64;
     match correction(expected_frames(epoch, t0), *produced_frames, incoming) {
-        Correction::Pad(gap) => send(
-            tx,
-            role,
-            t0,
-            produced_frames,
-            vec![0.0; gap as usize * CHANNELS as usize],
-        ),
+        Correction::Pad(gap) => pad(tx, role, t0, produced_frames, gap),
         Correction::Drop(frames) => drop_front(samples, frames),
         Correction::None => {}
     }
@@ -700,7 +733,7 @@ fn send(
     samples: Vec<f32>,
 ) {
     let frames = (samples.len() / CHANNELS as usize) as u64;
-    let ts = t0.as_nanos() as i64 + (*produced_frames * 1_000_000_000 / RATE as u64) as i64;
+    let ts = t0.as_nanos() as i64 + frames_to_ns(*produced_frames as i64, RATE);
     *produced_frames += frames;
     let _ = tx.send(AudioBuffer {
         role,
@@ -719,13 +752,29 @@ fn audio_session(
     src: &Source,
     produced_frames: &mut u64,
 ) -> std::result::Result<(), BoxErr> {
-    use wasapi::{DeviceEnumerator, Direction, SampleType, StreamMode, WaveFormat};
+    use wasapi::{
+        DeviceEnumerator, DeviceEventCallbacks, Direction, Role, SampleType, StreamMode, WaveFormat,
+    };
 
     let enumerator = DeviceEnumerator::new()?;
     let kind = if src.is_loopback() {
         Direction::Render
     } else {
         Direction::Capture
+    };
+    // Set by Windows before the device is picked, so no change is missed.
+    let moved = Arc::new(AtomicBool::new(false));
+    let _watch = if src.device.is_empty() {
+        let mut events = DeviceEventCallbacks::new();
+        let moved = moved.clone();
+        events.set_default_device_callback(move |direction, role, _| {
+            if direction == kind && matches!(role, Role::Console) {
+                moved.store(true, Ordering::Relaxed);
+            }
+        });
+        enumerator.register_notification_callback(events).ok()
+    } else {
+        None
     };
     let dev = if src.device.is_empty() {
         enumerator.get_default_device(&kind)?
@@ -757,6 +806,13 @@ fn audio_session(
 
     let mut buf = vec![0u8; block * RATE as usize / 2];
     while !stop.load(Ordering::Relaxed) {
+        if moved.load(Ordering::Relaxed) {
+            tracing::info!(
+                source = src.label(),
+                "the default device changed; moving to it"
+            );
+            break;
+        }
         std::thread::sleep(Duration::from_millis(10));
         let mut samples: Vec<f32> = Vec::new();
         while let Some(n) = cap.get_next_packet_size()? {
@@ -882,6 +938,52 @@ mod tests {
             correction(R, R + ahead - 10_000, 10_000),
             Correction::Drop(ahead - R / 100)
         );
+    }
+
+    #[test]
+    fn the_time_of_the_sound_is_right_after_a_week() {
+        let week = 7 * 24 * 3600;
+        let (tx, rx) = crossbeam_channel::unbounded();
+        let mut produced = week * R;
+        let silence = vec![0.0; 960];
+        send(
+            &tx,
+            AudioRole::Desktop,
+            Duration::ZERO,
+            &mut produced,
+            silence,
+        );
+        let at = rx.recv().unwrap().timestamp.as_nanos();
+        assert_eq!(at, week as i64 * 1_000_000_000);
+        let Some(epoch) = Instant::now().checked_sub(Duration::from_secs(week)) else {
+            return; // the PC has not been on for that long
+        };
+        let expected = expected_frames(epoch, Duration::ZERO);
+        assert!(expected.abs_diff(week * R) < R, "{expected}");
+    }
+
+    #[test]
+    fn only_a_short_hole_is_filled_with_silence() {
+        let (tx, rx) = crossbeam_channel::unbounded();
+        let mut produced = 0;
+        pad(
+            &tx,
+            AudioRole::Desktop,
+            Duration::ZERO,
+            &mut produced,
+            2 * R,
+        );
+        assert_eq!(rx.try_recv().unwrap().samples.len() as u64, 4 * R);
+        let night = 8 * 3600 * R;
+        pad(
+            &tx,
+            AudioRole::Desktop,
+            Duration::ZERO,
+            &mut produced,
+            night,
+        );
+        assert!(rx.try_recv().is_err());
+        assert_eq!(produced, night + 2 * R);
     }
 
     #[test]

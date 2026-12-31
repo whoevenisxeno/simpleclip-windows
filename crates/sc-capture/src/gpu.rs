@@ -51,14 +51,19 @@ pub fn spare_texture(
     texture.ok_or_else(|| E_FAIL.into())
 }
 
+pub fn size_of(texture: &ID3D11Texture2D) -> (D3D11_TEXTURE2D_DESC, (u32, u32)) {
+    let mut desc = D3D11_TEXTURE2D_DESC::default();
+    unsafe { texture.GetDesc(&mut desc) };
+    (desc, (desc.Width, desc.Height))
+}
+
 /// The pixels of a BGRA texture and the bytes in each row.
 pub fn read_back(
     device: &ID3D11Device,
     context: &ID3D11DeviceContext,
     texture: &ID3D11Texture2D,
 ) -> Result<(Vec<u8>, u32)> {
-    let mut desc = D3D11_TEXTURE2D_DESC::default();
-    unsafe { texture.GetDesc(&mut desc) };
+    let (mut desc, _) = size_of(texture);
     desc.Usage = D3D11_USAGE_STAGING;
     desc.BindFlags = 0;
     desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ.0 as u32;
@@ -79,6 +84,83 @@ pub fn read_back(
         context.Unmap(&staging, 0);
     }
     Ok((pixels, row as u32))
+}
+
+fn whole((w, h): (u32, u32)) -> RECT {
+    RECT {
+        left: 0,
+        top: 0,
+        right: w as i32,
+        bottom: h as i32,
+    }
+}
+
+/// Where a picture goes in one of another shape: whole and centred. The few
+/// pixels that rounding to even sizes leaves over are filled, not left black.
+fn fit(from: (u32, u32), to: (u32, u32)) -> RECT {
+    let scale = |a: u32, b: u32, c: u32| (u64::from(a) * u64::from(b) / u64::from(c)) as u32;
+    let (mut w, mut h) = to;
+    if u64::from(from.0) * u64::from(to.1) > u64::from(from.1) * u64::from(to.0) {
+        h = scale(to.0, from.1, from.0);
+    } else {
+        w = scale(to.1, from.0, from.1);
+    }
+    if to.0 - w <= to.0 / 50 && to.1 - h <= to.1 / 50 {
+        (w, h) = to;
+    }
+    let (left, top) = ((to.0 - w) / 2, (to.1 - h) / 2);
+    RECT {
+        left: left as i32,
+        top: top as i32,
+        right: (left + w) as i32,
+        bottom: (top + h) as i32,
+    }
+}
+
+/// Draws the screen at the recorded size and keeps doing so when a game or the
+/// display settings change the screen's own size.
+pub struct Follower {
+    device: ID3D11Device,
+    context: ID3D11DeviceContext,
+    to: (u32, u32),
+    fps: u32,
+    scaler: Scaler,
+    from: (u32, u32),
+}
+
+impl Follower {
+    pub fn new(
+        device: &ID3D11Device,
+        context: &ID3D11DeviceContext,
+        from: (u32, u32),
+        to: (u32, u32),
+        fps: u32,
+    ) -> Result<Self> {
+        Ok(Self {
+            device: device.clone(),
+            context: context.clone(),
+            to,
+            fps,
+            scaler: Scaler::new(device, context, from, to, fps)?,
+            from,
+        })
+    }
+
+    pub fn draw(
+        &mut self,
+        source: &ID3D11Texture2D,
+        target: &ID3D11Texture2D,
+        slice: u32,
+    ) -> Result<()> {
+        let (_, (w, h)) = size_of(source);
+        let from = (w & !1, h & !1);
+        if from != self.from {
+            tracing::info!(?from, to = ?self.to, "the screen changed size; scaling it");
+            self.scaler = Scaler::new(&self.device, &self.context, from, self.to, self.fps)?;
+            self.from = from;
+        }
+        self.scaler.draw(source, target, slice)
+    }
 }
 
 /// The card's video processor, set up to turn the screen's BGRA into NV12 at
@@ -108,6 +190,7 @@ impl Scaler {
             context,
             from,
             to,
+            fit(from, to),
             fps,
             DXGI_COLOR_SPACE_YCBCR_STUDIO_G22_LEFT_P709,
         )
@@ -125,6 +208,7 @@ impl Scaler {
             context,
             from,
             to,
+            whole(to),
             60,
             DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709,
         )
@@ -135,6 +219,7 @@ impl Scaler {
         context: &ID3D11DeviceContext,
         from: (u32, u32),
         to: (u32, u32),
+        place: RECT,
         fps: u32,
         out: DXGI_COLOR_SPACE_TYPE,
     ) -> Result<Self> {
@@ -157,12 +242,6 @@ impl Scaler {
         let enumerator = unsafe { device.CreateVideoProcessorEnumerator(&content)? };
         let processor = unsafe { device.CreateVideoProcessor(&enumerator, 0)? };
         let colours: ID3D11VideoContext1 = context.cast()?;
-        let rect = |(w, h): (u32, u32)| RECT {
-            left: 0,
-            top: 0,
-            right: w as i32,
-            bottom: h as i32,
-        };
         unsafe {
             colours.VideoProcessorSetStreamColorSpace1(
                 &processor,
@@ -172,8 +251,8 @@ impl Scaler {
             colours.VideoProcessorSetOutputColorSpace1(&processor, out);
             // Drivers like to "improve" video. This is a screen, leave it be.
             context.VideoProcessorSetStreamAutoProcessingMode(&processor, 0, false);
-            context.VideoProcessorSetStreamSourceRect(&processor, 0, true, Some(&rect(from)));
-            context.VideoProcessorSetStreamDestRect(&processor, 0, true, Some(&rect(to)));
+            context.VideoProcessorSetStreamSourceRect(&processor, 0, true, Some(&whole(from)));
+            context.VideoProcessorSetStreamDestRect(&processor, 0, true, Some(&place));
         }
         Ok(Self {
             device,
@@ -264,10 +343,27 @@ mod tests {
         D3D11CreateDevice, D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_SDK_VERSION,
         D3D11_SUBRESOURCE_DATA,
     };
-    use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SAMPLE_DESC};
+    use windows::Win32::Graphics::Dxgi::Common::{
+        DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_NV12, DXGI_SAMPLE_DESC,
+    };
 
     #[test]
-    fn a_smaller_picture_is_stretched_to_the_recorded_size() {
+    fn another_shape_is_shown_whole_in_the_middle() {
+        let edges = |r: RECT| (r.left, r.top, r.right, r.bottom);
+        assert_eq!(edges(fit((1280, 960), (1920, 1080))), (240, 0, 1680, 1080));
+        assert_eq!(edges(fit((1080, 1920), (1920, 1080))), (656, 0, 1263, 1080));
+        assert_eq!(edges(fit((3440, 1440), (1920, 1080))), (0, 138, 1920, 941));
+        for same_shape in [(1280, 720), (2560, 1440), (1920, 1080), (1366, 768)] {
+            let to = (1920, 1080);
+            assert_eq!(edges(fit(same_shape, to)), edges(whole(to)));
+        }
+        assert_eq!(
+            edges(fit((2560, 1440), (852, 480))),
+            edges(whole((852, 480)))
+        );
+    }
+
+    fn card() -> Option<(ID3D11Device, ID3D11DeviceContext)> {
         let (mut device, mut context) = (None, None);
         let made = unsafe {
             D3D11CreateDevice(
@@ -282,12 +378,14 @@ mod tests {
                 Some(&mut context),
             )
         };
-        let (Ok(()), Some(device), Some(context)) = (made, device, context) else {
-            return; // no graphics card here
-        };
+        made.ok()?;
+        Some((device?, context?))
+    }
+
+    fn green(device: &ID3D11Device, width: u32, height: u32) -> ID3D11Texture2D {
         let desc = D3D11_TEXTURE2D_DESC {
-            Width: 320,
-            Height: 240,
+            Width: width,
+            Height: height,
             MipLevels: 1,
             ArraySize: 1,
             Format: DXGI_FORMAT_B8G8R8A8_UNORM,
@@ -299,15 +397,69 @@ mod tests {
             BindFlags: D3D11_BIND_RENDER_TARGET.0 as u32,
             ..Default::default()
         };
-        let pixels: Vec<u8> = [10u8, 200, 90, 255].repeat(320 * 240);
+        let pixels: Vec<u8> = [10u8, 200, 90, 255].repeat((width * height) as usize);
         let data = D3D11_SUBRESOURCE_DATA {
             pSysMem: pixels.as_ptr().cast(),
-            SysMemPitch: 320 * 4,
+            SysMemPitch: width * 4,
             SysMemSlicePitch: 0,
         };
-        let mut small = None;
-        unsafe { device.CreateTexture2D(&desc, Some(&data), Some(&mut small)) }.unwrap();
-        let small = small.unwrap();
+        let mut texture = None;
+        unsafe { device.CreateTexture2D(&desc, Some(&data), Some(&mut texture)) }.unwrap();
+        texture.unwrap()
+    }
+
+    #[test]
+    fn a_picture_that_changes_size_and_shape_still_fits_the_same_video() {
+        let Some((device, context)) = card() else {
+            return; // no graphics card here
+        };
+        let to = (640, 360);
+        let big = spare_texture(&device, &size_of(&green(&device, 640, 360)).0).unwrap();
+        for (from, bars) in [((640, 360), false), ((320, 240), true)] {
+            let place = fit(from, to);
+            let out = DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709;
+            let Ok(mut scaler) = Scaler::build(&device, &context, from, to, place, 60, out) else {
+                return; // a card without a video processor
+            };
+            scaler
+                .draw(&green(&device, from.0, from.1), &big, 0)
+                .unwrap();
+            let (pixels, stride) = read_back(&device, &context, &big).unwrap();
+            let shade = |x: usize| pixels[180 * stride as usize + x * 4 + 1];
+            assert!(shade(320).abs_diff(200) <= 3);
+            assert_eq!(shade(20) < 5, bars, "{}", shade(20));
+        }
+    }
+
+    #[test]
+    fn the_follower_takes_a_new_screen_size_without_a_restart() {
+        let Some((device, context)) = card() else {
+            return; // no graphics card here
+        };
+        let mut desc = size_of(&green(&device, 640, 360)).0;
+        desc.Format = DXGI_FORMAT_NV12;
+        desc.BindFlags = D3D11_BIND_RENDER_TARGET.0 as u32;
+        let mut video = None;
+        if unsafe { device.CreateTexture2D(&desc, None, Some(&mut video)) }.is_err() {
+            return;
+        }
+        let video = video.unwrap();
+        let Ok(mut f) = Follower::new(&device, &context, (640, 360), (640, 360), 60) else {
+            return; // a card without a video processor
+        };
+        for size in [(640, 360), (320, 240), (1281, 721), (640, 360)] {
+            f.draw(&green(&device, size.0, size.1), &video, 0).unwrap();
+            assert_eq!(f.from, (size.0 & !1, size.1 & !1));
+        }
+    }
+
+    #[test]
+    fn a_smaller_picture_is_stretched_to_the_recorded_size() {
+        let Some((device, context)) = card() else {
+            return; // no graphics card here
+        };
+        let small = green(&device, 320, 240);
+        let (desc, _) = size_of(&small);
         let wide = D3D11_TEXTURE2D_DESC {
             Width: 640,
             Height: 360,

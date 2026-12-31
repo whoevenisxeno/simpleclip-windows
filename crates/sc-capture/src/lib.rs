@@ -3,7 +3,7 @@ mod exclusive;
 mod gpu;
 mod win;
 
-pub use win::{list_audio_devices, list_monitors, start, start_idle, CaptureHandle, GpuFrame};
+pub use win::{list_audio_devices, list_monitors, start_idle, CaptureHandle, GpuFrame};
 
 pub type Result<T> = std::result::Result<T, Error>;
 
