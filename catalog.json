@@ -4,31 +4,31 @@
                        "id":  "events",
                        "title":  "Game events",
                        "about":  "Saves a clip by itself on a multi-kill in Rainbow Six Siege, Counter-Strike 2, Dota 2 or League of Legends.",
-                       "version":  "1.0.1",
+                       "version":  "1.0.2",
                        "min_app":  "7.0.0",
-                       "url":  "https://raw.githubusercontent.com/whoevenisxeno/simpleclip-windows/addons/packages/events-1.0.1.zip",
-                       "size":  704058,
-                       "sha256":  "ae4ee727da3e5a0fd04a9ef6b5a44451f899bc5d7e979b3d9937519703c234f4"
+                       "url":  "https://raw.githubusercontent.com/whoevenisxeno/simpleclip-windows/addons/packages/events-1.0.2.zip",
+                       "size":  715309,
+                       "sha256":  "81ce81811986132c67c0cb07041d6a6b9b016d9d134c38664a45c76def37a478"
                    },
                    {
                        "id":  "keys",
                        "title":  "Key overlay",
                        "about":  "Adds the keys and mouse buttons you press to your clips, right after each one is saved. Nothing shows on your screen unless you want it to.",
-                       "version":  "2.0.0",
+                       "version":  "2.0.1",
                        "min_app":  "7.3.0",
-                       "url":  "https://raw.githubusercontent.com/whoevenisxeno/simpleclip-windows/addons/packages/keys-2.0.0.zip",
-                       "size":  630196,
-                       "sha256":  "5f2a562ba9f4e6961f026d50b1a30b0558c5671a1f3dd5bd4dfe2a7ee5a90a53"
+                       "url":  "https://raw.githubusercontent.com/whoevenisxeno/simpleclip-windows/addons/packages/keys-2.0.1.zip",
+                       "size":  735413,
+                       "sha256":  "92877569c26bc5b88dc17fdcfb1b33e2fbc9fc0d71efb380d27b8673fff4cb1d"
                    },
                    {
                        "id":  "meme",
                        "title":  "Meme captions",
                        "about":  "Adds big top and bottom text to a copy of a clip, like a classic meme.",
-                       "version":  "1.0.0",
+                       "version":  "1.0.1",
                        "min_app":  "7.2.0",
-                       "url":  "https://raw.githubusercontent.com/whoevenisxeno/simpleclip-windows/addons/packages/meme-1.0.0.zip",
-                       "size":  294054,
-                       "sha256":  "9ef0509b5d43137fb7a2790cd4c7658b6a32b6efc13190572a9b65c8ff6ddacf"
+                       "url":  "https://raw.githubusercontent.com/whoevenisxeno/simpleclip-windows/addons/packages/meme-1.0.1.zip",
+                       "size":  361256,
+                       "sha256":  "25aca70425d66c893ff1e6be21fcb9e718746c38420ad33c3906079131cc48c2"
                    },
                    {
                        "id":  "roulette",
@@ -54,11 +54,11 @@
                        "id":  "voice",
                        "title":  "Clip that",
                        "about":  "Say \"simple clip that\", or your own phrase, and it saves a clip. Works offline with Windows speech recognition.",
-                       "version":  "1.3.0",
+                       "version":  "1.3.1",
                        "min_app":  "7.4.0",
-                       "url":  "https://raw.githubusercontent.com/whoevenisxeno/simpleclip-windows/addons/packages/voice-1.3.0.zip",
-                       "size":  454347,
-                       "sha256":  "4aa219c914852c77dd81e052edcf66cd33dbe40d344ee612075d232ba45c05a4"
+                       "url":  "https://raw.githubusercontent.com/whoevenisxeno/simpleclip-windows/addons/packages/voice-1.3.1.zip",
+                       "size":  468352,
+                       "sha256":  "fa7ee518f38878f42bc1bd22cf2b9cc21f7aa8ad2e7bb8a2e22d06f2df7058f1"
                    }
                ]
 }
