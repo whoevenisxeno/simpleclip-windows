@@ -42,7 +42,7 @@ $heads = & git ls-remote --heads $url $Branch
 $ErrorActionPreference = 'Stop'
 if ($LASTEXITCODE -ne 0) { throw "Could not reach $url." }
 if ($heads) {
-    Exec git clone --quiet --branch $Branch --single-branch $url $Work
+    Exec git clone --quiet --depth 1 --branch $Branch $url $Work
 }
 else {
     Step "No $Branch branch yet, starting an orphan one"
