@@ -48,6 +48,7 @@ A big clean-up. Nothing works differently from before unless it is listed here.
 
 ### Lighter
 - SimpleClip does far less while its window is open but idle, unfocused or minimised. The Clip roulette button moves only when you point at it.
+- Recording itself is not lighter. It keeps frames that were lost before, so it can use a little more of the processor and the graphics card.
 
 ### Updates and uninstalling
 - A new version is announced once, not at every start, and never over a full screen game.
